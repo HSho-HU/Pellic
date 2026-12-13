@@ -33,6 +33,12 @@ bool IsNearDuplicate(const RECT& child, const RECT& parent, int tolerancePx) noe
            AbsDiff(child.right, parent.right) <= tolerancePx && AbsDiff(child.bottom, parent.bottom) <= tolerancePx;
 }
 
+// A level is large when both sides reach the minimum size (the same rule the default
+// highlight uses). Small levels stay in the chain below the large ones (wheel-down only).
+bool IsLargeLevel(const RECT& rc, int minSizePx) noexcept {
+    return (rc.right - rc.left) >= minSizePx && (rc.bottom - rc.top) >= minSizePx;
+}
+
 }  // namespace
 
 int MinElementSizePx(unsigned dpi) {
@@ -53,9 +59,10 @@ std::vector<RECT> BuildElementChain(
     chain.push_back(outer);
 
     const int tolerancePx = NearDuplicateTolerancePx(minSizePx);
+    size_t largeBelowWindow = 0;
     for (const ElementRect& raw : rawInnerRects) {
-        if (chain.size() > kMaxElementLevelsBelowWindow) {
-            break;  // window + at most kMaxElementLevelsBelowWindow kept levels
+        if (chain.size() - 1 >= kMaxTotalElementLevelsBelowWindow) {
+            break;  // window + at most kMaxTotalElementLevelsBelowWindow kept levels in total
         }
         if (!IsRegionElementKind(raw.kind)) {
             continue;
@@ -67,11 +74,18 @@ std::vector<RECT> BuildElementChain(
         if (SameRect(clipped, chain.back())) {
             continue;
         }
-        if ((clipped.right - clipped.left) < minSizePx || (clipped.bottom - clipped.top) < minSizePx) {
-            continue;
-        }
         if (IsNearDuplicate(clipped, chain.back(), tolerancePx)) {
             continue;
+        }
+        // Only large levels count toward kMaxElementLevelsBelowWindow, and an excess large
+        // level is skipped rather than ending the scan: smaller region elements below it are
+        // still kept (clipped to the last kept level), so they stay reachable by wheel-down.
+        const bool large = IsLargeLevel(clipped, minSizePx);
+        if (large && largeBelowWindow >= kMaxElementLevelsBelowWindow) {
+            continue;
+        }
+        if (large) {
+            ++largeBelowWindow;
         }
         chain.push_back(clipped);
     }
@@ -100,18 +114,22 @@ int DefaultLevelsUp(const std::vector<RECT>& chain, POINT pt) {
     return DefaultLevelsUp(chain, pt, false);
 }
 
-int DefaultLevelsUp(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel) {
+int DefaultLevelsUp(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel, int minSizePx) {
     if (chain.empty()) {
         return 0;
     }
     // The window sits at index 1 when the display level leads the chain, else at index 0.
     // It is the default fallback; the display (index 0) is only reached by the wheel.
     const int windowIdx = (hasDisplayLevel && chain.size() > 1) ? 1 : 0;
-    const int idx = InnermostLevelContaining(chain, pt);
-    if (idx < windowIdx) {
-        return static_cast<int>(chain.size()) - 1 - windowIdx;  // outside the window: the window
+    // Small levels below the minimum size are wheel-down only: the default is the innermost
+    // large level containing the cursor, else the window.
+    for (int i = static_cast<int>(chain.size()) - 1; i >= windowIdx; --i) {
+        const RECT& rc = chain[static_cast<size_t>(i)];
+        if (::PtInRect(&rc, pt) != FALSE && IsLargeLevel(rc, minSizePx)) {
+            return static_cast<int>(chain.size()) - 1 - i;
+        }
     }
-    return static_cast<int>(chain.size()) - 1 - idx;
+    return static_cast<int>(chain.size()) - 1 - windowIdx;  // the window
 }
 
 bool ElementBoundsToRect(double left, double top, double width, double height, RECT& out) {

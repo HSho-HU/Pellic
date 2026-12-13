@@ -26,7 +26,12 @@ constexpr size_t kMaxWireRects = 64;
 constexpr int kMaxFindAllCalls = 80;
 constexpr int kMaxBranches = 3;
 constexpr uint32_t kWireMagic = 0x31454C50;  // "PLE1"
-constexpr auto kQueryBudget = std::chrono::milliseconds(400);
+// Whole-query budget across all descent levels. One cross-process cache build can take
+// ~650 ms by itself (plain Win32 windows), so a 400 ms budget aborted the descent before
+// level 2 and no smaller ancestor was ever sent. Keep it under the tray's reply timeout
+// (1500 ms): the overlay keeps showing the previous chain meanwhile, so a longer budget
+// only delays the new chain, never blocks hover.
+constexpr auto kQueryBudget = std::chrono::milliseconds(1200);
 constexpr auto kFirstReplyTimeout = std::chrono::milliseconds(4000);
 constexpr auto kReplyTimeout = std::chrono::milliseconds(1500);
 constexpr auto kStopWait = std::chrono::milliseconds(60);
