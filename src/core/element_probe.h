@@ -32,6 +32,9 @@ struct ElementProbeResult {
     // Descendants outer -> inner, raw screen pixels, unclipped, each with its coarse kind
     // (UIA control type mapped in the helper; Win32 child windows count as Pane).
     std::vector<ElementRect> elements;
+    // Anchor-subtree snapshot carried with the answer (empty when none was collected), so
+    // the overlay can hit-test sibling controls locally while the next answer is in flight.
+    ElementSnapshot snapshot;
 };
 
 class ElementProbe {

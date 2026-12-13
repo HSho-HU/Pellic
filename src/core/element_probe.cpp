@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -34,6 +35,12 @@ constexpr uint32_t kWireMagic = 0x31454C50;  // "PLE1"
 // (1500 ms): the overlay keeps showing the previous chain meanwhile, so a longer budget
 // only delays the new chain, never blocks hover.
 constexpr auto kQueryBudget = std::chrono::milliseconds(1200);
+// Snapshot collection (helper side): one bounded subtree walk inside the anchor, pruned to
+// a neighbourhood of the query point, so neighbouring controls are already known locally.
+constexpr int kSnapshotRadiusPx = 600;
+constexpr int kSnapshotMaxDepth = 24;
+constexpr auto kSnapshotBudget = std::chrono::milliseconds(250);
+constexpr auto kSnapshotDeadlineSlack = std::chrono::milliseconds(150);
 constexpr auto kFirstReplyTimeout = std::chrono::milliseconds(4000);
 constexpr auto kReplyTimeout = std::chrono::milliseconds(1500);
 constexpr auto kStopWait = std::chrono::milliseconds(60);
@@ -58,6 +65,21 @@ struct WireRequest {
 struct WireElement {
     RECT rc{};
     int32_t kind = 0;
+};
+
+// Reply: header, then the chain entries, then the snapshot entries (preorder, entry 0 is
+// the anchor). anchorIndex is the chain index of the anchor level, or -1 for the window.
+struct WireReplyHeader {
+    uint32_t chainCount = 0;
+    uint32_t snapshotCount = 0;
+    int32_t anchorIndex = -1;
+    uint32_t reserved = 0;
+};
+
+struct WireSnapshotElement {
+    RECT rc{};
+    int32_t kind = 0;
+    int32_t parent = -1;
 };
 #pragma pack(pop)
 
@@ -98,6 +120,22 @@ struct ComPtr {
     explicit operator bool() const { return p != nullptr; }
 };
 
+// Deep copy of a COM pointer list (each entry AddRef'ed) for keeping a candidate path alive.
+template <typename T>
+std::vector<ComPtr<T>> CopyComPtrs(const std::vector<ComPtr<T>>& src) {
+    std::vector<ComPtr<T>> out;
+    out.reserve(src.size());
+    for (const ComPtr<T>& c : src) {
+        ComPtr<T> copy;
+        if (c) {
+            copy.p = c.p;
+            copy.p->AddRef();
+        }
+        out.push_back(std::move(copy));
+    }
+    return out;
+}
+
 // ---- helper process side: UI Automation ------------------------------------------------------
 
 struct DescentState {
@@ -108,6 +146,8 @@ struct DescentState {
     int calls = 0;
     std::vector<ElementRect> path;
     std::vector<ElementRect> best;
+    std::vector<ComPtr<IUIAutomationElement>> pathElements;
+    std::vector<ComPtr<IUIAutomationElement>> bestElements;
 };
 
 ElementKind MapControlType(CONTROLTYPEID type) noexcept {
@@ -166,6 +206,7 @@ void NoteCandidate(DescentState& st) {
     if (st.path.size() > st.best.size() ||
         (st.path.size() == st.best.size() && !st.path.empty() && RectArea(st.path.back().rect) < RectArea(st.best.back().rect))) {
         st.best = st.path;
+        st.bestElements = CopyComPtrs(st.pathElements);
     }
 }
 
@@ -217,7 +258,9 @@ void Descend(IUIAutomationElement* cur, DescentState& st) {
     for (size_t i = hits.size(); i-- > 0 && followed < kMaxBranches;) {
         ++followed;
         st.path.push_back(hits[i].er);
-        Descend(hits[i].el.p, st);
+        st.pathElements.push_back(std::move(hits[i].el));
+        Descend(st.pathElements.back().p, st);
+        st.pathElements.pop_back();
         st.path.pop_back();
     }
 }
@@ -265,31 +308,48 @@ bool RuntimeIdsEqual(SAFEARRAY* a, SAFEARRAY* b) noexcept {
     return equal;
 }
 
+// One candidate chain plus the live elements behind it (parallel to rects), kept so the
+// snapshot walk can start at the anchor element without another search. Exactly one of
+// uiaElements / msaaElements is filled, matching the source of the chain.
+struct ChainCandidate {
+    std::vector<ElementRect> rects;
+    std::vector<ComPtr<IUIAutomationElement>> uiaElements;
+    std::vector<ComPtr<IAccessible>> msaaElements;
+};
+
 // Parent walk from an element already known to sit at the point up to the target window
 // (one cross-process call per level, cached bounds / kind / offscreen / native handle).
 // Succeeds (possibly with an empty descendant list, when the point is on the window
-// itself) only when the walk reaches the target window.
-std::optional<std::vector<ElementRect>> ChainFromElementToTarget(
+// itself) only when the walk reaches the target window. When the walk reaches another
+// top-level window instead (the covering overlay), *hitOtherWindow is set so the caller
+// can stop paying for the ElementFromPoint attempt on later points.
+std::optional<ChainCandidate> ChainFromElementToTarget(
     IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
     IUIAutomationElement* root, HWND target, POINT pt, IUIAutomationElement* start,
-    std::chrono::steady_clock::time_point deadline) {
+    std::chrono::steady_clock::time_point deadline, bool* hitOtherWindow = nullptr) {
     if (!walker || !start) {
         return std::nullopt;
     }
     ComPtr<IUIAutomationElement> cur;
     cur.p = start;
     cur->AddRef();
-    const auto reversed = [](std::vector<ElementRect> innerFirst) {
-        std::reverse(innerFirst.begin(), innerFirst.end());
-        return innerFirst;
+    const auto reversed = [](std::vector<ElementRect> rectsInner,
+                             std::vector<ComPtr<IUIAutomationElement>> elsInner) {
+        std::reverse(rectsInner.begin(), rectsInner.end());
+        std::reverse(elsInner.begin(), elsInner.end());
+        ChainCandidate cand;
+        cand.rects = std::move(rectsInner);
+        cand.uiaElements = std::move(elsInner);
+        return cand;
     };
     SafeArrayHolder rootId;
     root->GetRuntimeId(&rootId.p);  // may stay null; the window-handle check still applies
     std::vector<ElementRect> innerFirst;
+    std::vector<ComPtr<IUIAutomationElement>> innerFirstEls;
     for (int depth = 0; depth < kMaxDepth && std::chrono::steady_clock::now() < deadline; ++depth) {
         SafeArrayHolder curId;
         if (SUCCEEDED(cur->GetRuntimeId(&curId.p)) && curId.p && RuntimeIdsEqual(rootId.p, curId.p)) {
-            return reversed(std::move(innerFirst));  // the target window: stop below it
+            return reversed(std::move(innerFirst), std::move(innerFirstEls));  // the target window: stop below it
         }
         RECT rc{};
         BOOL offscreen = FALSE;
@@ -301,12 +361,19 @@ std::optional<std::vector<ElementRect>> ChainFromElementToTarget(
         cur->get_CachedNativeWindowHandle(&nativeHandle);
         if (controlType == UIA_WindowControlTypeId && nativeHandle != nullptr) {
             if (nativeHandle == static_cast<void*>(target)) {
-                return reversed(std::move(innerFirst));
+                return reversed(std::move(innerFirst), std::move(innerFirstEls));
+            }
+            if (hitOtherWindow) {
+                *hitOtherWindow = true;
             }
             return std::nullopt;  // another top-level window (the capture overlay)
         }
         if (!offscreen && RectArea(rc) > 0 && ::PtInRect(&rc, pt)) {
             innerFirst.push_back(ElementRect{rc, MapControlType(controlType)});
+            ComPtr<IUIAutomationElement> copy;
+            copy.p = cur.p;
+            copy.p->AddRef();
+            innerFirstEls.push_back(std::move(copy));
         }
         ComPtr<IUIAutomationElement> parent;
         if (FAILED(walker->GetParentElementBuildCache(cur.p, cache, parent.put())) || !parent) {
@@ -319,11 +386,12 @@ std::optional<std::vector<ElementRect>> ChainFromElementToTarget(
 
 // Cheap path: the innermost element at the point plus the parent walk above. Works only
 // when nothing covers the point; while the capture overlay covers it the walk reaches the
-// overlay window and fails fast.
-std::optional<std::vector<ElementRect>> QueryChainViaElementFromPoint(
+// overlay window and fails fast (measured ~3-10 ms per point under a cover, so the caller
+// latches it off after the first such failure for the rest of the helper session).
+std::optional<ChainCandidate> QueryChainViaElementFromPoint(
     IUIAutomation* uia, IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
     IUIAutomationElement* root, HWND target, POINT pt,
-    std::chrono::steady_clock::time_point deadline) {
+    std::chrono::steady_clock::time_point deadline, bool* hitOtherWindow = nullptr) {
     if (!walker) {
         return std::nullopt;
     }
@@ -331,7 +399,7 @@ std::optional<std::vector<ElementRect>> QueryChainViaElementFromPoint(
     if (FAILED(uia->ElementFromPointBuildCache(pt, cache, cur.put())) || !cur) {
         return std::nullopt;
     }
-    return ChainFromElementToTarget(walker, cache, root, target, pt, cur.p, deadline);
+    return ChainFromElementToTarget(walker, cache, root, target, pt, cur.p, deadline, hitOtherWindow);
 }
 
 // ---- z-order-independent hit test (MSAA anchored on the target window) ----------------------
@@ -468,11 +536,13 @@ bool HitTestMsaa(HWND anchor, POINT pt, std::chrono::steady_clock::time_point de
 // MSAA parent chain (accParent / accLocation / accRole), outer to inner. Levels above the
 // target window are kept raw; the tray-side chain builder clips them to the window and
 // drops the window-equal ones.
-std::vector<ElementRect> MsaaParentChain(const MsaaHit& hit, POINT pt,
-                                         std::chrono::steady_clock::time_point deadline) {
+ChainCandidate MsaaParentChain(const MsaaHit& hit, POINT pt,
+                               std::chrono::steady_clock::time_point deadline) {
+    ChainCandidate cand;
     std::vector<ElementRect> innerFirst;
+    std::vector<ComPtr<IAccessible>> innerFirstAccs;
     if (!hit.inner) {
-        return innerFirst;
+        return cand;
     }
     ComPtr<IAccessible> curAcc;
     curAcc.p = hit.inner.p;
@@ -498,6 +568,10 @@ std::vector<ElementRect> MsaaParentChain(const MsaaHit& hit, POINT pt,
         const bool leaf = innerFirst.empty();
         if (RectArea(rc) > 0 && (leaf || ::PtInRect(&rc, pt))) {
             innerFirst.push_back(ElementRect{rc, MapMsaaRole(role)});
+            ComPtr<IAccessible> copy;
+            copy.p = curAcc.p;
+            copy.p->AddRef();
+            innerFirstAccs.push_back(std::move(copy));
         }
         IDispatch* parent = nullptr;
         if (FAILED(curAcc->get_accParent(&parent)) || !parent) {
@@ -520,21 +594,23 @@ std::vector<ElementRect> MsaaParentChain(const MsaaHit& hit, POINT pt,
     }
     ::VariantClear(&child);
     std::reverse(innerFirst.begin(), innerFirst.end());
-    return innerFirst;
+    std::reverse(innerFirstAccs.begin(), innerFirstAccs.end());
+    cand.rects = std::move(innerFirst);
+    cand.msaaElements = std::move(innerFirstAccs);
+    return cand;
 }
 
-void ConsiderMsaaChain(std::optional<std::vector<ElementRect>>& best,
-                       std::vector<ElementRect> cand) {
-    if (cand.empty()) {
+void ConsiderMsaaChain(std::optional<ChainCandidate>& best, ChainCandidate cand) {
+    if (cand.rects.empty()) {
         return;
     }
     if (!best) {
         best = std::move(cand);
         return;
     }
-    const long long candArea = RectArea(cand.back().rect);
-    const long long bestArea = RectArea(best->back().rect);
-    if (candArea < bestArea || (candArea == bestArea && cand.size() > best->size())) {
+    const long long candArea = RectArea(cand.rects.back().rect);
+    const long long bestArea = RectArea(best->rects.back().rect);
+    if (candArea < bestArea || (candArea == bestArea && cand.rects.size() > best->rects.size())) {
         best = std::move(cand);
     }
 }
@@ -543,11 +619,11 @@ void ConsiderMsaaChain(std::optional<std::vector<ElementRect>>& best,
 // target itself. Each hit is converted to UIA and walked to the target; a conversion the
 // provider refuses falls back to that hit's MSAA parent chain. The best candidate (smallest
 // innermost rectangle, then deepest) wins across anchors.
-std::optional<std::vector<ElementRect>> QueryChainViaMsaa(
+std::optional<ChainCandidate> QueryChainViaMsaa(
     IUIAutomation* uia, IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
     IUIAutomationElement* root, HWND target, POINT pt,
     std::chrono::steady_clock::time_point deadline) {
-    std::optional<std::vector<ElementRect>> best;
+    std::optional<ChainCandidate> best;
     const HWND anchors[2] = {DeepestChildHwnd(target, pt), target};
     for (int i = 0; i < 2; ++i) {
         if (anchors[i] == nullptr || (i == 1 && anchors[1] == anchors[0]) ||
@@ -566,7 +642,7 @@ std::optional<std::vector<ElementRect>> QueryChainViaMsaa(
         bool converted = false;
         if (SUCCEEDED(hr) && el && walker) {
             if (auto chain = ChainFromElementToTarget(walker, cache, root, target, pt, el.p, deadline)) {
-                if (!chain->empty()) {
+                if (!chain->rects.empty()) {
                     ConsiderMsaaChain(best, std::move(*chain));
                     converted = true;
                 }
@@ -583,48 +659,340 @@ std::optional<std::vector<ElementRect>> QueryChainViaMsaa(
     return best;
 }
 
-std::vector<ElementRect> QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cache,
-                                IUIAutomationCondition* all, IUIAutomationTreeWalker* walker,
-                                HWND target, POINT pt,
-                                std::chrono::steady_clock::time_point deadline) {
+// ---- snapshot collection --------------------------------------------------------------------
+// After the winning chain is known, walk the anchor subtree once (cached FindAll / MSAA
+// children), keeping only elements near the query point, nearest first, under a count cap
+// and a deadline close to the query deadline so the reply still lands inside the tray's
+// timeout. The tray hit-tests this snapshot locally on the next moves.
+
+bool RectsIntersect(const RECT& a, const RECT& b) noexcept {
+    RECT inter{};
+    return ::IntersectRect(&inter, &a, &b) != FALSE && inter.right > inter.left && inter.bottom > inter.top;
+}
+
+long long DistanceSqToRect(POINT pt, const RECT& rc) noexcept {
+    const long long dx = pt.x < rc.left ? static_cast<long long>(rc.left - pt.x)
+                                        : (pt.x >= rc.right ? static_cast<long long>(pt.x - rc.right + 1) : 0);
+    const long long dy = pt.y < rc.top ? static_cast<long long>(rc.top - pt.y)
+                                       : (pt.y >= rc.bottom ? static_cast<long long>(pt.y - rc.bottom + 1) : 0);
+    return dx * dx + dy * dy;
+}
+
+RECT SnapshotNeighbourhood(POINT pt, const RECT& anchorRect) {
+    RECT hood{pt.x - kSnapshotRadiusPx, pt.y - kSnapshotRadiusPx, pt.x + kSnapshotRadiusPx + 1,
+              pt.y + kSnapshotRadiusPx + 1};
+    RECT clipped{};
+    if (RectArea(anchorRect) > 0 && ::IntersectRect(&clipped, &hood, &anchorRect) != FALSE) {
+        return clipped;
+    }
+    return hood;
+}
+
+void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheRequest* cache,
+                           IUIAutomationCondition* all, const RECT& anchorRect, POINT pt,
+                           std::chrono::steady_clock::time_point deadline,
+                           std::vector<SnapshotEntry>& entries) {
+    const RECT hood = SnapshotNeighbourhood(pt, anchorRect);
+    const std::function<void(IUIAutomationElement*, int, int)> visit =
+        [&](IUIAutomationElement* cur, int parentIdx, int depth) {
+            if (depth >= kSnapshotMaxDepth || entries.size() >= kMaxSnapshotEntries ||
+                std::chrono::steady_clock::now() >= deadline) {
+                return;
+            }
+            ComPtr<IUIAutomationElementArray> kids;
+            if (FAILED(cur->FindAllBuildCache(TreeScope_Children, all, cache, kids.put())) || !kids) {
+                return;
+            }
+            int count = 0;
+            kids->get_Length(&count);
+            if (count > 4096) {
+                count = 4096;
+            }
+            struct Hit {
+                ComPtr<IUIAutomationElement> el;
+                ElementRect er{};
+                long long dist = 0;
+            };
+            std::vector<Hit> hits;
+            for (int i = 0; i < count; ++i) {
+                if ((i & 15) == 0 && std::chrono::steady_clock::now() >= deadline) {
+                    break;
+                }
+                ComPtr<IUIAutomationElement> kid;
+                if (FAILED(kids->GetElement(i, kid.put())) || !kid) {
+                    continue;
+                }
+                BOOL offscreen = FALSE;
+                kid->get_CachedIsOffscreen(&offscreen);
+                RECT rc{};
+                if (offscreen || FAILED(kid->get_CachedBoundingRectangle(&rc)) || RectArea(rc) <= 0 ||
+                    !RectsIntersect(rc, hood) || (RectArea(anchorRect) > 0 && !RectsIntersect(rc, anchorRect))) {
+                    continue;
+                }
+                CONTROLTYPEID controlType = 0;
+                kid->get_CachedControlType(&controlType);
+                Hit h;
+                h.el = std::move(kid);
+                h.er = ElementRect{rc, MapControlType(controlType)};
+                h.dist = DistanceSqToRect(pt, rc);
+                hits.push_back(std::move(h));
+            }
+            std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+                if (a.dist != b.dist) {
+                    return a.dist < b.dist;
+                }
+                return RectArea(a.er.rect) < RectArea(b.er.rect);
+            });
+            for (Hit& h : hits) {
+                if (entries.size() >= kMaxSnapshotEntries) {
+                    return;
+                }
+                const int idx = static_cast<int>(entries.size());
+                entries.push_back(SnapshotEntry{h.er.rect, h.er.kind, parentIdx});
+                // Recurse only into containers and into the hit containing the point:
+                // a sibling control's own children cannot change sibling hit-testing,
+                // and skipping them keeps the walk (and wire) small.
+                if (IsRegionElementKind(h.er.kind) || ::PtInRect(&h.er.rect, pt) != FALSE) {
+                    visit(h.el.p, idx, depth + 1);
+                }
+            }
+        };
+    visit(anchorEl, 0, 0);
+}
+
+void CollectSnapshotViaMsaa(IAccessible* anchorAcc, const RECT& anchorRect, POINT pt,
+                            std::chrono::steady_clock::time_point deadline,
+                            std::vector<SnapshotEntry>& entries) {
+    const RECT hood = SnapshotNeighbourhood(pt, anchorRect);
+    const std::function<void(IAccessible*, int, int)> visit =
+        [&](IAccessible* acc, int parentIdx, int depth) {
+            if (depth >= kSnapshotMaxDepth || entries.size() >= kMaxSnapshotEntries ||
+                std::chrono::steady_clock::now() >= deadline) {
+                return;
+            }
+            long count = 0;
+            if (FAILED(acc->get_accChildCount(&count)) || count <= 0) {
+                return;
+            }
+            if (count > 4096) {
+                count = 4096;
+            }
+            struct Hit {
+                ComPtr<IAccessible> childAcc;
+                RECT rc{};
+                long role = -1;
+                long long dist = 0;
+            };
+            std::vector<Hit> hits;
+            for (long i = 1; i <= count; ++i) {
+                // Each accChild call is cross-process and can block for tens of ms on a
+                // slow provider; stop scanning at the deadline instead of after it.
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    break;
+                }
+                // get_accChild takes the child VARIANT (VT_I4 id) and returns the child
+                // dispatch, or null for a simple child addressed on this object itself.
+                VARIANT childVar{};
+                ::VariantInit(&childVar);
+                childVar.vt = VT_I4;
+                childVar.lVal = i;
+                IDispatch* disp = nullptr;
+                const HRESULT hrChild = acc->get_accChild(childVar, &disp);
+                RECT rc{};
+                long role = -1;
+                ComPtr<IAccessible> childAcc;
+                long w = 0, h = 0;
+                if (hrChild == S_OK && disp) {
+                    const HRESULT hrQ = disp->QueryInterface(
+                        __uuidof(IAccessible), reinterpret_cast<void**>(childAcc.put()));
+                    disp->Release();
+                    if (FAILED(hrQ) || !childAcc) {
+                        ::VariantClear(&childVar);
+                        continue;
+                    }
+                    VARIANT self{};
+                    ::VariantInit(&self);
+                    self.vt = VT_I4;
+                    self.lVal = 0;
+                    childAcc->accLocation(&rc.left, &rc.top, &w, &h, self);
+                    VARIANT roleVar{};
+                    ::VariantInit(&roleVar);
+                    if (SUCCEEDED(childAcc->get_accRole(self, &roleVar)) && roleVar.vt == VT_I4) {
+                        role = roleVar.lVal;
+                    }
+                    ::VariantClear(&roleVar);
+                    ::VariantClear(&self);
+                } else {
+                    if (disp) {
+                        disp->Release();
+                    }
+                    acc->accLocation(&rc.left, &rc.top, &w, &h, childVar);
+                    VARIANT roleVar{};
+                    ::VariantInit(&roleVar);
+                    if (SUCCEEDED(acc->get_accRole(childVar, &roleVar)) && roleVar.vt == VT_I4) {
+                        role = roleVar.lVal;
+                    }
+                    ::VariantClear(&roleVar);
+                }
+                ::VariantClear(&childVar);
+                rc.right = rc.left + w;
+                rc.bottom = rc.top + h;
+                if (RectArea(rc) <= 0 || !RectsIntersect(rc, hood) ||
+                    (RectArea(anchorRect) > 0 && !RectsIntersect(rc, anchorRect))) {
+                    continue;
+                }
+                Hit hit;
+                hit.childAcc = std::move(childAcc);
+                hit.rc = rc;
+                hit.role = role;
+                hit.dist = DistanceSqToRect(pt, rc);
+                hits.push_back(std::move(hit));
+            }
+            std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+                if (a.dist != b.dist) {
+                    return a.dist < b.dist;
+                }
+                return RectArea(a.rc) < RectArea(b.rc);
+            });
+            for (Hit& h : hits) {
+                if (entries.size() >= kMaxSnapshotEntries) {
+                    return;
+                }
+                const int idx = static_cast<int>(entries.size());
+                entries.push_back(SnapshotEntry{h.rc, MapMsaaRole(h.role), parentIdx});
+                if (h.childAcc &&
+                    (IsRegionElementKind(MapMsaaRole(h.role)) || ::PtInRect(&h.rc, pt) != FALSE)) {
+                    visit(h.childAcc.p, idx, depth + 1);
+                }
+            }
+        };
+    visit(anchorAcc, 0, 0);
+}
+
+struct UiaQueryResult {
+    std::vector<ElementRect> chain;
+    ElementSnapshot snapshot;
+};
+
+ElementSnapshot CollectSnapshot(const ChainCandidate* winner, IUIAutomationElement* root, HWND target,
+                                IUIAutomationCacheRequest* cache, IUIAutomationCondition* all, POINT pt,
+                                std::chrono::steady_clock::time_point queryDeadline) {
+    ElementSnapshot snap;
+    const std::vector<ElementRect>* rects = winner ? &winner->rects : nullptr;
+    const int anchorIdx = rects ? SnapshotAnchorIndex(*rects) : -1;
+    if (rects && anchorIdx >= 0) {
+        snap.anchorPath.assign(rects->begin(), rects->begin() + anchorIdx + 1);
+    }
+    RECT anchorRect{};
+    ElementKind anchorKind = ElementKind::Window;
+    if (rects && anchorIdx >= 0) {
+        anchorRect = (*rects)[static_cast<size_t>(anchorIdx)].rect;
+        anchorKind = (*rects)[static_cast<size_t>(anchorIdx)].kind;
+    } else if (!::GetWindowRect(target, &anchorRect)) {
+        anchorRect = RECT{pt.x, pt.y, pt.x + 1, pt.y + 1};
+    }
+    snap.entries.push_back(SnapshotEntry{anchorRect, anchorKind, -1});
+    const auto now = std::chrono::steady_clock::now();
+    const auto hardDeadline = queryDeadline + kSnapshotDeadlineSlack;
+    if (now > hardDeadline) {
+        return snap;  // anchor only: protects the tray's reply timeout on slow chains
+    }
+    const auto snapDeadline = (std::min)(now + kSnapshotBudget, hardDeadline);
+    bool triedMsaaAnchor = false;
+    if (winner && anchorIdx >= 0 && anchorIdx < static_cast<int>(winner->uiaElements.size()) &&
+        winner->uiaElements[static_cast<size_t>(anchorIdx)] && cache && all) {
+        CollectSnapshotViaUia(winner->uiaElements[static_cast<size_t>(anchorIdx)].p, cache, all,
+                              anchorRect, pt, snapDeadline, snap.entries);
+    } else if (winner && anchorIdx >= 0 && anchorIdx < static_cast<int>(winner->msaaElements.size()) &&
+               winner->msaaElements[static_cast<size_t>(anchorIdx)]) {
+        triedMsaaAnchor = true;
+        CollectSnapshotViaMsaa(winner->msaaElements[static_cast<size_t>(anchorIdx)].p, anchorRect, pt,
+                               snapDeadline, snap.entries);
+    } else if (anchorIdx < 0 && winner && !winner->msaaElements.empty() && winner->msaaElements[0]) {
+        triedMsaaAnchor = true;
+        CollectSnapshotViaMsaa(winner->msaaElements[0].p, anchorRect, pt, snapDeadline, snap.entries);
+    } else if (root && cache && all) {
+        CollectSnapshotViaUia(root, cache, all, anchorRect, pt, snapDeadline, snap.entries);
+    }
+    // Generic OLEACC anchor objects (classic Win32 panes) often enumerate no children at
+    // all. When the MSAA walk found nothing below the anchor, retry from the UIA window
+    // root with a fresh slice of the remaining overall budget: its HWND-proxy tree still
+    // lists the child controls.
+    if (triedMsaaAnchor && snap.entries.size() < 2 && root && cache && all) {
+        const auto fbNow = std::chrono::steady_clock::now();
+        if (fbNow < hardDeadline) {
+            const auto fbDeadline = (std::min)(fbNow + kSnapshotBudget, hardDeadline);
+            CollectSnapshotViaUia(root, cache, all, anchorRect, pt, fbDeadline, snap.entries);
+        }
+    }
+    return snap;
+}
+
+UiaQueryResult QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cache,
+                             IUIAutomationCondition* all, IUIAutomationTreeWalker* walker,
+                             HWND target, POINT pt,
+                             std::chrono::steady_clock::time_point deadline, bool& pointPathUseless) {
     ComPtr<IUIAutomationElement> root;
     if (FAILED(uia->ElementFromHandle(target, root.put())) || !root) {
         return {};
     }
-    if (auto viaPoint = QueryChainViaElementFromPoint(uia, walker, cache, root.p, target, pt, deadline)) {
-        return std::move(*viaPoint);
+    std::optional<ChainCandidate> winner;
+    // The ElementFromPoint attempt only ever wins while nothing covers the point, which in
+    // production is at most the first query of a session (the overlay then covers every
+    // point). Measured under a cover it costs ~3-10 ms on every point and always fails, so
+    // latch it off after the first failure for the rest of the helper session.
+    if (!pointPathUseless) {
+        auto viaPoint = QueryChainViaElementFromPoint(uia, walker, cache, root.p, target, pt, deadline);
+        if (viaPoint) {
+            winner = std::move(*viaPoint);
+        } else {
+            pointPathUseless = true;
+        }
     }
-    // Under a covering window (the capture overlay) ElementFromPoint always fails above.
-    // The anchored MSAA hit test finds the innermost element inside the target regardless
-    // of z-order. A chain ending in a control is complete; a region-ending MSAA chain is
-    // compared with the scoped descent below (the last fallback), which can reach deeper
-    // leaves in trees whose MSAA view is coarse (measured: Edge page content, Explorer
-    // tab bar), while the descent alone stays shallow in trees it cannot trigger or
-    // afford to walk (measured: Explorer nav tree items via MSAA, Win32 dialogs).
-    auto viaMsaa = QueryChainViaMsaa(uia, walker, cache, root.p, target, pt, deadline);
-    if (viaMsaa && !viaMsaa->empty() && IsControlElementKind(viaMsaa->back().kind)) {
-        return std::move(*viaMsaa);
-    }
-    DescentState st;
-    st.cache = cache;
-    st.all = all;
-    st.pt = pt;
-    st.deadline = deadline;
-    Descend(root.p, st);
-    if (viaMsaa && !viaMsaa->empty()) {
-        // The descent wins when it reached a strictly smaller leaf (raw depth alone is
-        // misleading: MSAA parent chains carry window/client duplicate pairs).
-        const long long msaaLeafArea = RectArea(viaMsaa->back().rect);
-        if (!st.best.empty()) {
-            const long long descentLeafArea = RectArea(st.best.back().rect);
-            if (descentLeafArea < msaaLeafArea ||
-                (descentLeafArea == msaaLeafArea && st.best.size() > viaMsaa->size())) {
-                return st.best;
+    if (!winner) {
+        // Under a covering window (the capture overlay) ElementFromPoint always fails above.
+        // The anchored MSAA hit test finds the innermost element inside the target regardless
+        // of z-order. A chain ending in a control is complete; a region-ending MSAA chain is
+        // compared with the scoped descent below (the last fallback), which can reach deeper
+        // leaves in trees whose MSAA view is coarse (measured: Edge page content, Explorer
+        // tab bar), while the descent alone stays shallow in trees it cannot trigger or
+        // afford to walk (measured: Explorer nav tree items via MSAA, Win32 dialogs).
+        auto viaMsaa = QueryChainViaMsaa(uia, walker, cache, root.p, target, pt, deadline);
+        if (viaMsaa && !viaMsaa->rects.empty() && IsControlElementKind(viaMsaa->rects.back().kind)) {
+            winner = std::move(*viaMsaa);
+        } else {
+            DescentState st;
+            st.cache = cache;
+            st.all = all;
+            st.pt = pt;
+            st.deadline = deadline;
+            Descend(root.p, st);
+            ChainCandidate descentCand;
+            descentCand.rects = st.best;
+            descentCand.uiaElements = std::move(st.bestElements);
+            if (viaMsaa && !viaMsaa->rects.empty()) {
+                // The descent wins when it reached a strictly smaller leaf (raw depth alone is
+                // misleading: MSAA parent chains carry window/client duplicate pairs).
+                const long long msaaLeafArea = RectArea(viaMsaa->rects.back().rect);
+                bool descentWins = false;
+                if (!descentCand.rects.empty()) {
+                    const long long descentLeafArea = RectArea(descentCand.rects.back().rect);
+                    descentWins = descentLeafArea < msaaLeafArea ||
+                                  (descentLeafArea == msaaLeafArea &&
+                                   descentCand.rects.size() > viaMsaa->rects.size());
+                }
+                winner = descentWins ? std::move(descentCand) : std::move(*viaMsaa);
+            } else {
+                winner = std::move(descentCand);
             }
         }
-        return std::move(*viaMsaa);
     }
-    return st.best;
+    UiaQueryResult result;
+    if (winner) {
+        result.chain = winner->rects;
+    }
+    result.snapshot = CollectSnapshot(winner ? &*winner : nullptr, root.p, target, cache, all, pt, deadline);
+    return result;
 }
 
 // Chromium-based browsers (Chrome, Edge, Electron) only build the web-content accessibility tree
@@ -719,17 +1087,21 @@ void HelperLoop(HANDLE in, HANDLE out) {
             }
         }
     }
+    bool pointPathUseless = false;
     for (;;) {
         WireRequest req;
         if (!ReadExact(in, &req, sizeof(req)) || req.magic != kWireMagic) {
             break;  // parent closed the pipe (or is gone)
         }
-        std::vector<ElementRect> elements;
+        UiaQueryResult query;
         if (uia && cache && all) {
-            elements = QueryUiaChain(uia.p, cache.p, all.p, walker ? walker.p : nullptr,
-                                     reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)),
-                                     POINT{req.x, req.y}, std::chrono::steady_clock::now() + kQueryBudget);
+            query = QueryUiaChain(uia.p, cache.p, all.p, walker ? walker.p : nullptr,
+                                  reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)),
+                                  POINT{req.x, req.y}, std::chrono::steady_clock::now() + kQueryBudget,
+                                  pointPathUseless);
         }
+        std::vector<ElementRect>& elements = query.chain;
+        const int anchorIndex = SnapshotAnchorIndex(elements);
         if (elements.size() > kMaxWireRects) {
             elements.resize(kMaxWireRects);
         }
@@ -738,9 +1110,28 @@ void HelperLoop(HANDLE in, HANDLE out) {
             wire[i].rc = elements[i].rect;
             wire[i].kind = static_cast<int32_t>(elements[i].kind);
         }
-        const uint32_t count = static_cast<uint32_t>(wire.size());
-        if (!WriteExact(out, &count, sizeof(count)) ||
-            (count > 0 && !WriteExact(out, wire.data(), static_cast<DWORD>(count * sizeof(WireElement))))) {
+        std::vector<SnapshotEntry>& snapEntries = query.snapshot.entries;
+        if (snapEntries.size() > kMaxSnapshotEntries) {
+            snapEntries.resize(kMaxSnapshotEntries);
+        }
+        if (anchorIndex >= static_cast<int>(elements.size())) {
+            snapEntries.clear();  // anchor fell outside the truncated chain: no usable snapshot
+        }
+        std::vector<WireSnapshotElement> snapWire(snapEntries.size());
+        for (size_t i = 0; i < snapEntries.size(); ++i) {
+            snapWire[i].rc = snapEntries[i].rect;
+            snapWire[i].kind = static_cast<int32_t>(snapEntries[i].kind);
+            snapWire[i].parent = snapEntries[i].parent;
+        }
+        WireReplyHeader header;
+        header.chainCount = static_cast<uint32_t>(wire.size());
+        header.snapshotCount = static_cast<uint32_t>(snapWire.size());
+        header.anchorIndex = anchorIndex;
+        if (!WriteExact(out, &header, sizeof(header)) ||
+            (!wire.empty() &&
+             !WriteExact(out, wire.data(), static_cast<DWORD>(wire.size() * sizeof(WireElement)))) ||
+            (!snapWire.empty() &&
+             !WriteExact(out, snapWire.data(), static_cast<DWORD>(snapWire.size() * sizeof(WireSnapshotElement))))) {
             break;
         }
     }
@@ -887,26 +1278,86 @@ struct ElementProbe::State {
 
 namespace {
 
-// Waits until `size` bytes can be read without blocking (false on timeout, stop or a dead child).
-bool WaitForBytes(HelperSession& s, ElementProbe::State& st, DWORD size, std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    for (;;) {
-        DWORD avail = 0;
-        if (!::PeekNamedPipe(s.fromChild, nullptr, 0, nullptr, &avail, nullptr)) {
-            return false;
-        }
-        if (avail >= size) {
-            return true;
-        }
-        if (st.stop.load() || std::chrono::steady_clock::now() >= deadline) {
-            return false;
-        }
-        ::Sleep(1);
+// Reads exactly `size` bytes with a deadline. The previous PeekNamedPipe + Sleep(1) poll
+// quantized every reply to the 15.6 ms timer tick (~7-14 ms measured overhead per answer);
+// an overlapped read wakes the instant the helper's bytes land instead.
+bool ReadWithTimeout(HANDLE h, void* buf, DWORD size, ElementProbe::State& st,
+                     std::chrono::milliseconds timeout) {
+    if (size == 0) {
+        return true;
     }
+    HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) {
+        return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    auto* p = static_cast<uint8_t*>(buf);
+    DWORD total = 0;
+    bool overlappedUsable = true;
+    bool ok = false;
+    while (total < size) {
+        DWORD got = 0;
+        if (!overlappedUsable) {
+            // Fallback if this platform refuses overlapped reads on the pipe: a plain
+            // blocking read still waits in the kernel (no tick quantization), just
+            // without the deadline.
+            if (!::ReadFile(h, p + total, size - total, &got, nullptr) || got == 0) {
+                break;
+            }
+            total += got;
+            continue;
+        }
+        ::ResetEvent(ev);
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
+        const BOOL rd = ::ReadFile(h, p + total, size - total, &got, &ov);
+        if (!rd) {
+            if (::GetLastError() == ERROR_INVALID_PARAMETER) {
+                overlappedUsable = false;
+                continue;
+            }
+            if (::GetLastError() != ERROR_IO_PENDING) {
+                break;
+            }
+            bool completed = false;
+            while (!completed) {
+                const auto now = std::chrono::steady_clock::now();
+                if (st.stop.load() || now >= deadline) {
+                    ::CancelIoEx(h, &ov);
+                    ::WaitForSingleObject(ev, 100);
+                    break;
+                }
+                const long long remaining =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                const DWORD waitMs = static_cast<DWORD>((std::min)(remaining, 20LL));
+                const DWORD dw = ::WaitForSingleObject(ev, waitMs);
+                if (dw == WAIT_OBJECT_0) {
+                    completed = true;
+                } else if (dw != WAIT_TIMEOUT) {
+                    break;
+                }
+            }
+            if (!completed || !::GetOverlappedResult(h, &ov, &got, TRUE)) {
+                break;
+            }
+        }
+        if (got == 0) {
+            break;
+        }
+        total += got;
+    }
+    ok = total == size;
+    ::CloseHandle(ev);
+    return ok;
 }
 
+struct HelperReply {
+    std::vector<ElementRect> elements;
+    ElementSnapshot snapshot;
+};
+
 // One round trip; nullopt when the helper failed (it is closed by the caller).
-std::optional<std::vector<ElementRect>> AskHelper(HelperSession& s, ElementProbe::State& st, HWND hwnd, POINT pt) {
+std::optional<HelperReply> AskHelper(HelperSession& s, ElementProbe::State& st, HWND hwnd, POINT pt) {
     WireRequest req;
     req.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
     req.x = pt.x;
@@ -915,24 +1366,144 @@ std::optional<std::vector<ElementRect>> AskHelper(HelperSession& s, ElementProbe
         return std::nullopt;
     }
     const auto timeout = s.firstReplyDone ? kReplyTimeout : kFirstReplyTimeout;
-    uint32_t count = 0;
-    if (!WaitForBytes(s, st, sizeof(count), timeout) || !ReadExact(s.fromChild, &count, sizeof(count)) ||
-        count > kMaxWireRects) {
+    WireReplyHeader header;
+    if (!ReadWithTimeout(s.fromChild, &header, sizeof(header), st, timeout) ||
+        header.chainCount > kMaxWireRects || header.snapshotCount > kMaxSnapshotEntries) {
         return std::nullopt;
     }
-    std::vector<WireElement> wire(count);
-    if (count > 0 &&
-        (!WaitForBytes(s, st, static_cast<DWORD>(count * sizeof(WireElement)), kReplyTimeout) ||
-         !ReadExact(s.fromChild, wire.data(), static_cast<DWORD>(count * sizeof(WireElement))))) {
+    std::vector<WireElement> wire(header.chainCount);
+    if (header.chainCount > 0 &&
+        !ReadWithTimeout(s.fromChild, wire.data(),
+                         static_cast<DWORD>(header.chainCount * sizeof(WireElement)), st, kReplyTimeout)) {
+        return std::nullopt;
+    }
+    std::vector<WireSnapshotElement> snapWire(header.snapshotCount);
+    if (header.snapshotCount > 0 &&
+        !ReadWithTimeout(s.fromChild, snapWire.data(),
+                         static_cast<DWORD>(header.snapshotCount * sizeof(WireSnapshotElement)), st,
+                         kReplyTimeout)) {
         return std::nullopt;
     }
     s.firstReplyDone = true;
-    std::vector<ElementRect> elements;
-    elements.reserve(count);
+    HelperReply reply;
+    reply.elements.reserve(header.chainCount);
     for (const WireElement& w : wire) {
-        elements.push_back(ElementRect{w.rc, KindFromWire(w.kind)});
+        reply.elements.push_back(ElementRect{w.rc, KindFromWire(w.kind)});
     }
-    return elements;
+    // Rebuild the snapshot (anchor path is the chain prefix up to the anchor); drop it
+    // whole when the wire shape is not a preorder tree under a parentless anchor.
+    if (header.snapshotCount > 0 && header.anchorIndex >= -1 &&
+        (header.anchorIndex < 0 || header.anchorIndex < static_cast<int>(reply.elements.size()))) {
+        bool shapeOk = !snapWire.empty() && snapWire[0].parent == -1;
+        for (size_t i = 1; shapeOk && i < snapWire.size(); ++i) {
+            shapeOk = snapWire[i].parent >= 0 && snapWire[i].parent < static_cast<int>(i);
+        }
+        if (shapeOk) {
+            ElementSnapshot& snap = reply.snapshot;
+            if (header.anchorIndex >= 0) {
+                snap.anchorPath.assign(reply.elements.begin(),
+                                       reply.elements.begin() + header.anchorIndex + 1);
+            }
+            snap.entries.reserve(snapWire.size());
+            for (const WireSnapshotElement& w : snapWire) {
+                snap.entries.push_back(
+                    SnapshotEntry{w.rc, KindFromWire(w.kind), static_cast<int>(w.parent)});
+            }
+        }
+    }
+    return reply;
+}
+
+// Tray-side snapshot for the Win32 fallback path (helper dead or UIA empty): the anchor
+// child's descendant windows near the point, so classic dialogs stay instant even then.
+// Descent windows are all Pane kind, mirroring QueryWin32ChildChain.
+struct Win32SnapshotCtx {
+    HWND anchor = nullptr;
+    RECT hood{};
+    ElementSnapshot* snap = nullptr;
+    std::vector<std::pair<HWND, int>> byHwnd;
+};
+
+BOOL CALLBACK Win32SnapshotEnumCb(HWND h, LPARAM lp) {
+    auto* ctx = reinterpret_cast<Win32SnapshotCtx*>(lp);
+    if (ctx->snap->entries.size() >= kMaxSnapshotEntries) {
+        return FALSE;
+    }
+    if (!::IsWindowVisible(h)) {
+        return TRUE;
+    }
+    RECT rc{};
+    if (!::GetWindowRect(h, &rc) || RectArea(rc) <= 0 || !RectsIntersect(rc, ctx->hood)) {
+        return TRUE;
+    }
+    // Nearest kept ancestor (the direct parent may have been filtered out).
+    int parentIdx = 0;
+    for (HWND p = ::GetParent(h); p && p != ctx->anchor; p = ::GetParent(p)) {
+        bool found = false;
+        for (const auto& [hw, idx] : ctx->byHwnd) {
+            if (hw == p) {
+                parentIdx = idx;
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            break;
+        }
+    }
+    const int idx = static_cast<int>(ctx->snap->entries.size());
+    ctx->snap->entries.push_back(SnapshotEntry{rc, ElementKind::Pane, parentIdx});
+    ctx->byHwnd.push_back({h, idx});
+    return TRUE;
+}
+
+ElementSnapshot BuildWin32Snapshot(HWND target, POINT pt, const std::vector<ElementRect>& chainRects) {
+    ElementSnapshot snap;
+    if (!target || !::IsWindow(target)) {
+        return snap;
+    }
+    std::vector<HWND> pathHwnds;
+    std::vector<RECT> pathRects;
+    HWND parent = target;
+    for (int depth = 0; depth < kMaxDepth; ++depth) {
+        POINT client = pt;
+        if (!::ScreenToClient(parent, &client)) {
+            break;
+        }
+        HWND child = ::ChildWindowFromPointEx(parent, client, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+        if (!child || child == parent) {
+            break;
+        }
+        RECT rc{};
+        if (!::GetWindowRect(child, &rc)) {
+            break;
+        }
+        pathHwnds.push_back(child);
+        pathRects.push_back(rc);
+        parent = child;
+    }
+    const int anchorIdx = SnapshotAnchorIndex(chainRects);
+    const bool hasAnchor = anchorIdx >= 0 && anchorIdx < static_cast<int>(pathHwnds.size());
+    const HWND anchorHwnd = hasAnchor ? pathHwnds[static_cast<size_t>(anchorIdx)] : target;
+    RECT anchorRect{};
+    if (hasAnchor) {
+        anchorRect = pathRects[static_cast<size_t>(anchorIdx)];
+    } else if (!::GetWindowRect(anchorHwnd, &anchorRect)) {
+        return snap;
+    }
+    if (hasAnchor) {
+        const int keep = (std::min)(anchorIdx + 1, static_cast<int>(chainRects.size()));
+        snap.anchorPath.assign(chainRects.begin(), chainRects.begin() + keep);
+    }
+    snap.entries.push_back(
+        SnapshotEntry{anchorRect, hasAnchor ? ElementKind::Pane : ElementKind::Window, -1});
+    Win32SnapshotCtx ctx;
+    ctx.anchor = anchorHwnd;
+    ctx.hood = SnapshotNeighbourhood(pt, anchorRect);
+    ctx.snap = &snap;
+    ctx.byHwnd.push_back({anchorHwnd, 0});
+    ::EnumChildWindows(anchorHwnd, Win32SnapshotEnumCb, reinterpret_cast<LPARAM>(&ctx));
+    return snap;
 }
 
 void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
@@ -965,8 +1536,32 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         res.hwnd = hwnd;
         res.point = pt;
         if (session.process) {
-            if (auto elements = AskHelper(session, *st, hwnd, pt)) {
-                res.elements = std::move(*elements);
+            if (auto reply = AskHelper(session, *st, hwnd, pt)) {
+                res.elements = std::move(reply->elements);
+                res.snapshot = std::move(reply->snapshot);
+                // Classic Win32 anchors often enumerate no MSAA children (measured: the
+                // helper snapshot stays anchor-only while its UIA retry also times out).
+                // Fall back to the local Win32 descendant snapshot when it provably
+                // describes the same subtree: either the anchor rectangles are exactly
+                // equal, or the Win32 walk is window-anchored and its deepest entry at
+                // the query point is exactly the helper chain's leaf rectangle (the
+                // leaf is a real child window, as in classic dialogs).
+                if (res.snapshot.entries.size() < 2 && !res.snapshot.anchorPath.empty()) {
+                    ElementSnapshot winSnap = BuildWin32Snapshot(hwnd, pt, res.elements);
+                    bool anchorMatches = !winSnap.anchorPath.empty() &&
+                                         ::EqualRect(&winSnap.anchorPath.back().rect,
+                                                     &res.snapshot.anchorPath.back().rect) != FALSE;
+                    bool leafMatches = false;
+                    if (winSnap.anchorPath.empty() && !res.elements.empty()) {
+                        const int best = FindSnapshotEntryAt(winSnap, pt);
+                        leafMatches = best >= 0 &&
+                                      ::EqualRect(&winSnap.entries[static_cast<size_t>(best)].rect,
+                                                  &res.elements.back().rect) != FALSE;
+                    }
+                    if (winSnap.entries.size() >= 2 && (anchorMatches || leafMatches)) {
+                        res.snapshot = std::move(winSnap);
+                    }
+                }
             } else {
                 session.Close();  // hung, crashed or unreadable: Win32 children only from now on
             }
@@ -976,6 +1571,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         }
         if (res.elements.empty()) {
             res.elements = QueryWin32ChildChain(hwnd, pt);
+            res.snapshot = BuildWin32Snapshot(hwnd, pt, res.elements);
         }
 
         HWND notify = nullptr;
