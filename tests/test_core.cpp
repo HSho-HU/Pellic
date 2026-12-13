@@ -974,6 +974,89 @@ void TestWindowSnap() {
 
     ASSERT_TRUE(!pellic::FindWindowAtPoint(mockRects, POINT{10, 10}, hit));
 
+    // Class filter (pure): the desktop classes stay excluded, both taskbar classes are kept.
+    ASSERT_TRUE(pellic::IsExcludedDesktopClassName(L"Progman"));
+    ASSERT_TRUE(pellic::IsExcludedDesktopClassName(L"WorkerW"));
+    ASSERT_TRUE(!pellic::IsExcludedDesktopClassName(L"Shell_TrayWnd"));
+    ASSERT_TRUE(!pellic::IsExcludedDesktopClassName(L"Shell_SecondaryTrayWnd"));
+    ASSERT_TRUE(!pellic::IsExcludedDesktopClassName(L"SomeWindow"));
+    ASSERT_TRUE(pellic::IsTaskbarClassName(L"Shell_TrayWnd"));
+    ASSERT_TRUE(pellic::IsTaskbarClassName(L"Shell_SecondaryTrayWnd"));
+    ASSERT_TRUE(!pellic::IsTaskbarClassName(L"Progman"));
+    ASSERT_TRUE(!pellic::IsTaskbarClassName(L"WorkerW"));
+    ASSERT_TRUE(!pellic::IsTaskbarClassName(L""));
+
+    // Auto-hidden taskbar: only a 1-2 px reveal strip (or nothing) is on the monitor.
+    {
+        const RECT mon{0, 0, 2560, 1440};
+        const RECT shown{0, 1392, 2560, 1440};        // 48 px bottom taskbar
+        const RECT strip2{0, 1438, 2560, 1486};       // 2 px visible, rest below the monitor
+        const RECT strip1{0, 1439, 2560, 1487};       // 1 px visible
+        const RECT offscreen{0, 1440, 2560, 1488};    // fully below the monitor
+        const RECT leftShown{0, 0, 48, 1440};         // vertical taskbar
+        const RECT leftStrip{-46, 0, 2, 1440};        // 2 px visible at the left edge
+        ASSERT_TRUE(pellic::IsVisibleTaskbarRect(shown, mon));
+        ASSERT_TRUE(!pellic::IsVisibleTaskbarRect(strip2, mon));
+        ASSERT_TRUE(!pellic::IsVisibleTaskbarRect(strip1, mon));
+        ASSERT_TRUE(!pellic::IsVisibleTaskbarRect(offscreen, mon));
+        ASSERT_TRUE(pellic::IsVisibleTaskbarRect(leftShown, mon));
+        ASSERT_TRUE(!pellic::IsVisibleTaskbarRect(leftStrip, mon));
+        ASSERT_TRUE(!pellic::IsVisibleTaskbarRect(RECT{0, 0, 0, 0}, mon));
+        // Unknown monitor: the rect itself is judged.
+        ASSERT_TRUE(pellic::IsVisibleTaskbarRect(shown, RECT{}));
+        ASSERT_TRUE(!pellic::IsVisibleTaskbarRect(RECT{0, 1438, 2560, 1440}, RECT{}));  // 2 px tall itself
+
+        // Rect choice: visible beats off-screen; ties go to DWM; missing sources fall back.
+        const RECT dwmShown{0, 1392, 2560, 1440};
+        const RECT winShown{0, 1392, 2560, 1440};
+        const RECT dwmOff{0, 1440, 2560, 1488};
+        { const RECT got = pellic::ChooseTaskbarRect(dwmShown, true, winShown, true, mon); ASSERT_TRUE(::EqualRect(&got, &dwmShown) != FALSE); }
+        { const RECT got = pellic::ChooseTaskbarRect(dwmOff, true, winShown, true, mon); ASSERT_TRUE(::EqualRect(&got, &winShown) != FALSE); }
+        { const RECT got = pellic::ChooseTaskbarRect(dwmShown, true, dwmOff, true, mon); ASSERT_TRUE(::EqualRect(&got, &dwmShown) != FALSE); }
+        { const RECT got = pellic::ChooseTaskbarRect(RECT{}, false, winShown, true, mon); ASSERT_TRUE(::EqualRect(&got, &winShown) != FALSE); }
+        { const RECT got = pellic::ChooseTaskbarRect(dwmShown, true, RECT{}, false, mon); ASSERT_TRUE(::EqualRect(&got, &dwmShown) != FALSE); }
+        { const RECT got = pellic::ChooseTaskbarRect(RECT{}, false, RECT{}, false, mon); ASSERT_TRUE(got.right == 0 && got.bottom == 0); }
+    }
+
+    // Taskbar sub-windows fully on the taskbar strip are dropped and never steal the hover.
+    {
+        const RECT taskbar{0, 1392, 2560, 1440};
+        const RECT island{100, 1392, 900, 1440};      // XAML island hosted in the taskbar
+        const RECT tray{2276, 1392, 2560, 1440};      // tray notify area
+        const RECT flyout{100, 900, 900, 1394};       // overflow flyout above the taskbar (kept)
+        ASSERT_TRUE(pellic::RectFullyContains(taskbar, island));
+        ASSERT_TRUE(pellic::RectFullyContains(taskbar, taskbar));
+        ASSERT_TRUE(!pellic::RectFullyContains(taskbar, flyout));
+        ASSERT_TRUE(!pellic::RectFullyContains(taskbar, RECT{}));
+
+        std::vector<pellic::WindowSnapRect> rects = {
+            {reinterpret_cast<HWND>(10), island, false},
+            {reinterpret_cast<HWND>(11), flyout, false},
+            {reinterpret_cast<HWND>(12), taskbar, true},
+            {reinterpret_cast<HWND>(13), tray, false},
+        };
+        pellic::RemoveTaskbarSubWindows(rects);
+        ASSERT_EQ(rects.size(), size_t{2});  // flyout + taskbar remain; island/tray dropped
+        ASSERT_TRUE(rects[0].hwnd == reinterpret_cast<HWND>(11));
+        ASSERT_TRUE(rects[1].isTaskbar);
+
+        // Even with the sub-window listed first, hovering the strip snaps to the taskbar.
+        std::vector<pellic::WindowSnapRect> stacked = {
+            {reinterpret_cast<HWND>(10), island, false},
+            {reinterpret_cast<HWND>(12), taskbar, true},
+        };
+        ASSERT_TRUE(pellic::FindWindowAtPoint(stacked, POINT{500, 1420}, hit));
+        ASSERT_EQ(hit.top, 1392);
+        ASSERT_EQ(hit.bottom, 1440);
+        // Hovering the flyout (not on the strip) still snaps to the flyout.
+        std::vector<pellic::WindowSnapRect> withFlyout = {
+            {reinterpret_cast<HWND>(11), flyout, false},
+            {reinterpret_cast<HWND>(12), taskbar, true},
+        };
+        ASSERT_TRUE(pellic::FindWindowAtPoint(withFlyout, POINT{500, 1000}, hit));
+        ASSERT_EQ(hit.top, 900);
+    }
+
     // Live enumeration smoke check
     if (pellic_test::SkipInteractive()) {
         pellic_test::ReportSkip("live window enumeration");
@@ -2163,6 +2246,73 @@ void TestElementSnapLogic() {
         ASSERT_EQ(lv, 2);  // clamped at the window
         const RECT none = pellic::RectForLevelsUp({}, 0);
         ASSERT_TRUE(none.right == 0 && none.bottom == 0);
+    }
+
+    // Display level: the whole display above the window, reached only by the wheel.
+    {
+        using EK = pellic::ElementKind;
+        const RECT mon{0, 0, 1920, 1080};
+        const std::vector<pellic::ElementRect> raw = {{{100, 100, 900, 400}, EK::Document}, {{150, 150, 500, 390}, EK::Pane}};
+        const auto windowChain = pellic::BuildElementChain(win, raw, virt, 120);
+        ASSERT_EQ(windowChain.size(), size_t{3});
+
+        const auto chain = pellic::WithDisplayLevel(windowChain, mon, virt);
+        ASSERT_EQ(chain.size(), size_t{4});
+        ASSERT_TRUE(::EqualRect(&chain[0], &mon) != FALSE);   // display is outermost
+        ASSERT_TRUE(::EqualRect(&chain[1], &win) != FALSE);   // then the window
+        ASSERT_TRUE(::EqualRect(&chain[3], &windowChain[2]) != FALSE);
+
+        // Idempotent: adding the same display again changes nothing.
+        const auto again = pellic::WithDisplayLevel(chain, mon, virt);
+        ASSERT_EQ(again.size(), size_t{4});
+
+        // Default is unchanged: innermost region, else the window; never the display.
+        ASSERT_EQ(pellic::DefaultLevelsUp(chain, POINT{200, 200}, true), 0);    // innermost pane
+        ASSERT_EQ(pellic::DefaultLevelsUp(chain, POINT{700, 150}, true), 1);    // document
+        ASSERT_EQ(pellic::DefaultLevelsUp(chain, POINT{200, 650}, true), 2);    // window only
+        ASSERT_EQ(pellic::DefaultLevelsUp(chain, POINT{1500, 900}, true), 2);   // display only -> window
+        ASSERT_EQ(pellic::DefaultLevelsUp(chain, POINT{3000, 3000}, true), 2);  // outside -> window
+        // Without the flag the old behaviour is kept (outermost is the window there).
+        ASSERT_EQ(pellic::DefaultLevelsUp(windowChain, POINT{200, 650}), 2);
+
+        // Wheel: up from the innermost walks pane -> document -> window -> display (clamped),
+        // down comes back. The display is one step above the window.
+        const int n = static_cast<int>(chain.size());
+        int lv = pellic::DefaultLevelsUp(chain, POINT{200, 200}, true);
+        ASSERT_EQ(lv, 0);
+        lv = pellic::StepLevelsUp(lv, n, 1);
+        { const RECT got = pellic::RectForLevelsUp(chain, lv); ASSERT_TRUE(::EqualRect(&got, &chain[2]) != FALSE); }
+        lv = pellic::StepLevelsUp(lv, n, 1);
+        { const RECT got = pellic::RectForLevelsUp(chain, lv); ASSERT_TRUE(::EqualRect(&got, &win) != FALSE); }
+        lv = pellic::StepLevelsUp(lv, n, 1);
+        { const RECT got = pellic::RectForLevelsUp(chain, lv); ASSERT_TRUE(::EqualRect(&got, &mon) != FALSE); }
+        lv = pellic::StepLevelsUp(lv, n, 1);
+        ASSERT_EQ(lv, 3);  // clamped at the display
+        lv = pellic::StepLevelsUp(lv, n, -1);
+        { const RECT got = pellic::RectForLevelsUp(chain, lv); ASSERT_TRUE(::EqualRect(&got, &win) != FALSE); }
+        lv = pellic::StepLevelsUp(lv, n, -1);
+        lv = pellic::StepLevelsUp(lv, n, -1);
+        lv = pellic::StepLevelsUp(lv, n, -1);
+        ASSERT_EQ(lv, 0);  // clamped at the innermost
+
+        // Window-only chain (no element result, Win32 fallback with no kept children, taskbar):
+        // wheel up from the window reaches the display in one step and back.
+        const auto winOnly = pellic::WithDisplayLevel(std::vector<RECT>{win}, mon, virt);
+        ASSERT_EQ(winOnly.size(), size_t{2});
+        ASSERT_EQ(pellic::DefaultLevelsUp(winOnly, POINT{200, 200}, true), 0);  // window by default
+        { const RECT got = pellic::RectForLevelsUp(winOnly, pellic::StepLevelsUp(0, 2, 1)); ASSERT_TRUE(::EqualRect(&got, &mon) != FALSE); }
+        { const RECT got = pellic::RectForLevelsUp(winOnly, pellic::StepLevelsUp(1, 2, -1)); ASSERT_TRUE(::EqualRect(&got, &win) != FALSE); }
+
+        // Skipped when the display equals the window (maximized borderless/fullscreen), when
+        // it clips to nothing, and for an empty chain.
+        ASSERT_EQ(pellic::WithDisplayLevel(std::vector<RECT>{mon}, mon, virt).size(), size_t{1});
+        ASSERT_EQ(pellic::WithDisplayLevel(windowChain, RECT{3000, 0, 3200, 200}, virt).size(), size_t{3});
+        ASSERT_TRUE(pellic::WithDisplayLevel({}, mon, virt).empty());
+        // The display is clipped to the virtual screen (a monitor partly outside it).
+        const RECT wideMon{-100, -50, 2000, 1200};
+        const auto clipped = pellic::WithDisplayLevel(std::vector<RECT>{win}, wideMon, virt);
+        ASSERT_EQ(clipped.size(), size_t{2});
+        ASSERT_TRUE(::EqualRect(&clipped[0], &virt) != FALSE);
     }
 
     // The Win32 child fallback tolerates a bad window handle.

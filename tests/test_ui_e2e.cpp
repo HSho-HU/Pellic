@@ -605,6 +605,17 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(!desktop.Empty());
     std::vector<pellic::WindowSnapRect> windows = {{win, winRect}};
 
+    // The display the test window sits on (the outermost wheel level), clipped to the
+    // virtual screen the same way the overlay clips it.
+    RECT monRect{};
+    {
+        HMONITOR hm = ::MonitorFromRect(&winRect, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        ASSERT_TRUE(hm != nullptr && ::GetMonitorInfoW(hm, &mi) != FALSE);
+        ASSERT_TRUE(::IntersectRect(&monRect, &mi.rcMonitor, &virtualRect) != FALSE);
+    }
+
     pellic::CaptureOverlay overlay;
     bool finished = false;
     pellic::CaptureResult result{};
@@ -656,11 +667,17 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     moveTo(onButton);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
 
-    // On the large pane: wheel up walks out to the window, wheel down comes back (clamped at the pane).
+    // On the large pane: wheel up walks out pane -> window -> whole display, wheel down
+    // comes back (clamped at the pane and at the display). The display is only a wheel
+    // level: the defaults above stayed at the pane/window.
     ASSERT_TRUE(waitHover(onPane, paneRect, 6000));
     wheel(onPane, 1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
+    wheel(onPane, 1);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), monRect));
     wheel(onPane, 3);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), monRect));
+    wheel(onPane, -1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
     wheel(onPane, -1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
