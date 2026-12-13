@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace pellic {
@@ -14,9 +15,12 @@ namespace pellic {
 // descends through the children that contain the point; the overlay's own process is never a
 // target. Win32 child windows are the fallback when UI Automation is unavailable or yields nothing.
 //
-// Everything runs on one worker thread with its own COM apartment (latest request wins). UI
-// Automation is created lazily and the worker's CoUninitialize on Stop() lets UIAutomationCore.dll
-// unload again, so nothing stays resident after the overlay closes.
+// UI Automation runs in a short-lived helper process (`Pellic.exe --element-probe`, spawned with the
+// first request, one binary request/reply per hover query over anonymous pipes) because
+// UIAutomationCore.dll never unloads from a process once it has talked to another process; the
+// resident tray must not keep it (or its memory). A worker thread in the tray owns the helper and
+// keeps one request in flight (latest wins). Stop() closes the pipe, so the helper exits at once;
+// a hung helper is terminated after a timeout and the Win32 child-window chain is used instead.
 struct ElementProbeResult {
     HWND hwnd = nullptr;
     POINT point{};
@@ -43,6 +47,14 @@ public:
 private:
     std::shared_ptr<State> state_;
 };
+
+inline constexpr wchar_t kElementProbeSwitch[] = L"--element-probe";
+
+// Entry point of the helper process (`Pellic.exe --element-probe`): serves requests on stdin/stdout.
+int RunElementProbeHelper();
+
+// Tests run from another executable; they point the probe at the built Pellic.exe.
+void SetElementProbeHelperExeForTest(const std::wstring& exePath);
 
 // Win32-only chain (ChildWindowFromPointEx descent); also used as the fallback inside the worker.
 std::vector<RECT> QueryWin32ChildChain(HWND targetWindow, POINT screenPt);

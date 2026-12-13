@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "app.h"
+#include "core/element_probe.h"
 #include "core/record_args.h"
 #include "recorder/session_ui.h"
 
@@ -129,6 +130,9 @@ int WINAPI wWinMain(
                     return pellic::kRecordExitFailed;
                 }
                 return pellic::RunRecordSession(hInstance, *sessionArgs);
+            }
+            if (arg == pellic::kElementProbeSwitch) {
+                return pellic::RunElementProbeHelper();
             }
             if (arg.starts_with(pellic::kVideoThumbSwitch)) {
                 return pellic::RunVideoThumbHelper(arg.substr(std::wstring_view(pellic::kVideoThumbSwitch).size()));

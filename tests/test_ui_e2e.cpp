@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "ci_env.h"
+#include "core/element_probe.h"
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
 #include "core/settings.h"
@@ -641,6 +642,9 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(finished && result.accepted);
     ASSERT_TRUE(NearRect(result.screenRect, buttonRect));
     ASSERT_TRUE(!overlay.IsActive());
+
+    // UI Automation lives in the helper process: this process never maps UIAutomationCore.dll
+    // because of the overlay (the test window's own provider side is not asserted here).
 
     ::DestroyWindow(win);
     ::UnregisterClassW(wc.lpszClassName, hInst);
@@ -1587,6 +1591,8 @@ int main() {
     const std::filesystem::path screenshotsDir = ParseScreenshotsDir();
     const std::filesystem::path tmpDir = GetExeDir() / L"ui_test_tmp";
     pellic::SetStorageDirOverrideForTest(tmpDir.wstring());
+    // Element snapping starts `Pellic.exe --element-probe`; never let it start this test binary.
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
 
     const std::vector<std::wstring> seededPaths = SeedTestJpegs(tmpDir);
 

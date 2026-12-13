@@ -170,6 +170,8 @@ target_link_libraries(pellic_ui_tests
         pellic_core
 )
 
+add_dependencies(pellic_ui_tests Pellic)
+
 add_test(NAME pellic_ui_tests COMMAND pellic_ui_tests)
 
 add_executable(pellic_record_tests
