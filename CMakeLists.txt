@@ -91,7 +91,18 @@ target_link_libraries(pellic_core
         gdi32
         advapi32
         oleaut32
+        oleacc
+        delayimp
 )
+
+if(MSVC)
+    # MSAA (oleacc) is used only by the short-lived --element-probe helper for its
+    # z-order-independent hit test; delay-loaded so the resident tray never maps it.
+    target_link_options(pellic_core
+        INTERFACE
+            /DELAYLOAD:oleacc.dll
+    )
+endif()
 
 # Screen recorder (runs only in the short-lived `--record-session` / `--video-thumb` child
 # processes). Media Foundation and Direct3D/DXGI are delay-loaded so the resident tray process

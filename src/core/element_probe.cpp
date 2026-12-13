@@ -2,6 +2,7 @@
 
 #include <objbase.h>
 #include <ole2.h>
+#include <oleacc.h>
 #include <oleauto.h>
 #include <uiautomation.h>
 
@@ -264,23 +265,20 @@ bool RuntimeIdsEqual(SAFEARRAY* a, SAFEARRAY* b) noexcept {
     return equal;
 }
 
-// Cheap path: the innermost element at the point plus a parent walk up to the target
-// window (one cross-process call per level, no sibling scans), with cached bounds /
-// kind / offscreen / native handle. Succeeds (possibly with an empty descendant list,
-// when the point is on the window itself) only when the walk reaches the target window;
-// the capture overlay covers the point while hovering, so there the walk reaches the
-// overlay window, fails fast, and the scoped descent below is used instead.
-std::optional<std::vector<ElementRect>> QueryChainViaElementFromPoint(
-    IUIAutomation* uia, IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
-    IUIAutomationElement* root, HWND target, POINT pt,
+// Parent walk from an element already known to sit at the point up to the target window
+// (one cross-process call per level, cached bounds / kind / offscreen / native handle).
+// Succeeds (possibly with an empty descendant list, when the point is on the window
+// itself) only when the walk reaches the target window.
+std::optional<std::vector<ElementRect>> ChainFromElementToTarget(
+    IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
+    IUIAutomationElement* root, HWND target, POINT pt, IUIAutomationElement* start,
     std::chrono::steady_clock::time_point deadline) {
-    if (!walker) {
+    if (!walker || !start) {
         return std::nullopt;
     }
     ComPtr<IUIAutomationElement> cur;
-    if (FAILED(uia->ElementFromPointBuildCache(pt, cache, cur.put())) || !cur) {
-        return std::nullopt;
-    }
+    cur.p = start;
+    cur->AddRef();
     const auto reversed = [](std::vector<ElementRect> innerFirst) {
         std::reverse(innerFirst.begin(), innerFirst.end());
         return innerFirst;
@@ -319,6 +317,272 @@ std::optional<std::vector<ElementRect>> QueryChainViaElementFromPoint(
     return std::nullopt;
 }
 
+// Cheap path: the innermost element at the point plus the parent walk above. Works only
+// when nothing covers the point; while the capture overlay covers it the walk reaches the
+// overlay window and fails fast.
+std::optional<std::vector<ElementRect>> QueryChainViaElementFromPoint(
+    IUIAutomation* uia, IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
+    IUIAutomationElement* root, HWND target, POINT pt,
+    std::chrono::steady_clock::time_point deadline) {
+    if (!walker) {
+        return std::nullopt;
+    }
+    ComPtr<IUIAutomationElement> cur;
+    if (FAILED(uia->ElementFromPointBuildCache(pt, cache, cur.put())) || !cur) {
+        return std::nullopt;
+    }
+    return ChainFromElementToTarget(walker, cache, root, target, pt, cur.p, deadline);
+}
+
+// ---- z-order-independent hit test (MSAA anchored on the target window) ----------------------
+// ElementFromPoint is global: under the topmost capture overlay it returns the overlay, never
+// the target. MSAA hit testing is anchored instead: AccessibleObjectFromWindow on a window
+// that belongs to the target (its deepest Win32 child under the point, or the target itself)
+// plus recursive accHitTest finds the innermost accessible at the screen point regardless of
+// what covers the point in z-order. The hit is converted back to a UIA element
+// (ElementFromIAccessibleBuildCache, childId included for simple elements) and the parent
+// walk above yields the chain; when conversion is refused (generic OLEACC objects of classic
+// Win32 / XAML-island windows), the MSAA parent chain itself (accParent + accLocation +
+// accRole) is the fallback chain. MSAA runs only here in the helper process (oleacc.dll is
+// delay-loaded); the tray never calls it.
+
+HWND DeepestChildHwnd(HWND target, POINT pt) {
+    HWND cur = target;
+    for (int depth = 0; depth < kMaxDepth; ++depth) {
+        POINT client = pt;
+        if (!::ScreenToClient(cur, &client)) {
+            break;
+        }
+        HWND child = ::ChildWindowFromPointEx(
+            cur, client, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT | CWP_SKIPDISABLED);
+        if (!child || child == cur) {
+            child = ::RealChildWindowFromPoint(cur, client);
+        }
+        if (!child || child == cur) {
+            break;
+        }
+        cur = child;
+    }
+    return cur;
+}
+
+ElementKind MapMsaaRole(long role) noexcept {
+    switch (role) {
+    case ROLE_SYSTEM_WINDOW:
+    case ROLE_SYSTEM_DIALOG:
+    case ROLE_SYSTEM_APPLICATION: return ElementKind::Window;
+    case ROLE_SYSTEM_CLIENT:
+    case ROLE_SYSTEM_PANE: return ElementKind::Pane;
+    case ROLE_SYSTEM_DOCUMENT: return ElementKind::Document;
+    case ROLE_SYSTEM_GROUPING: return ElementKind::Group;
+    case ROLE_SYSTEM_LIST: return ElementKind::List;
+    case ROLE_SYSTEM_OUTLINE: return ElementKind::Tree;
+    case ROLE_SYSTEM_TABLE: return ElementKind::Table;
+    case ROLE_SYSTEM_MENUPOPUP: return ElementKind::Menu;
+    case ROLE_SYSTEM_PUSHBUTTON: return ElementKind::Button;
+    case ROLE_SYSTEM_BUTTONDROPDOWN:
+    case ROLE_SYSTEM_BUTTONMENU:
+    case ROLE_SYSTEM_BUTTONDROPDOWNGRID:
+    case ROLE_SYSTEM_SPLITBUTTON: return ElementKind::SplitButton;
+    case ROLE_SYSTEM_CHECKBUTTON: return ElementKind::CheckBox;
+    case ROLE_SYSTEM_RADIOBUTTON: return ElementKind::RadioButton;
+    case ROLE_SYSTEM_TEXT:
+    case ROLE_SYSTEM_STATICTEXT: return ElementKind::Text;
+    case ROLE_SYSTEM_COMBOBOX:
+    case ROLE_SYSTEM_DROPLIST: return ElementKind::ComboBox;
+    case ROLE_SYSTEM_LISTITEM: return ElementKind::ListItem;
+    case ROLE_SYSTEM_OUTLINEITEM: return ElementKind::TreeItem;
+    case ROLE_SYSTEM_LINK: return ElementKind::Hyperlink;
+    case ROLE_SYSTEM_GRAPHIC: return ElementKind::Image;
+    case ROLE_SYSTEM_MENUITEM: return ElementKind::MenuItem;
+    case ROLE_SYSTEM_TOOLBAR: return ElementKind::ToolBar;
+    case ROLE_SYSTEM_TOOLTIP: return ElementKind::ToolTip;
+    case ROLE_SYSTEM_PAGETAB:
+    case ROLE_SYSTEM_PROPERTYPAGE: return ElementKind::TabItem;
+    case ROLE_SYSTEM_COLUMNHEADER:
+    case ROLE_SYSTEM_ROWHEADER: return ElementKind::HeaderItem;
+    case ROLE_SYSTEM_CELL: return ElementKind::DataItem;
+    case ROLE_SYSTEM_PROGRESSBAR: return ElementKind::ProgressBar;
+    case ROLE_SYSTEM_SLIDER: return ElementKind::Slider;
+    case ROLE_SYSTEM_SPINBUTTON: return ElementKind::Spinner;
+    case ROLE_SYSTEM_STATUSBAR: return ElementKind::StatusBar;
+    case ROLE_SYSTEM_SEPARATOR: return ElementKind::Separator;
+    default: return ElementKind::Other;
+    }
+}
+
+struct MsaaHit {
+    ComPtr<IAccessible> inner;
+    int childId = 0;  // CHILDID_SELF (0) for an object, else the simple-child id
+};
+
+bool HitTestMsaa(HWND anchor, POINT pt, std::chrono::steady_clock::time_point deadline,
+                 MsaaHit& out) {
+    ComPtr<IAccessible> acc;
+    HRESULT hr = ::AccessibleObjectFromWindow(anchor, static_cast<DWORD>(OBJID_CLIENT), __uuidof(IAccessible),
+                                              reinterpret_cast<void**>(acc.put()));
+    if (FAILED(hr) || !acc) {
+        ComPtr<IUnknown> unk;
+        hr = ::AccessibleObjectFromWindow(anchor, static_cast<DWORD>(OBJID_CLIENT), __uuidof(IUnknown),
+                                          reinterpret_cast<void**>(unk.put()));
+        if (SUCCEEDED(hr) && unk) {
+            unk->QueryInterface(__uuidof(IAccessible), reinterpret_cast<void**>(acc.put()));
+        }
+    }
+    if (!acc) {
+        return false;
+    }
+    ComPtr<IAccessible> curAcc;
+    curAcc.p = acc.p;
+    curAcc->AddRef();
+    for (int depth = 0; depth < kMaxDepth && std::chrono::steady_clock::now() < deadline; ++depth) {
+        VARIANT hit{};
+        ::VariantInit(&hit);
+        if (FAILED(curAcc->accHitTest(pt.x, pt.y, &hit))) {
+            ::VariantClear(&hit);
+            return false;
+        }
+        if (hit.vt == VT_DISPATCH && hit.pdispVal) {
+            ComPtr<IAccessible> next;
+            const HRESULT hrNext = hit.pdispVal->QueryInterface(
+                __uuidof(IAccessible), reinterpret_cast<void**>(next.put()));
+            ::VariantClear(&hit);
+            if (FAILED(hrNext) || !next) {
+                return false;
+            }
+            curAcc = std::move(next);
+            continue;
+        }
+        if (hit.vt == VT_I4) {
+            out.childId = static_cast<int>(hit.lVal);
+        } else {
+            out.childId = 0;  // VT_EMPTY: nothing below this object hit; it is the innermost
+        }
+        ::VariantClear(&hit);
+        out.inner = std::move(curAcc);
+        return true;
+    }
+    return false;
+}
+
+// MSAA parent chain (accParent / accLocation / accRole), outer to inner. Levels above the
+// target window are kept raw; the tray-side chain builder clips them to the window and
+// drops the window-equal ones.
+std::vector<ElementRect> MsaaParentChain(const MsaaHit& hit, POINT pt,
+                                         std::chrono::steady_clock::time_point deadline) {
+    std::vector<ElementRect> innerFirst;
+    if (!hit.inner) {
+        return innerFirst;
+    }
+    ComPtr<IAccessible> curAcc;
+    curAcc.p = hit.inner.p;
+    curAcc->AddRef();
+    VARIANT child{};
+    ::VariantInit(&child);
+    child.vt = VT_I4;
+    child.lVal = hit.childId;
+    for (int depth = 0; depth < kMaxDepth && std::chrono::steady_clock::now() < deadline; ++depth) {
+        RECT rc{};
+        long role = -1;
+        long w = 0;
+        long h = 0;
+        curAcc->accLocation(&rc.left, &rc.top, &w, &h, child);
+        rc.right = rc.left + w;
+        rc.bottom = rc.top + h;
+        VARIANT roleVar{};
+        ::VariantInit(&roleVar);
+        if (SUCCEEDED(curAcc->get_accRole(child, &roleVar)) && roleVar.vt == VT_I4) {
+            role = roleVar.lVal;
+        }
+        ::VariantClear(&roleVar);
+        const bool leaf = innerFirst.empty();
+        if (RectArea(rc) > 0 && (leaf || ::PtInRect(&rc, pt))) {
+            innerFirst.push_back(ElementRect{rc, MapMsaaRole(role)});
+        }
+        IDispatch* parent = nullptr;
+        if (FAILED(curAcc->get_accParent(&parent)) || !parent) {
+            if (parent) {
+                parent->Release();
+            }
+            break;
+        }
+        ComPtr<IAccessible> parentAcc;
+        const HRESULT hrParent = parent->QueryInterface(
+            __uuidof(IAccessible), reinterpret_cast<void**>(parentAcc.put()));
+        parent->Release();
+        if (FAILED(hrParent) || !parentAcc) {
+            break;
+        }
+        curAcc = std::move(parentAcc);
+        ::VariantClear(&child);
+        child.vt = VT_I4;
+        child.lVal = 0;
+    }
+    ::VariantClear(&child);
+    std::reverse(innerFirst.begin(), innerFirst.end());
+    return innerFirst;
+}
+
+void ConsiderMsaaChain(std::optional<std::vector<ElementRect>>& best,
+                       std::vector<ElementRect> cand) {
+    if (cand.empty()) {
+        return;
+    }
+    if (!best) {
+        best = std::move(cand);
+        return;
+    }
+    const long long candArea = RectArea(cand.back().rect);
+    const long long bestArea = RectArea(best->back().rect);
+    if (candArea < bestArea || (candArea == bestArea && cand.size() > best->size())) {
+        best = std::move(cand);
+    }
+}
+
+// Anchored hit test at the deepest Win32 child of the target under the point, then at the
+// target itself. Each hit is converted to UIA and walked to the target; a conversion the
+// provider refuses falls back to that hit's MSAA parent chain. The best candidate (smallest
+// innermost rectangle, then deepest) wins across anchors.
+std::optional<std::vector<ElementRect>> QueryChainViaMsaa(
+    IUIAutomation* uia, IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
+    IUIAutomationElement* root, HWND target, POINT pt,
+    std::chrono::steady_clock::time_point deadline) {
+    std::optional<std::vector<ElementRect>> best;
+    const HWND anchors[2] = {DeepestChildHwnd(target, pt), target};
+    for (int i = 0; i < 2; ++i) {
+        if (anchors[i] == nullptr || (i == 1 && anchors[1] == anchors[0]) ||
+            std::chrono::steady_clock::now() >= deadline) {
+            continue;
+        }
+        MsaaHit hit;
+        if (!HitTestMsaa(anchors[i], pt, deadline, hit) || !hit.inner) {
+            continue;
+        }
+        ComPtr<IUIAutomationElement> el;
+        HRESULT hr = uia->ElementFromIAccessibleBuildCache(hit.inner.p, hit.childId, cache, el.put());
+        if (FAILED(hr) || !el) {
+            hr = uia->ElementFromIAccessible(hit.inner.p, hit.childId, el.put());
+        }
+        bool converted = false;
+        if (SUCCEEDED(hr) && el && walker) {
+            if (auto chain = ChainFromElementToTarget(walker, cache, root, target, pt, el.p, deadline)) {
+                if (!chain->empty()) {
+                    ConsiderMsaaChain(best, std::move(*chain));
+                    converted = true;
+                }
+                // An empty walk reached the target window itself from this anchor; let the
+                // other anchor (or the descent) describe the point instead.
+            }
+        }
+        if (!converted) {
+            // Conversion refused, the walk failed, or it reached the window empty: this
+            // hit's MSAA parent chain is still a candidate (the other anchor may beat it).
+            ConsiderMsaaChain(best, MsaaParentChain(hit, pt, deadline));
+        }
+    }
+    return best;
+}
+
 std::vector<ElementRect> QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cache,
                                 IUIAutomationCondition* all, IUIAutomationTreeWalker* walker,
                                 HWND target, POINT pt,
@@ -330,12 +594,30 @@ std::vector<ElementRect> QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheReq
     if (auto viaPoint = QueryChainViaElementFromPoint(uia, walker, cache, root.p, target, pt, deadline)) {
         return std::move(*viaPoint);
     }
+    // Under a covering window (the capture overlay) ElementFromPoint always fails above.
+    // The anchored MSAA hit test finds the innermost element inside the target regardless
+    // of z-order. A chain ending in a control is complete; a region-ending MSAA chain is
+    // compared with the scoped descent below (the last fallback), which can reach deeper
+    // leaves in trees whose MSAA view is coarse (measured: Edge page content, Explorer
+    // tab bar), while the descent alone stays shallow in trees it cannot trigger or
+    // afford to walk (measured: Explorer nav tree items via MSAA, Win32 dialogs).
+    auto viaMsaa = QueryChainViaMsaa(uia, walker, cache, root.p, target, pt, deadline);
+    if (viaMsaa && !viaMsaa->empty() && IsControlElementKind(viaMsaa->back().kind)) {
+        return std::move(*viaMsaa);
+    }
     DescentState st;
     st.cache = cache;
     st.all = all;
     st.pt = pt;
     st.deadline = deadline;
     Descend(root.p, st);
+    if (viaMsaa && !viaMsaa->empty()) {
+        if (!st.best.empty() && st.best.size() > viaMsaa->size() &&
+            RectArea(st.best.back().rect) <= RectArea(viaMsaa->back().rect)) {
+            return st.best;
+        }
+        return std::move(*viaMsaa);
+    }
     return st.best;
 }
 
