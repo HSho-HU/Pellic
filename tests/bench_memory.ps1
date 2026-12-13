@@ -932,11 +932,40 @@ try {
         Write-Host "[SKIP] CaptureOverlay live BitBlt (WM_APP+1): SKIPPED (locked session)" -ForegroundColor Yellow
     }
 
+    # 7b. Screen recording session (separate child process; the tray must stay free of Media Foundation / D3D)
+    Write-Host "`n--- Recording Session E2E ---"
+    $kMsgTestStartRecording = [uint32]($WM_APP + 11)
+    $beforeMp4 = @(Get-ChildItem -LiteralPath $storageDir -Filter "*.mp4" -ErrorAction SilentlyContinue).Count
+    [long]$startRecRes = 0
+    $sentStartRec = [PellicBenchHelper]::SendMsgTimeout($coordHwnd, $kMsgTestStartRecording, [IntPtr]::new(1500), [IntPtr]::new(320 + (240 * 65536)), 10000, [ref]$startRecRes)
+    $allChecksPassed = (Assert-Condition ($sentStartRec -and $startRecRes -eq 1) "WM_APP+11 Start Recording launched the recorder process") -and $allChecksPassed
+    $recChild = $null
+    $recSw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($recSw.ElapsedMilliseconds -lt 20000) {
+        $recChild = @(Get-CimInstance Win32_Process -Filter "Name='Pellic.exe'" | Where-Object { $_.ParentProcessId -eq $proc.Id -and $_.CommandLine -like "*--record-session=*" })
+        if ($recChild.Count -gt 0) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($recChild -and $recChild.Count -gt 0) {
+        $childPid = [int]$recChild[0].ProcessId
+        $childProc = Get-Process -Id $childPid -ErrorAction SilentlyContinue
+        if ($childProc) {
+            [void]$childProc.WaitForExit(30000)
+            $childExited = $childProc.HasExited
+            if (-not $childExited) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }
+            $allChecksPassed = (Assert-Condition $childExited "Recorder process exited by itself (PID $childPid)") -and $allChecksPassed
+        }
+    }
+    Start-Sleep -Milliseconds 1500
+    $afterMp4 = @(Get-ChildItem -LiteralPath $storageDir -Filter "*.mp4" -ErrorAction SilentlyContinue)
+    $allChecksPassed = (Assert-Condition ($afterMp4.Count -gt $beforeMp4) "Recording produced an MP4 in the storage folder") -and $allChecksPassed
+    $phaseResults.Add((Sample-IdleMemory -Process $proc -PhaseName "Post-Recording Idle" -Seconds 10))
+
     # 8. Loaded Modules Audit
-    Write-Host "`n--- Loaded Modules Audit ---"
+    Write-Host "`n--- Loaded Modules Audit (after the recording session) ---"
     $proc.Refresh()
     $loadedModuleNames = @($proc.Modules | ForEach-Object { $_.ModuleName })
-    $forbidden = @("d3d11.dll", "d3d12.dll", "dxgi.dll", "nvwgf2umx.dll", "amdxc64.dll", "WebView2Loader.dll")
+    $forbidden = @("d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "nvwgf2umx.dll", "amdxc64.dll", "WebView2Loader.dll", "mfplat.dll", "mf.dll", "mfcore.dll", "mfreadwrite.dll", "mfsensorgroup.dll", "mfmediaengine.dll", "evr.dll", "msmpeg2vdec.dll", "mfh264enc.dll", "mfh265enc.dll", "igd10iumd64.dll", "igd12umd64.dll", "igdumdim64.dll", "atidxx64.dll", "amdihk64.dll", "nvd3dumx.dll", "nvcuda.dll", "mmdevapi.dll", "audioses.dll")
     $foundForbidden = @()
     foreach ($mod in $loadedModuleNames) {
         foreach ($bad in $forbidden) {
@@ -946,7 +975,7 @@ try {
         }
     }
     $moduleAuditPassed = ($foundForbidden.Count -eq 0)
-    $allChecksPassed = (Assert-Condition $moduleAuditPassed ("No forbidden GPU/WebView2 DLLs loaded (checked $($loadedModuleNames.Count) modules; forbidden found: $($foundForbidden -join ', '))")) -and $allChecksPassed
+    $allChecksPassed = (Assert-Condition $moduleAuditPassed ("No forbidden GPU/Media Foundation/WASAPI/WebView2 DLLs loaded (checked $($loadedModuleNames.Count) modules; forbidden found: $($foundForbidden -join ', '))")) -and $allChecksPassed
 
     # 9. Clean Exit
     Write-Host "`n--- Clean Exit ---"

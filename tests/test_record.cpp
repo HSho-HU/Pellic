@@ -207,6 +207,27 @@ void TestRecorderProcess() {
         Check(probe.ok && probe.width == 320 && probe.height == 180, "saved clip has the expected size");
         std::printf("    %ls: %dx%d %.2f fps %ls %lld ms\n", clip.c_str(), probe.width, probe.height, probe.fps,
                     probe.codec.c_str(), probe.durationMs);
+
+        // The gallery's poster helper child.
+        const std::wstring jpg = (root / L"poster.jpg").wstring();
+        std::filesystem::remove(jpg);
+        std::wstring tcmd = L"\"" + pellic.wstring() + L"\" " + pellic::kVideoThumbSwitch +
+                            pellic::SerializeVideoThumbArgs(clip, jpg, 200, 120);
+        PROCESS_INFORMATION tpi{};
+        if (::CreateProcessW(nullptr, tcmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &tpi)) {
+            ::CloseHandle(tpi.hThread);
+            const DWORD w = ::WaitForSingleObject(tpi.hProcess, 20000);
+            DWORD tcode = 99;
+            if (w == WAIT_OBJECT_0) {
+                ::GetExitCodeProcess(tpi.hProcess, &tcode);
+            } else {
+                ::TerminateProcess(tpi.hProcess, 98);
+            }
+            ::CloseHandle(tpi.hProcess);
+            Check(tcode == 0, "video-thumb helper succeeds");
+        }
+        std::error_code ec2;
+        Check(std::filesystem::exists(jpg) && std::filesystem::file_size(jpg, ec2) > 100, "poster JPEG was written");
     }
 }
 
