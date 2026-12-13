@@ -21,6 +21,7 @@ All screenshots are generated from synthetic test content (see [Screenshots](#sc
 - **Admin windows.** An optional setting lets Pellic capture over windows of elevated applications.
 - **Multi-monitor.** Captures spanning monitors with different resolutions and vertical offsets are stitched correctly.
 - **Light by design.** Idle resident memory stays under 10 MB (working set and private working set). Pure Win32 and GDI+, no Direct3D, no GPU drivers, no runtime to install. Per-monitor DPI aware.
+- **Fully offline.** Pellic never connects to the network: no update checks, telemetry or crash reports. Captures and settings stay on your PC.
 
 The interface text is currently in Japanese.
 
@@ -111,7 +112,7 @@ MIT. See [LICENSE](LICENSE).
 
 ## 日本語
 
-Pellic は Windows 向けの軽量なスクリーンショットツールです。`PrintScreen` で画面を静止して範囲選択すると、JPG として `Pictures\Pellic` に保存され、クリップボードにもコピーされます。右下に出るギャラリーから他のアプリへドラッグ&ドロップでき、切り抜き・矩形・楕円・モザイクの簡易編集もできます。トレイ常駐時のメモリは 10 MB 未満、GPU やランタイムへの依存はありません。
+Pellic は Windows 向けの軽量なスクリーンショットツールです。`PrintScreen` で画面を静止して範囲選択すると、JPG として `Pictures\Pellic` に保存され、クリップボードにもコピーされます。右下に出るギャラリーから他のアプリへドラッグ&ドロップでき、切り抜き・矩形・楕円・モザイクの簡易編集もできます。トレイ常駐時のメモリは 10 MB 未満、GPU やランタイムへの依存はありません。インターネットには一切接続せず（更新確認・利用状況やクラッシュの送信なし）、撮影した画像と設定は PC の中だけに保存されます。
 
 - ダウンロード: [Releases](../../releases) からインストーラー（管理者権限不要）またはポータブル版 zip を入手します。
 - ポータブル版: `Pellic.exe` と同じフォルダに拡張子なしの `portable` ファイルがあると、設定とサムネイルキャッシュを同じ場所の `data` フォルダに保存します。キャプチャは常に `Pictures\Pellic` です。
