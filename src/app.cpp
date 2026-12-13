@@ -225,7 +225,9 @@ LRESULT CALLBACK PellicApp::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARA
             const uint32_t mods = CurrentModifiers();
             if (self->keyCaptureHwnd_ != nullptr) {
                 // The settings window is recording a new shortcut: it gets every non-modifier key.
-                if (self->swallowedVk_ != vk) {
+                const bool repeat = self->swallowedVk_ == vk && kbd->time - self->swallowedTime_ < 1500;
+                self->swallowedTime_ = kbd->time;
+                if (!repeat) {
                     self->swallowedVk_ = vk;
                     ::PostMessageW(self->keyCaptureHwnd_, kMsgSettingsKeyCapture, vk, mods);
                 }
@@ -233,7 +235,11 @@ LRESULT CALLBACK PellicApp::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARA
             }
             const Hotkey pressed{vk, mods};
             if (const auto action = self->hotkeys_.Find(pressed)) {
-                if (self->swallowedVk_ != vk) {  // auto-repeat of a held shortcut is swallowed silently
+                // Auto-repeat of a held shortcut is swallowed silently. The time window keeps a lost
+                // key-up (another hook ate it) from blocking the shortcut for good.
+                const bool repeat = self->swallowedVk_ == vk && kbd->time - self->swallowedTime_ < 1500;
+                self->swallowedTime_ = kbd->time;
+                if (!repeat) {
                     self->swallowedVk_ = vk;
                     MaskMenuActivation(mods);
                     ::PostMessageW(self->hwnd_, kMsgHotkey, static_cast<WPARAM>(*action), 0);

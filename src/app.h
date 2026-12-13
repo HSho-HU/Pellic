@@ -120,6 +120,7 @@ private:
     bool trayIconAdded_ = false;
     bool trayMenuOpen_ = false;
     uint32_t swallowedVk_ = 0;
+    DWORD swallowedTime_ = 0;  // KBDLLHOOKSTRUCT::time of the last swallowed key-down
     bool pendingCapture_ = false;
     CaptureKind pendingKind_ = CaptureKind::RegionScreenshot;
     CaptureKind overlayKind_ = CaptureKind::RegionScreenshot;
