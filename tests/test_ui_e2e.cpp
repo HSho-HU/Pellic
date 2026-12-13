@@ -868,6 +868,10 @@ void TestGalleryWindowLiveE2E(
             POINT pt{};
             RECT wr{};
             if (curHwnd && ::GetCursorPos(&pt) && ::GetWindowRect(curHwnd, &wr) && ::PtInRect(&wr, pt)) {
+                // Small screens (CI runners) put the cursor over the docked gallery, which
+                // correctly pauses auto-hide; move it outside before signalling the leave.
+                const int outX = (wr.left - 40 >= ::GetSystemMetrics(SM_XVIRTUALSCREEN)) ? wr.left - 40 : wr.right + 40;
+                ::SetCursorPos(outX, wr.top + 10);
                 ::SendMessageW(curHwnd, WM_MOUSELEAVE, 0, 0);
                 sentLeaveHint = true;
             }
