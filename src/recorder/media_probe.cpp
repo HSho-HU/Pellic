@@ -100,22 +100,87 @@ VideoProbe ProbeVideoFile(const std::wstring& path) {
     return probe;
 }
 
+namespace {
+
+// Converts a decoded NV12 frame (BT.601 below 720 lines, BT.709 from there, limited range) into
+// a top-down BGRA ImageBuffer. `data`/`len` is the contiguous buffer; the UV plane starts after
+// the (possibly padded) luma rows, which is derived from the buffer length.
+ImageBuffer Nv12ToBgra(const BYTE* data, DWORD len, UINT32 w, UINT32 h, LONG pitch) {
+    ImageBuffer out;
+    if (pitch <= 0 || static_cast<UINT32>(pitch) < w) {
+        return out;
+    }
+    size_t lumaRows = static_cast<size_t>(len) * 2 / (3 * static_cast<size_t>(pitch));
+    if (lumaRows < h) {
+        lumaRows = h;
+    }
+    if (static_cast<size_t>(pitch) * (lumaRows + lumaRows / 2) > len && lumaRows > h) {
+        lumaRows = h;
+    }
+    const size_t uvOffset = static_cast<size_t>(pitch) * lumaRows;
+    if (uvOffset + static_cast<size_t>(pitch) * ((h + 1) / 2) > len) {
+        return out;
+    }
+    out = ImageBuffer::Create(static_cast<int>(w), static_cast<int>(h));
+    if (out.Empty()) {
+        return out;
+    }
+    const bool hd = h >= 720;
+    const int rv = hd ? 459 : 409;   // 1.793 / 1.596 in 8.8 fixed point (scaled by 256)
+    const int gu = hd ? 55 : 100;    // 0.213 / 0.391
+    const int gv = hd ? 136 : 208;   // 0.533 / 0.813
+    const int bu = hd ? 541 : 516;   // 2.112 / 2.018
+    auto clamp = [](int v) -> BYTE { return static_cast<BYTE>(v < 0 ? 0 : (v > 255 ? 255 : v)); };
+    for (UINT32 y = 0; y < h; ++y) {
+        const BYTE* yRow = data + static_cast<size_t>(y) * pitch;
+        const BYTE* uvRow = data + uvOffset + static_cast<size_t>(y / 2) * pitch;
+        BYTE* dst = out.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(out.Stride());
+        for (UINT32 x = 0; x < w; ++x) {
+            const int c = (static_cast<int>(yRow[x]) - 16) * 298;
+            const int u = static_cast<int>(uvRow[(x & ~1u)]) - 128;
+            const int v = static_cast<int>(uvRow[(x & ~1u) + 1]) - 128;
+            dst[x * 4 + 0] = clamp((c + bu * u + 128) >> 8);
+            dst[x * 4 + 1] = clamp((c - gu * u - gv * v + 128) >> 8);
+            dst[x * 4 + 2] = clamp((c + rv * v + 128) >> 8);
+            dst[x * 4 + 3] = 255;
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
 bool ExtractVideoPoster(const std::wstring& videoPath, const std::wstring& outJpegPath, int maxWidth, int maxHeight) {
     MfScope mf;
     if (!mf.ok() || maxWidth <= 0 || maxHeight <= 0) {
         return false;
     }
-    ComPtr<IMFSourceReader> reader = OpenReader(videoPath, true);
+    // The decoder's native NV12 output is read without the source reader's video processor:
+    // asking for RGB32 makes Media Foundation build a D3D11 video-processing topology (and
+    // load the GPU decoder), which cost ~1 s even for a 320x180 clip. NV12 is converted here.
+    // RGB32 through the video processor stays as the fallback for decoders that refuse NV12.
+    bool nv12 = true;
+    ComPtr<IMFSourceReader> reader = OpenReader(videoPath, false);
     if (!reader) {
         return false;
     }
-
     ComPtr<IMFMediaType> want;
     ::MFCreateMediaType(&want);
     want->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    want->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    want->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
     if (FAILED(reader->SetCurrentMediaType(kSrFIRST_VIDEO_STREAM, nullptr, want.Get()))) {
-        return false;
+        nv12 = false;
+        reader = OpenReader(videoPath, true);
+        if (!reader) {
+            return false;
+        }
+        want.Reset();
+        ::MFCreateMediaType(&want);
+        want->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        want->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+        if (FAILED(reader->SetCurrentMediaType(kSrFIRST_VIDEO_STREAM, nullptr, want.Get()))) {
+            return false;
+        }
     }
     reader->SetStreamSelection(kSrALL_STREAMS, FALSE);
     reader->SetStreamSelection(kSrFIRST_VIDEO_STREAM, TRUE);
@@ -131,7 +196,7 @@ bool ExtractVideoPoster(const std::wstring& videoPath, const std::wstring& outJp
     }
     LONG stride = static_cast<LONG>(static_cast<INT32>(::MFGetAttributeUINT32(current.Get(), MF_MT_DEFAULT_STRIDE, 0)));
     if (stride == 0) {
-        ::MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.Data1, w, &stride);
+        ::MFGetStrideForBitmapInfoHeader(nv12 ? MFVideoFormat_NV12.Data1 : MFVideoFormat_RGB32.Data1, w, &stride);
     }
 
     // Seek a little into the clip so the poster is not the very first (often blank) frame.
@@ -162,6 +227,16 @@ bool ExtractVideoPoster(const std::wstring& videoPath, const std::wstring& outJp
         if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 && !got) {
             return false;
         }
+        if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) {
+            // A format change (for example a new stride) is reflected in the current type.
+            ComPtr<IMFMediaType> changed;
+            if (SUCCEEDED(reader->GetCurrentMediaType(kSrFIRST_VIDEO_STREAM, &changed))) {
+                const UINT32 s = ::MFGetAttributeUINT32(changed.Get(), MF_MT_DEFAULT_STRIDE, 0);
+                if (s != 0) {
+                    stride = static_cast<LONG>(static_cast<INT32>(s));
+                }
+            }
+        }
         sample = got;
     }
     if (!sample) {
@@ -179,18 +254,23 @@ bool ExtractVideoPoster(const std::wstring& videoPath, const std::wstring& outJp
         return false;
     }
 
-    ImageBuffer full = ImageBuffer::Create(static_cast<int>(w), static_cast<int>(h));
-    if (!full.Empty()) {
-        const LONG absStride = stride < 0 ? -stride : stride;
-        for (UINT32 y = 0; y < h; ++y) {
-            const UINT32 srcRow = (stride < 0) ? (h - 1 - y) : y;
-            if (static_cast<size_t>(srcRow + 1) * static_cast<size_t>(absStride) > curLen) {
-                break;
+    ImageBuffer full;
+    if (nv12) {
+        full = Nv12ToBgra(data, curLen, w, h, stride);
+    } else {
+        full = ImageBuffer::Create(static_cast<int>(w), static_cast<int>(h));
+        if (!full.Empty()) {
+            const LONG absStride = stride < 0 ? -stride : stride;
+            for (UINT32 y = 0; y < h; ++y) {
+                const UINT32 srcRow = (stride < 0) ? (h - 1 - y) : y;
+                if (static_cast<size_t>(srcRow + 1) * static_cast<size_t>(absStride) > curLen) {
+                    break;
+                }
+                std::memcpy(
+                    full.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(full.Stride()),
+                    data + static_cast<size_t>(srcRow) * static_cast<size_t>(absStride),
+                    static_cast<size_t>(w) * 4);
             }
-            std::memcpy(
-                full.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(full.Stride()),
-                data + static_cast<size_t>(srcRow) * static_cast<size_t>(absStride),
-                static_cast<size_t>(w) * 4);
         }
     }
     buffer->Unlock();

@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace pellic {
 
@@ -45,5 +46,14 @@ std::optional<RecordSessionArgs> ParseRecordArgs(std::wstring_view token);
 // process never loads Media Foundation).
 std::wstring SerializeVideoThumbArgs(const std::wstring& videoPath, const std::wstring& outPngPath, int maxWidth, int maxHeight);
 bool ParseVideoThumbArgs(std::wstring_view token, std::wstring& videoPath, std::wstring& outPngPath, int& maxWidth, int& maxHeight);
+
+// Batch form: one helper process makes several posters (`w=..|h=..|v=..|o=..|v=..|o=..`, every
+// `v` is followed by its `o`; w/h are shared). A single-job token above parses as a batch of one.
+struct VideoThumbJob {
+    std::wstring videoPath;
+    std::wstring outPath;
+};
+std::wstring SerializeVideoThumbBatch(const std::vector<VideoThumbJob>& jobs, int maxWidth, int maxHeight);
+bool ParseVideoThumbBatch(std::wstring_view token, std::vector<VideoThumbJob>& jobs, int& maxWidth, int& maxHeight);
 
 }  // namespace pellic

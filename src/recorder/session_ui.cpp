@@ -1480,19 +1480,24 @@ int RunRecordSession(HINSTANCE hInst, const RecordSessionArgs& args) {
 }
 
 int RunVideoThumbHelper(std::wstring_view token) {
-    std::wstring video;
-    std::wstring out;
+    std::vector<VideoThumbJob> jobs;
     int maxW = 0;
     int maxH = 0;
-    if (!ParseVideoThumbArgs(token, video, out, maxW, maxH)) {
+    if (!ParseVideoThumbBatch(token, jobs, maxW, maxH)) {
         return 1;
     }
     const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool ok = ExtractVideoPoster(video, out, maxW, maxH);
+    int failures = 0;
+    for (const auto& job : jobs) {
+        if (!ExtractVideoPoster(job.videoPath, job.outPath, maxW, maxH)) {
+            ::DeleteFileW(job.outPath.c_str());  // never leave a partial JPEG behind
+            ++failures;
+        }
+    }
     if (SUCCEEDED(hr)) {
         ::CoUninitialize();
     }
-    return ok ? 0 : 1;
+    return failures == 0 ? 0 : 1;
 }
 
 }  // namespace pellic

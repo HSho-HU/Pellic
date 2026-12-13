@@ -225,4 +225,46 @@ bool ParseVideoThumbArgs(
     return !videoPath.empty() && !outPngPath.empty() && maxWidth > 0 && maxHeight > 0;
 }
 
+std::wstring SerializeVideoThumbBatch(const std::vector<VideoThumbJob>& jobs, int maxWidth, int maxHeight) {
+    std::string token = "w=" + std::to_string(maxWidth) + "|h=" + std::to_string(maxHeight);
+    for (const auto& job : jobs) {
+        token += "|v=" + PercentEncode(job.videoPath) + "|o=" + PercentEncode(job.outPath);
+    }
+    return std::wstring(token.begin(), token.end());
+}
+
+bool ParseVideoThumbBatch(
+    std::wstring_view token,
+    std::vector<VideoThumbJob>& jobs,
+    int& maxWidth,
+    int& maxHeight) {
+    jobs.clear();
+    maxWidth = 0;
+    maxHeight = 0;
+    bool open = false;  // a `v` still waiting for its `o`
+    for (const auto& [key, value] : SplitPairs(token)) {
+        if (key == "v") {
+            if (open) return false;
+            jobs.emplace_back();
+            if (!PercentDecode(value, jobs.back().videoPath)) return false;
+            open = true;
+        } else if (key == "o") {
+            if (!open) return false;
+            if (!PercentDecode(value, jobs.back().outPath)) return false;
+            open = false;
+        } else if (key == "w") {
+            if (!ParseInt(value, maxWidth)) return false;
+        } else if (key == "h") {
+            if (!ParseInt(value, maxHeight)) return false;
+        }
+    }
+    if (open || jobs.empty() || maxWidth <= 0 || maxHeight <= 0) {
+        return false;
+    }
+    for (const auto& job : jobs) {
+        if (job.videoPath.empty() || job.outPath.empty()) return false;
+    }
+    return true;
+}
+
 }  // namespace pellic
