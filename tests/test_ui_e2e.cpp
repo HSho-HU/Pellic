@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "ci_env.h"
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
 #include "core/settings.h"
@@ -695,7 +696,11 @@ void TestCaptureOverlayLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
             totalMs,
             avgMs,
             fps);
-        ASSERT_TRUE(avgMs < 3.33);
+        if (pellic_test::SkipInteractive()) {
+            pellic_test::ReportSkip("overlay drag FPS threshold (timing on shared hardware)");
+        } else {
+            ASSERT_TRUE(avgMs < 3.33);
+        }
 
         ::SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
         PumpMessages(30);

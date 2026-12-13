@@ -1,0 +1,103 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      prerelease: ${{ steps.package.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'choco install ninja failed' }
+          }
+          ninja --version
+
+      - name: Ensure Inno Setup
+        shell: pwsh
+        run: |
+          $found = (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -or
+                   (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -or
+                   (Test-Path "$env:ProgramFiles\Inno Setup 6\ISCC.exe")
+          if (-not $found) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'choco install innosetup failed' }
+          }
+
+      - name: Configure
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPELLIC_BUILD_NUMBER=${{ github.run_number }}
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        env:
+          # Skips the checks that need a real interactive desktop (live screen/clipboard reads,
+          # other applications' windows, timing thresholds); everything else still runs.
+          PELLIC_CI: '1'
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package
+        id: package
+        shell: pwsh
+        run: ./scripts/package.ps1 -BuildDir build -OutDir dist -BuildNumber ${{ github.run_number }} -RequireInstaller
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pellic-${{ steps.package.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pellic-${{ needs.build.outputs.version }}
+          path: dist
+
+      # The release is created in this repository only (--repo is explicit), on the pushed commit.
+      - name: Create release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          $releaseArgs = @(
+            'release', 'create', "v$env:VERSION",
+            "dist/Pellic-Setup-$env:VERSION.exe",
+            "dist/Pellic-Portable-$env:VERSION.zip",
+            '--repo', '${{ github.repository }}',
+            '--target', '${{ github.sha }}',
+            '--title', "Pellic $env:VERSION",
+            '--generate-notes'
+          )
+          if ($env:PRERELEASE -eq 'true') { $releaseArgs += '--prerelease' }
+          gh @releaseArgs
+          if ($LASTEXITCODE -ne 0) { throw 'release creation failed' }

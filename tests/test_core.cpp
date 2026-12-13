@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "ci_env.h"
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
 #include "core/memory_trim.h"
@@ -573,6 +574,10 @@ void TestThumbnailDiskCache() {
 
 void TestClipboardCopy() {
     std::printf("Running TestClipboardCopy...\n");
+    if (pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("system clipboard round trip");
+        return;
+    }
     auto buf = pellic::ImageBuffer::Create(16, 12);
     ASSERT_TRUE(!buf.Empty());
     SetPixelBGRA(buf, 0, 0, 11, 22, 33, 255);        // top-left
@@ -951,6 +956,10 @@ void TestWindowSnap() {
     ASSERT_TRUE(!pellic::FindWindowAtPoint(mockRects, POINT{10, 10}, hit));
 
     // Live enumeration smoke check
+    if (pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("live window enumeration");
+        return;
+    }
     const auto liveRects = pellic::CaptureVisibleWindowRects();
     for (const auto& item : liveRects) {
         ASSERT_TRUE(item.rect.right > item.rect.left);
