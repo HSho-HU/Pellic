@@ -7,8 +7,9 @@
 namespace pellic {
 
 // Pure rules for element-level snapping (no UI Automation here, so tests inject the data).
-// A "chain" is the nesting of rectangles under the cursor, outermost (the window) first and
-// innermost (the smallest kept region element) last. Every rectangle is in virtual-screen pixels.
+// A "chain" is the nesting of rectangles under the cursor, outermost (the whole display when
+// the chain carries the display level, otherwise the window) first and innermost (the smallest
+// kept region element) last. Every rectangle is in virtual-screen pixels.
 
 // Coarse element kind carried per rectangle from the probe helper (the tray never loads UI
 // Automation). Only the container/region kinds below are snap targets; everything else
@@ -74,10 +75,20 @@ std::vector<RECT> BuildElementChain(
     const RECT& virtualRect,
     int minSizePx = kMinElementSizeDip);
 
+// Adds the whole display (the monitor rect containing the cursor, clipped to the virtual
+// screen like every other rect) as the outermost level above the window, so wheel-up from the
+// window reaches the display and wheel-down comes back. Skipped when the clipped display
+// equals the window (maximized borderless/fullscreen), is empty, or is already the outermost
+// level. The input is a window chain from BuildElementChain; an empty chain stays empty.
+std::vector<RECT> WithDisplayLevel(
+    std::vector<RECT> chain, const RECT& displayRect, const RECT& virtualRect);
+
 // Selection level (counted outward from the innermost, see RectForLevelsUp) shown by default:
-// the innermost kept region element containing pt, or the whole window (chain.size() - 1) when
-// none contains it (cursor over the tabs/toolbar, or outside the window).
+// the innermost kept region element containing pt, or the whole window when none contains it
+// (cursor over the tabs/toolbar, or outside the window). The display level is never the
+// default: with hasDisplayLevel the fallback is the window level, one below the display.
 int DefaultLevelsUp(const std::vector<RECT>& chain, POINT pt);
+int DefaultLevelsUp(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel);
 
 // UI Automation reports physical pixels. Converts a (left, top, width, height) bounding box into a
 // RECT (rounded outward) and rejects non-positive or absurd sizes.
@@ -87,7 +98,8 @@ bool ElementBoundsToRect(double left, double top, double width, double height, R
 int InnermostLevelContaining(const std::vector<RECT>& chain, POINT pt);
 
 // Selection level counted outward from the innermost rectangle: 0 = smallest element,
-// count-1 = the window. Clamped, so the wheel can keep turning at either end.
+// count-1 = the outermost level (the display when the chain carries it, else the window).
+// Clamped, so the wheel can keep turning at either end.
 int StepLevelsUp(int levelsUp, int chainSize, int delta);
 
 // The rectangle shown for a level (clamped); empty RECT when the chain is empty.

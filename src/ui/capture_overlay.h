@@ -62,6 +62,9 @@ private:
     void UpdateHoverAt(POINT screenPt);
     void ApplyElementResult();
     void RefreshHoverFromChain();
+    // Replaces the chain's display level with the monitor rect at screenPt (the cursor can
+    // cross to another display over a spanning window), keeping the wheel-selected rectangle.
+    void RebuildChainDisplayLevel(POINT screenPt);
     void UpdateDragRect(POINT screenPt);
     RECT ClampToVirtualRect(const RECT& rc) const noexcept;
     RECT GetMonitorRectAtPoint(POINT screenPt) const noexcept;
@@ -103,11 +106,14 @@ private:
 
     std::function<void(CaptureResult)> onFinish_;
 
-    // Element snapping: chain_ nests window -> smallest element under the cursor.
+    // Element snapping: chain_ nests [display ->] window -> smallest element under the cursor.
+    // The display level (chain_[0] when chainHasDisplay_) is the outermost wheel step above
+    // the window; it is never the default highlight.
     bool elementSnap_ = true;
     ElementProbe probe_;
     HWND chainHwnd_ = nullptr;
     std::vector<RECT> chain_;
+    bool chainHasDisplay_ = false;
     POINT lastRequestPt_{};   // where the last probe request was issued
     bool probeRequested_ = false;
     int levelsUp_ = 0;        // 0 = smallest kept element, larger = parent (wheel)

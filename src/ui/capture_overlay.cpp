@@ -749,6 +749,7 @@ bool CaptureOverlay::Start(
     hoverRect_ = {};
     chainHwnd_ = nullptr;
     chain_.clear();
+    chainHasDisplay_ = false;
     levelsUp_ = 0;
     probeRequested_ = false;
     dragRect_ = {};
@@ -929,7 +930,7 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
 
         case WM_MOUSEWHEEL:
-            // Wheel up = the parent element (ends at the whole window), wheel down = back inward.
+            // Wheel up = the parent element (ends at the whole display), wheel down = back inward.
             if (active_ && !finishing_ && !mouseDown_ && chain_.size() > 1) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 if (delta != 0) {
@@ -1626,6 +1627,7 @@ void CaptureOverlay::CleanupResources() noexcept {
     probe_.Stop();
     chain_.clear();
     chain_.shrink_to_fit();
+    chainHasDisplay_ = false;
     chainHwnd_ = nullptr;
     notifyHwnd_ = nullptr;
     gdiplusScope_.reset();
@@ -1637,20 +1639,33 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
         const RECT clamped = ClampToVirtualRect(snap->rect);
         if (RectWidth(clamped) >= kMinSelectionSizePx &&
             RectHeight(clamped) >= kMinSelectionSizePx) {
-            if (elementSnap_ && snap->hwnd && probe_.IsRunning()) {
+            // Taskbars have no inner regions: they snap to the taskbar alone (plus the display
+            // level above it), so no element probe is issued for them. Their XAML islands and
+            // tray sub-windows must not shrink the highlight.
+            const bool probePath =
+                elementSnap_ && snap->hwnd && probe_.IsRunning() && !snap->isTaskbar;
+            if (probePath) {
                 if (chainHwnd_ != snap->hwnd) {
                     chainHwnd_ = snap->hwnd;
-                    chain_.assign(1, clamped);
-                    levelsUp_ = 0;
-                    defaultLevelsUp_ = 0;
+                    chain_ = WithDisplayLevel(
+                        std::vector<RECT>{clamped}, GetMonitorRectAtPoint(screenPt), virtualRect_);
+                    chainHasDisplay_ = chain_.size() > 1;
+                    levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_);
+                    defaultLevelsUp_ = levelsUp_;
                     probeRequested_ = false;
-                } else if (chain_.size() > 1) {
-                    // Until the new answer arrives keep the known chain; if the rectangle the
-                    // wheel settled on no longer holds the cursor, fall back to the default for
-                    // this point (innermost kept region containing it, else the window).
-                    const RECT selected = RectForLevelsUp(chain_, levelsUp_);
-                    if (!::PtInRect(&selected, screenPt)) {
-                        levelsUp_ = DefaultLevelsUp(chain_, screenPt);
+                } else {
+                    // Same window: the display level follows the monitor under the cursor
+                    // (a window can span displays) before the wheel level is reconsidered.
+                    RebuildChainDisplayLevel(screenPt);
+                    if (chain_.size() > 1) {
+                        // Until the new answer arrives keep the known chain; if the rectangle
+                        // the wheel settled on no longer holds the cursor, fall back to the
+                        // default for this point (innermost kept region containing it, else
+                        // the window; never the display).
+                        const RECT selected = RectForLevelsUp(chain_, levelsUp_);
+                        if (!::PtInRect(&selected, screenPt)) {
+                            levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_);
+                        }
                     }
                 }
                 if (!probeRequested_ ||
@@ -1663,14 +1678,37 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                 RefreshHoverFromChain();
                 return;
             }
-            chainHwnd_ = nullptr;
-            chain_.clear();
-            hoverRect_ = clamped;
+            // No probe result will arrive (element snapping off, probe not running, a window
+            // without an HWND, or a taskbar): the chain is the window plus the display level,
+            // so the wheel still steps window <-> display. The Win32 child fallback arrives
+            // through the probe path above and gets the same display level in ApplyElementResult.
+            const int windowIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
+            const bool sameWindow = chainHwnd_ == snap->hwnd && !chain_.empty() &&
+                                    ::EqualRect(&chain_[static_cast<size_t>(windowIdx)], &clamped) != FALSE;
+            if (!sameWindow) {
+                chainHwnd_ = snap->hwnd;
+                chain_ = WithDisplayLevel(
+                    std::vector<RECT>{clamped}, GetMonitorRectAtPoint(screenPt), virtualRect_);
+                chainHasDisplay_ = chain_.size() > 1;
+                levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_);
+                defaultLevelsUp_ = levelsUp_;
+            } else {
+                // Same window: keep the wheel level while its rectangle still holds the
+                // cursor (the display level follows the monitor, as on the probe path).
+                RebuildChainDisplayLevel(screenPt);
+                const RECT selected = RectForLevelsUp(chain_, levelsUp_);
+                if (!::PtInRect(&selected, screenPt)) {
+                    levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_);
+                }
+            }
+            RefreshHoverFromChain();
             return;
         }
     }
+    // Over the desktop (no window) the whole display is highlighted, as before.
     chainHwnd_ = nullptr;
     chain_.clear();
+    chainHasDisplay_ = false;
     hoverRect_ = GetMonitorRectAtPoint(screenPt);
 }
 
@@ -1686,13 +1724,18 @@ void CaptureOverlay::ApplyElementResult() {
     if (!probe_.TakeResult(res) || !chainHwnd_ || res.hwnd != chainHwnd_ || chain_.empty()) {
         return;
     }
-    // chain_[0] is the (clipped) window rectangle this result belongs to.
-    const RECT windowRect = chain_.front();
+    // The window rectangle this result belongs to sits below the display level when present.
+    const int windowIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
+    const RECT windowRect = chain_[static_cast<size_t>(windowIdx)];
+    const RECT displayRect = chainHasDisplay_ ? chain_.front() : GetMonitorRectAtPoint(cursorScreenPt_);
     const int minSize = MinElementSizePx(MonitorDpiAt(windowRect));
-    std::vector<RECT> next = BuildElementChain(windowRect, res.elements, virtualRect_, minSize);
-    if (next.empty()) {
+    std::vector<RECT> nextWindow = BuildElementChain(windowRect, res.elements, virtualRect_, minSize);
+    if (nextWindow.empty()) {
         return;
     }
+    // The display level goes back on top (also for Win32-fallback results, which arrive here).
+    std::vector<RECT> next = WithDisplayLevel(nextWindow, displayRect, virtualRect_);
+    const bool nextHasDisplay = next.size() > nextWindow.size();
     // Stale answer for another part of the window: every raw rect of the answer contains the
     // query point, so a still-current answer covers the cursor with its innermost kept region,
     // or the cursor sits outside all kept regions (tabs/toolbar) within slack of the query.
@@ -1704,18 +1747,51 @@ void CaptureOverlay::ApplyElementResult() {
         return;
     }
     // Default = innermost kept region containing the cursor (over the page: the content area;
-    // over the tabs/toolbar: the whole window).
-    const int newDefault = DefaultLevelsUp(next, cursorScreenPt_);
-    bool sameChain = next.size() == chain_.size();
+    // over the tabs/toolbar: the whole window). The display level is never the default.
+    const int newDefault = DefaultLevelsUp(next, cursorScreenPt_, nextHasDisplay);
+    bool sameChain = next.size() == chain_.size() && nextHasDisplay == chainHasDisplay_;
     for (size_t i = 0; sameChain && i < next.size(); ++i) {
         sameChain = ::EqualRect(&next[i], &chain_[i]) != FALSE;
     }
     chain_ = std::move(next);
+    chainHasDisplay_ = nextHasDisplay;
     if (!sameChain || newDefault != defaultLevelsUp_) {
         levelsUp_ = newDefault;
     }
     defaultLevelsUp_ = newDefault;
     RefreshHoverFromChain();
+}
+
+void CaptureOverlay::RebuildChainDisplayLevel(POINT screenPt) {
+    if (chain_.empty()) {
+        return;
+    }
+    const RECT selected = RectForLevelsUp(chain_, levelsUp_);
+    const bool hadDisplay = chainHasDisplay_ && chain_.size() > 1;
+    const bool selectedWasDisplay =
+        hadDisplay && levelsUp_ >= static_cast<int>(chain_.size()) - 1;
+    std::vector<RECT> windowChain(
+        chain_.begin() + static_cast<std::ptrdiff_t>(hadDisplay ? 1 : 0), chain_.end());
+    std::vector<RECT> next =
+        WithDisplayLevel(windowChain, GetMonitorRectAtPoint(screenPt), virtualRect_);
+    const bool nextHasDisplay = next.size() > windowChain.size();
+    chain_ = std::move(next);
+    chainHasDisplay_ = nextHasDisplay;
+    if (selectedWasDisplay) {
+        levelsUp_ = static_cast<int>(chain_.size()) - 1;  // stay on the (new) display level
+    } else {
+        int found = -1;
+        for (int i = 0; i < static_cast<int>(chain_.size()); ++i) {
+            if (::EqualRect(&chain_[static_cast<size_t>(i)], &selected) != FALSE) {
+                found = i;
+                break;
+            }
+        }
+        levelsUp_ = found >= 0
+                        ? static_cast<int>(chain_.size()) - 1 - found
+                        : DefaultLevelsUp(chain_, screenPt, chainHasDisplay_);
+    }
+    levelsUp_ = std::clamp(levelsUp_, 0, static_cast<int>(chain_.size()) - 1);
 }
 
 void CaptureOverlay::UpdateDragRect(POINT screenPt) {

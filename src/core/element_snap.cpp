@@ -78,13 +78,38 @@ std::vector<RECT> BuildElementChain(
     return chain;
 }
 
+std::vector<RECT> WithDisplayLevel(
+    std::vector<RECT> chain, const RECT& displayRect, const RECT& virtualRect) {
+    if (chain.empty()) {
+        return chain;
+    }
+    RECT clipped{};
+    if (!::IntersectRect(&clipped, &displayRect, &virtualRect) || IsEmpty(clipped)) {
+        return chain;
+    }
+    // Already the outermost level, or equal to the window at chain[0] (maximized/fullscreen):
+    // a duplicate top level would only make the wheel step to the same rectangle twice.
+    if (SameRect(clipped, chain.front())) {
+        return chain;
+    }
+    chain.insert(chain.begin(), clipped);
+    return chain;
+}
+
 int DefaultLevelsUp(const std::vector<RECT>& chain, POINT pt) {
+    return DefaultLevelsUp(chain, pt, false);
+}
+
+int DefaultLevelsUp(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel) {
     if (chain.empty()) {
         return 0;
     }
+    // The window sits at index 1 when the display level leads the chain, else at index 0.
+    // It is the default fallback; the display (index 0) is only reached by the wheel.
+    const int windowIdx = (hasDisplayLevel && chain.size() > 1) ? 1 : 0;
     const int idx = InnermostLevelContaining(chain, pt);
-    if (idx < 0) {
-        return static_cast<int>(chain.size()) - 1;  // outside every kept region: the window
+    if (idx < windowIdx) {
+        return static_cast<int>(chain.size()) - 1 - windowIdx;  // outside the window: the window
     }
     return static_cast<int>(chain.size()) - 1 - idx;
 }
