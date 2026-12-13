@@ -6,6 +6,7 @@
 #include <cwchar>
 #include <utility>
 
+#include "core/capture_keys.h"
 #include "core/memory_trim.h"
 #include "core/migration.h"
 #include "core/package_identity.h"
@@ -250,6 +251,22 @@ LRESULT CALLBACK PellicApp::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARA
                 if (!repeat) {
                     self->swallowedVk_ = vk;
                     ::PostMessageW(self->keyCaptureHwnd_, kMsgSettingsKeyCapture, vk, mods);
+                }
+                return 1;
+            }
+            if (ShouldSwallowCaptureEscapeKey(vk, isDown, false, self->captureOverlay_.IsActive())) {
+                // The overlay is not always the foreground window (foreground lock), so Escape
+                // may never reach it as WM_KEYDOWN. Swallow it here (the key-up is swallowed by
+                // the swallowedVk_ branch below) and post the cancel to the overlay instead.
+                const bool repeat = self->swallowedVk_ == vk && kbd->time - self->swallowedTime_ < 1500;
+                self->swallowedTime_ = kbd->time;
+                if (!repeat) {
+                    self->swallowedVk_ = vk;
+                    if (HWND overlay = self->captureOverlay_.Handle()) {
+                        ::PostMessageW(overlay, WM_KEYDOWN, VK_ESCAPE, 0);
+                    } else {
+                        self->captureOverlay_.Cancel();
+                    }
                 }
                 return 1;
             }
