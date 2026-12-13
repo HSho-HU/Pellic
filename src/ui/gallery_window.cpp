@@ -6,6 +6,7 @@
 #include <commctrl.h>
 #include <ole2.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <uxtheme.h>
 #include <windowsx.h>
 
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <cwchar>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -27,6 +29,7 @@
 
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
+#include "core/record_args.h"
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
 #include "ui/ole_drag_drop.h"
@@ -153,6 +156,7 @@ struct ThumbnailRequest {
     uint64_t fileSize = 0;
     int maxWidth = 0;
     int maxHeight = 0;
+    bool isVideo = false;
 };
 
 struct ThumbnailLoadResult {
@@ -162,6 +166,43 @@ struct ThumbnailLoadResult {
 };
 
 std::atomic<uint32_t> g_thumbnailGenerationCounter{0};
+
+// MP4 poster frames come from a helper process (`Pellic.exe --video-thumb`) so the resident
+// tray never loads Media Foundation. The helper writes a JPEG next to the temp folder; it is
+// decoded here with WIC and deleted.
+ImageBuffer LoadVideoPosterViaHelper(const std::wstring& videoPath, int maxWidth, int maxHeight) {
+    wchar_t exePath[MAX_PATH]{};
+    if (::GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) {
+        return {};
+    }
+    wchar_t tempDir[MAX_PATH]{};
+    if (::GetTempPathW(MAX_PATH, tempDir) == 0) {
+        return {};
+    }
+    static std::atomic<uint32_t> counter{0};
+    const std::wstring out = std::wstring(tempDir) + L"pellic_poster_" + std::to_wstring(::GetCurrentProcessId()) + L"_" +
+                             std::to_wstring(counter.fetch_add(1)) + L".jpg";
+
+    std::wstring cmd = L"\"" + std::wstring(exePath) + L"\" " + kVideoThumbSwitch +
+                       SerializeVideoThumbArgs(videoPath, out, maxWidth, maxHeight);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                          nullptr, nullptr, &si, &pi)) {
+        return {};
+    }
+    ::CloseHandle(pi.hThread);
+    ImageBuffer poster;
+    if (::WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0) {
+        poster = ImageBuffer::LoadThumbnail(out, maxWidth, maxHeight);
+    } else {
+        ::TerminateProcess(pi.hProcess, 1);  // the helper this function started
+    }
+    ::CloseHandle(pi.hProcess);
+    ::DeleteFileW(out.c_str());
+    return poster;
+}
 
 ImageBuffer LoadThumbnailFromCacheOrDecode(const ThumbnailRequest& request) {
     ImageBuffer cached = LoadCachedThumbnail(
@@ -174,7 +215,9 @@ ImageBuffer LoadThumbnailFromCacheOrDecode(const ThumbnailRequest& request) {
         return cached;
     }
 
-    ImageBuffer decoded = ImageBuffer::LoadThumbnail(request.path, request.maxWidth, request.maxHeight);
+    const bool mp4 = request.isVideo && std::filesystem::path(request.path).extension() == L".mp4";
+    ImageBuffer decoded = mp4 ? LoadVideoPosterViaHelper(request.path, request.maxWidth, request.maxHeight)
+                              : ImageBuffer::LoadThumbnail(request.path, request.maxWidth, request.maxHeight);
     if (!decoded.Empty()) {
         (void)StoreCachedThumbnail(
             request.path,
@@ -981,6 +1024,7 @@ struct GalleryWindow::Impl {
                 request.path = item.path;
                 request.modifiedTime = item.modifiedTime;
                 request.fileSize = item.fileSize;
+                request.isVideo = item.isVideo;
                 request.maxWidth = thumbMaxW;
                 request.maxHeight = thumbMaxH;
                 requests.push_back(std::move(request));
@@ -1078,9 +1122,69 @@ struct GalleryWindow::Impl {
         }
     }
 
+    // Puts the files on the clipboard as a CF_HDROP file list (videos are copied as files).
+    bool CopyFilesToClipboard(const std::vector<std::wstring>& paths) {
+        if (paths.empty()) {
+            return false;
+        }
+        size_t chars = 1;
+        for (const auto& path : paths) {
+            chars += path.size() + 1;
+        }
+        const size_t bytes = sizeof(DROPFILES) + chars * sizeof(wchar_t);
+        HGLOBAL mem = ::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+        if (!mem) {
+            return false;
+        }
+        auto* drop = static_cast<DROPFILES*>(::GlobalLock(mem));
+        if (!drop) {
+            ::GlobalFree(mem);
+            return false;
+        }
+        drop->pFiles = sizeof(DROPFILES);
+        drop->fWide = TRUE;
+        auto* dst = reinterpret_cast<wchar_t*>(reinterpret_cast<uint8_t*>(drop) + sizeof(DROPFILES));
+        for (const auto& path : paths) {
+            std::memcpy(dst, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
+            dst += path.size() + 1;
+        }
+        ::GlobalUnlock(mem);
+        bool ok = false;
+        if (::OpenClipboard(hwnd)) {
+            ::EmptyClipboard();
+            ok = ::SetClipboardData(CF_HDROP, mem) != nullptr;
+            ::CloseClipboard();
+        }
+        if (!ok) {
+            ::GlobalFree(mem);
+        }
+        return ok;
+    }
+
+    // Images open in the editor; videos and GIFs open in the default player.
+    void OpenItem(const std::wstring& path) {
+        if (path.empty()) {
+            return;
+        }
+        if (IsVideoPath(path)) {
+            ::ShellExecuteW(hwnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        }
+        auto cb = callbacks.onOpenEditor;
+        if (cb) {
+            cb(path);
+        }
+    }
+
     void CopyPrimaryImageToClipboard() {
         const std::wstring primary = PrimarySelectedPath();
         if (primary.empty()) {
+            return;
+        }
+        if (IsVideoPath(primary)) {
+            if (CopyFilesToClipboard(GatherSelectedPathsInOrder())) {
+                ShowToastMessage(L"コピーしました");
+            }
             return;
         }
         ImageBuffer full = ImageBuffer::LoadFromFile(primary);
@@ -1464,6 +1568,22 @@ struct GalleryWindow::Impl {
                                     Gdiplus::UnitPixel);
                             }
                             g.Restore(thumbState);
+                        }
+
+                        if (item.isVideo) {
+                            // Small play badge, bottom-left of the thumbnail well.
+                            const float d = ScaleF(26);
+                            const float bx = wellRf.X + ScaleF(8);
+                            const float by = wellRf.Y + wellRf.Height - ScaleF(8) - d;
+                            Gdiplus::SolidBrush badgeBg(Gdiplus::Color(200, 20, 22, 26));
+                            g.FillEllipse(&badgeBg, bx, by, d, d);
+                            Gdiplus::SolidBrush tri(theme::ToGdiplusColor(theme::kTextPrimary));
+                            Gdiplus::PointF play[3] = {
+                                {bx + d * 0.38f, by + d * 0.28f},
+                                {bx + d * 0.38f, by + d * 0.72f},
+                                {bx + d * 0.74f, by + d * 0.50f},
+                            };
+                            g.FillPolygon(&tri, play, 3);
                         }
 
                         // Timestamp footer (1 line)
@@ -2055,11 +2175,7 @@ struct GalleryWindow::Impl {
                 }
                 const int hitIdx = HitTestCard(x, y);
                 if (hitIdx >= 0 && static_cast<size_t>(hitIdx) < items.size()) {
-                    const std::wstring targetPath = items[static_cast<size_t>(hitIdx)].path;
-                    auto cb = callbacks.onOpenEditor;
-                    if (cb) {
-                        cb(targetPath);
-                    }
+                    OpenItem(items[static_cast<size_t>(hitIdx)].path);
                 }
                 return 0;
             }
@@ -2128,8 +2244,9 @@ struct GalleryWindow::Impl {
                 if (!menu) {
                     return 0;
                 }
-                ::AppendMenuW(menu.get(), MF_STRING, kCmdEdit, L"編集");
-                ::AppendMenuW(menu.get(), MF_STRING, kCmdCopyImage, L"画像をコピー");
+                const bool primaryIsVideo = IsVideoPath(primaryPath);
+                ::AppendMenuW(menu.get(), MF_STRING, kCmdEdit, primaryIsVideo ? L"再生" : L"編集");
+                ::AppendMenuW(menu.get(), MF_STRING, kCmdCopyImage, primaryIsVideo ? L"ファイルをコピー" : L"画像をコピー");
                 ::AppendMenuW(menu.get(), MF_STRING, kCmdShowInExplorer, L"エクスプローラーで表示");
                 ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
                 ::AppendMenuW(menu.get(), MF_STRING, kCmdDelete, L"削除");
@@ -2151,17 +2268,14 @@ struct GalleryWindow::Impl {
 
                 switch (cmd) {
                     case kCmdEdit: {
-                        auto cb = callbacks.onOpenEditor;
-                        if (cb) {
-                            cb(primaryPath);
-                        }
+                        OpenItem(primaryPath);
                         return 0;
                     }
                     case kCmdCopyImage:
                         CopyPrimaryImageToClipboard();
                         break;
                     case kCmdShowInExplorer:
-                        OpenFolderInExplorer(GetPicturesPellicDir(), primaryPath);
+                        OpenFolderInExplorer(std::filesystem::path(primaryPath).parent_path().wstring(), primaryPath);
                         break;
                     case kCmdDelete:
                         DeleteSelectedItems();
@@ -2207,12 +2321,7 @@ struct GalleryWindow::Impl {
                 }
                 if (wParam == VK_RETURN) {
                     const std::wstring primaryPath = PrimarySelectedPath();
-                    if (!primaryPath.empty()) {
-                        auto cb = callbacks.onOpenEditor;
-                        if (cb) {
-                            cb(primaryPath);
-                        }
-                    }
+                    OpenItem(primaryPath);
                     return 0;
                 }
                 break;
