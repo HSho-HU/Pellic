@@ -331,15 +331,19 @@ private:
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
+        // CreateProcessW can take a long time (image scan); it runs outside the lock so Stop() never waits on it.
+        if (!::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                              CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED, nullptr, nullptr,
+                              &si, &pi)) {
+            return true;
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stop_) {
+                ::TerminateProcess(pi.hProcess, 1);  // the suspended helper this worker just started
+                ::CloseHandle(pi.hThread);
+                ::CloseHandle(pi.hProcess);
                 return false;
-            }
-            if (!::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
-                                  CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED, nullptr, nullptr,
-                                  &si, &pi)) {
-                return true;
             }
             if (HANDLE job = PosterHelperJob()) {
                 ::AssignProcessToJobObject(job, pi.hProcess);
