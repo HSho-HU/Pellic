@@ -21,7 +21,8 @@ namespace pellic {
 // windows are the fallback when UI Automation is unavailable or yields nothing.
 //
 // UI Automation runs in a short-lived helper process (`Pellic.exe --element-probe`, spawned with the
-// first request, one binary request/reply per hover query over anonymous pipes) because
+// first request, one binary request/reply per hover query; the reply pipe's tray read end is a
+// uniquely named FILE_FLAG_OVERLAPPED pipe so the reply deadline really fires) because
 // UIAutomationCore.dll never unloads from a process once it has talked to another process; the
 // resident tray must not keep it (or its memory). A worker thread in the tray owns the helper and
 // keeps one request in flight (latest wins). Stop() closes the pipe, so the helper exits at once;
