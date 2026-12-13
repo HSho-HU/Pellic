@@ -19,6 +19,7 @@
 #include "core/gdiplus_scope.h"
 #include "core/hotkeys.h"
 #include "core/image_buffer.h"
+#include "core/image_format.h"
 #include "core/memory_trim.h"
 #include "core/migration.h"
 #include "core/monitor_select.h"
@@ -2322,6 +2323,167 @@ void TestElementSnapLogic() {
     ASSERT_TRUE(pellic::QueryWin32ChildChain(nullptr, POINT{0, 0}).empty());
 }
 
+// ---- Lossless (PNG) saving: own block, kept separate for easy merging ----
+
+bool TestFileHasPrefix(const std::wstring& path, const uint8_t* prefix, size_t count) {
+    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    uint8_t buf[8]{};
+    DWORD read = 0;
+    const BOOL ok = ::ReadFile(h, buf, static_cast<DWORD>(count), &read, nullptr);
+    ::CloseHandle(h);
+    return ok != FALSE && read == count && std::memcmp(buf, prefix, count) == 0;
+}
+
+void TestLosslessPngSaving() {
+    std::printf("Running TestLosslessPngSaving...\n");
+    using pellic::ImageFormat;
+
+    // Format values, extensions and extension-based detection (editor overwrite keeps its format).
+    ASSERT_EQ(std::string(pellic::ImageFormatIniValue(ImageFormat::Jpeg)), std::string("jpeg"));
+    ASSERT_EQ(std::string(pellic::ImageFormatIniValue(ImageFormat::Png)), std::string("png"));
+    ASSERT_EQ(std::wstring(pellic::ImageFormatExtension(ImageFormat::Jpeg)), std::wstring(L".jpg"));
+    ASSERT_EQ(std::wstring(pellic::ImageFormatExtension(ImageFormat::Png)), std::wstring(L".png"));
+
+    ImageFormat parsed = ImageFormat::Jpeg;
+    ASSERT_TRUE(pellic::ParseImageFormat("png", parsed));
+    ASSERT_TRUE(parsed == ImageFormat::Png);
+    ASSERT_TRUE(pellic::ParseImageFormat("PNG", parsed));
+    ASSERT_TRUE(parsed == ImageFormat::Png);
+    ASSERT_TRUE(pellic::ParseImageFormat("jpeg", parsed));
+    ASSERT_TRUE(parsed == ImageFormat::Jpeg);
+    ASSERT_TRUE(pellic::ParseImageFormat("jpg", parsed));
+    ASSERT_TRUE(parsed == ImageFormat::Jpeg);
+    parsed = ImageFormat::Png;
+    ASSERT_TRUE(!pellic::ParseImageFormat("bogus", parsed));
+    ASSERT_TRUE(!pellic::ParseImageFormat("", parsed));
+
+    ASSERT_TRUE(pellic::ImageFormatForPath(L"C:\\shots\\a.png") == ImageFormat::Png);
+    ASSERT_TRUE(pellic::ImageFormatForPath(L"C:\\shots\\a.PNG") == ImageFormat::Png);
+    ASSERT_TRUE(pellic::ImageFormatForPath(L"C:\\shots\\a.jpg") == ImageFormat::Jpeg);
+    ASSERT_TRUE(pellic::ImageFormatForPath(L"C:\\shots\\a.jpeg") == ImageFormat::Jpeg);
+    ASSERT_TRUE(pellic::ImageFormatForPath(L"C:\\shots\\a") == ImageFormat::Jpeg);
+    ASSERT_TRUE(pellic::ImageFormatForPath(L"") == ImageFormat::Jpeg);
+
+    // Settings: default is JPEG, png round-trips, unknown/missing values fall back to JPEG.
+    const std::filesystem::path settingsPath = GetBuildTestTmpDir() / L"lossless_settings.ini";
+    std::error_code ec;
+    std::filesystem::remove(settingsPath, ec);
+    pellic::SetSettingsPathOverrideForTest(settingsPath.wstring());
+
+    ASSERT_TRUE(pellic::LoadSettings().imageFormat == ImageFormat::Jpeg);
+
+    pellic::AppSettings custom;
+    custom.imageFormat = ImageFormat::Png;
+    ASSERT_TRUE(pellic::SaveSettings(custom));
+    ASSERT_TRUE(ReadTextFile(settingsPath.wstring()).find("image_format=png") != std::string::npos);
+    ASSERT_TRUE(pellic::LoadSettings().imageFormat == ImageFormat::Png);
+
+    custom.imageFormat = ImageFormat::Jpeg;
+    ASSERT_TRUE(pellic::SaveSettings(custom));
+    ASSERT_TRUE(ReadTextFile(settingsPath.wstring()).find("image_format=jpeg") != std::string::npos);
+    ASSERT_TRUE(pellic::LoadSettings().imageFormat == ImageFormat::Jpeg);
+
+    WriteTextFile(settingsPath.wstring(), "image_format=bogus\r\n");
+    ASSERT_TRUE(pellic::LoadSettings().imageFormat == ImageFormat::Jpeg);
+    WriteTextFile(settingsPath.wstring(), "capture_elevated_apps=1\r\n");
+    ASSERT_TRUE(pellic::LoadSettings().imageFormat == ImageFormat::Jpeg);
+    pellic::SetSettingsPathOverrideForTest(L"");
+
+    // Capture file names follow the format, collision-safe, and PNG captures list in the gallery.
+    const std::filesystem::path storageDir =
+        GetBuildTestTmpDir() / (L"lossless_storage_" + std::to_wstring(::GetTickCount64()));
+    pellic::SetStorageDirOverrideForTest(storageDir.wstring());
+    const std::wstring png0 = pellic::GenerateNewCapturePath(L"", ImageFormat::Png);
+    ASSERT_TRUE(png0.ends_with(L".png"));
+    ASSERT_TRUE(png0.find(L"Pellic_") != std::wstring::npos);
+    WriteDummyFileWithTime(png0, 133000000020000000ULL);
+    const std::wstring png1 = pellic::GenerateNewCapturePath(L"", ImageFormat::Png);
+    ASSERT_TRUE(png1.ends_with(L"_01.png"));
+    const std::wstring pngEdit = pellic::GenerateNewCapturePath(L"_edit", ImageFormat::Png);
+    ASSERT_TRUE(pngEdit.ends_with(L"_edit.png"));
+    const std::wstring jpg0 = pellic::GenerateNewCapturePath(L"", ImageFormat::Jpeg);
+    ASSERT_TRUE(jpg0.ends_with(L".jpg"));
+    ASSERT_TRUE(pellic::GenerateNewCapturePath().ends_with(L".jpg"));  // default stays JPEG
+
+    const auto items = pellic::ListCaptures();
+    ASSERT_EQ(items.size(), size_t{1});
+    if (items.size() == 1) {
+        ASSERT_TRUE(items[0].path == png0);
+        ASSERT_TRUE(!items[0].isVideo);
+    }
+    pellic::SetStorageDirOverrideForTest(L"");
+
+    // PNG round trip is pixel-exact; JPEG 92 of the same pattern is not.
+    const std::filesystem::path tmpDir = GetBuildTestTmpDir();
+    auto src = pellic::ImageBuffer::Create(37, 23);
+    ASSERT_TRUE(!src.Empty());
+    for (int y = 0; y < 23; ++y) {
+        for (int x = 0; x < 37; ++x) {
+            if (((x / 3) + (y / 3)) % 2 == 0) {
+                SetPixelBGRA(src, x, y, 10, 200, 30, 255);
+            } else {
+                SetPixelBGRA(src, x, y, 240, 20, 220, 255);
+            }
+        }
+    }
+
+    const std::wstring pngPath = (tmpDir / L"lossless_roundtrip.png").wstring();
+    ASSERT_TRUE(src.SaveAsPng(pngPath));
+    const uint8_t kPngMagic[4] = {0x89, 'P', 'N', 'G'};
+    ASSERT_TRUE(TestFileHasPrefix(pngPath, kPngMagic, sizeof(kPngMagic)));
+
+    auto pngLoaded = pellic::ImageBuffer::LoadFromFile(pngPath);
+    ASSERT_TRUE(!pngLoaded.Empty());
+    ASSERT_EQ(pngLoaded.Width(), 37);
+    ASSERT_EQ(pngLoaded.Height(), 23);
+    bool pngExact = !pngLoaded.Empty();
+    for (int y = 0; y < 23 && pngExact; ++y) {
+        for (int x = 0; x < 37; ++x) {
+            uint8_t sb = 0, sg = 0, sr = 0, sa = 0, lb = 0, lg = 0, lr = 0, la = 0;
+            GetPixelBGRA(src, x, y, sb, sg, sr, sa);
+            GetPixelBGRA(pngLoaded, x, y, lb, lg, lr, la);
+            if (sb != lb || sg != lg || sr != lr || sa != la) {
+                pngExact = false;
+                break;
+            }
+        }
+    }
+    ASSERT_TRUE(pngExact);
+
+    const auto pngThumb = pellic::ImageBuffer::LoadThumbnail(pngPath, 16, 16);
+    ASSERT_TRUE(!pngThumb.Empty());
+
+    // SaveAs dispatch and the empty-buffer guard.
+    const std::wstring pngPath2 = (tmpDir / L"lossless_dispatch.png").wstring();
+    ASSERT_TRUE(src.SaveAs(pngPath2, ImageFormat::Png));
+    ASSERT_TRUE(TestFileHasPrefix(pngPath2, kPngMagic, sizeof(kPngMagic)));
+    ASSERT_TRUE(!pellic::ImageBuffer().SaveAsPng(pngPath));
+
+    const std::wstring jpgPath = (tmpDir / L"lossless_roundtrip.jpg").wstring();
+    ASSERT_TRUE(src.SaveAs(jpgPath, ImageFormat::Jpeg));
+    const uint8_t kJpegMagic[2] = {0xFF, 0xD8};
+    ASSERT_TRUE(TestFileHasPrefix(jpgPath, kJpegMagic, sizeof(kJpegMagic)));
+    auto jpgLoaded = pellic::ImageBuffer::LoadFromFile(jpgPath);
+    ASSERT_TRUE(!jpgLoaded.Empty());
+    bool jpgExact = !jpgLoaded.Empty();
+    for (int y = 0; y < 23 && jpgExact; ++y) {
+        for (int x = 0; x < 37; ++x) {
+            uint8_t sb = 0, sg = 0, sr = 0, sa = 0, lb = 0, lg = 0, lr = 0, la = 0;
+            GetPixelBGRA(src, x, y, sb, sg, sr, sa);
+            GetPixelBGRA(jpgLoaded, x, y, lb, lg, lr, la);
+            if (sb != lb || sg != lg || sr != lr) {
+                jpgExact = false;
+                break;
+            }
+        }
+    }
+    ASSERT_TRUE(!jpgExact);
+    ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+}
+
 int main() {
     TestClassLayoutAgreesAcrossTranslationUnits();
     TestWinUtilsAndTheme();
@@ -2348,6 +2510,7 @@ int main() {
     TestVideoStorage();
     TestCaptureEscapeKeyDecision();
     TestElementSnapLogic();
+    TestLosslessPngSaving();
 
     std::printf("\nSummary: %d checks, %d failed\n", g_totalChecks, g_failedChecks);
     return (g_failedChecks == 0) ? 0 : 1;
