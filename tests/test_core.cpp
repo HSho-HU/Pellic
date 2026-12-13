@@ -1601,6 +1601,22 @@ void TestRecordOptionsAndArgs() {
     ASSERT_EQ(o, std::wstring(L"C:\\t\\x.png"));
     ASSERT_TRUE(w == 320 && h == 180);
     ASSERT_TRUE(!pellic::ParseVideoThumbArgs(L"v=abc", v, o, w, h));
+
+    // Batch token: several v/o pairs share w/h; a single-job token is a batch of one.
+    std::vector<pellic::VideoThumbJob> jobs{{L"C:\\V ideos\\a b.mp4", L"C:\\t\\1.jpg"}, {L"D:\\\u65e5\u672c|x.mp4", L"C:\\t\\2.jpg"}};
+    const std::wstring batchToken = pellic::SerializeVideoThumbBatch(jobs, 224, 141);
+    std::vector<pellic::VideoThumbJob> batchParsed;
+    ASSERT_TRUE(pellic::ParseVideoThumbBatch(batchToken, batchParsed, w, h));
+    ASSERT_TRUE(w == 224 && h == 141 && batchParsed.size() == 2);
+    ASSERT_EQ(batchParsed[0].videoPath, jobs[0].videoPath);
+    ASSERT_EQ(batchParsed[1].videoPath, jobs[1].videoPath);
+    ASSERT_EQ(batchParsed[1].outPath, jobs[1].outPath);
+    ASSERT_TRUE(pellic::ParseVideoThumbBatch(thumbToken, batchParsed, w, h) && batchParsed.size() == 1);
+    ASSERT_TRUE(!pellic::ParseVideoThumbBatch(L"w=1|h=1|v=a|v=b|o=c", batchParsed, w, h));  // v without o
+    ASSERT_TRUE(!pellic::ParseVideoThumbBatch(L"w=1|h=1|o=c", batchParsed, w, h));          // o without v
+    ASSERT_TRUE(!pellic::ParseVideoThumbBatch(L"w=1|h=1|v=a", batchParsed, w, h));          // missing o
+    ASSERT_TRUE(!pellic::ParseVideoThumbBatch(L"w=1|h=1", batchParsed, w, h));              // no jobs
+    ASSERT_TRUE(!pellic::ParseVideoThumbBatch(L"v=a|o=b", batchParsed, w, h));              // no size
 }
 
 void TestVideoStorage() {

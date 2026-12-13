@@ -228,6 +228,45 @@ void TestRecorderProcess() {
         }
         std::error_code ec2;
         Check(std::filesystem::exists(jpg) && std::filesystem::file_size(jpg, ec2) > 100, "poster JPEG was written");
+
+        // Batch: one helper makes several posters; a failing job leaves no partial file and the
+        // exit code reports it, while the other jobs still succeed.
+        {
+            std::vector<pellic::VideoThumbJob> jobs;
+            for (int i = 0; i < 3; ++i) {
+                jobs.push_back({clip, (root / (L"batch" + std::to_wstring(i) + L".jpg")).wstring()});
+                std::filesystem::remove(jobs.back().outPath);
+            }
+            jobs.push_back({(root / L"missing.mp4").wstring(), (root / L"batch_missing.jpg").wstring()});
+            std::wstring bcmd = L"\"" + pellic.wstring() + L"\" " + pellic::kVideoThumbSwitch +
+                                     pellic::SerializeVideoThumbBatch(jobs, 224, 141);
+            PROCESS_INFORMATION bpi{};
+            LARGE_INTEGER f, t0, t1;
+            ::QueryPerformanceFrequency(&f);
+            ::QueryPerformanceCounter(&t0);
+            DWORD bcode = 99;
+            if (::CreateProcessW(nullptr, bcmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &bpi)) {
+                ::CloseHandle(bpi.hThread);
+                if (::WaitForSingleObject(bpi.hProcess, 30000) == WAIT_OBJECT_0) {
+                    ::GetExitCodeProcess(bpi.hProcess, &bcode);
+                } else {
+                    ::TerminateProcess(bpi.hProcess, 98);
+                }
+                ::CloseHandle(bpi.hProcess);
+            }
+            ::QueryPerformanceCounter(&t1);
+            const double ms = 1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(f.QuadPart);
+            std::printf("    batch of 3 posters + 1 failing job: %.0f ms\n", ms);
+            Check(bcode == 1, "batch helper reports the failed job");
+            for (int i = 0; i < 3; ++i) {
+                std::error_code e3;
+                Check(std::filesystem::exists(jobs[i].outPath) && std::filesystem::file_size(jobs[i].outPath, e3) > 100,
+                      "batch poster JPEG was written");
+            }
+            Check(!std::filesystem::exists(jobs[3].outPath), "failed job leaves no JPEG behind");
+            // Generous bound: it only catches the old ~1 s per file decode path coming back.
+            Check(ms < 6000.0, "three posters in one helper take well under 6 s");
+        }
     }
 }
 

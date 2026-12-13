@@ -26,6 +26,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
@@ -168,40 +169,53 @@ struct ThumbnailLoadResult {
 std::atomic<uint32_t> g_thumbnailGenerationCounter{0};
 
 // MP4 poster frames come from a helper process (`Pellic.exe --video-thumb`) so the resident
-// tray never loads Media Foundation. The helper writes a JPEG next to the temp folder; it is
-// decoded here with WIC and deleted.
-ImageBuffer LoadVideoPosterViaHelper(const std::wstring& videoPath, int maxWidth, int maxHeight) {
-    wchar_t exePath[MAX_PATH]{};
-    if (::GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) {
-        return {};
-    }
-    wchar_t tempDir[MAX_PATH]{};
-    if (::GetTempPathW(MAX_PATH, tempDir) == 0) {
-        return {};
-    }
-    static std::atomic<uint32_t> counter{0};
-    const std::wstring out = std::wstring(tempDir) + L"pellic_poster_" + std::to_wstring(::GetCurrentProcessId()) + L"_" +
-                             std::to_wstring(counter.fetch_add(1)) + L".jpg";
+// tray never loads Media Foundation. The helper writes JPEGs into the temp folder; they are
+// decoded here with WIC and deleted. One helper makes the posters of a whole batch.
+constexpr size_t kMaxPosterBatch = 8;
+constexpr DWORD kPosterHelperTimeoutMs = 15000;
 
-    std::wstring cmd = L"\"" + std::wstring(exePath) + L"\" " + kVideoThumbSwitch +
-                       SerializeVideoThumbArgs(videoPath, out, maxWidth, maxHeight);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    if (!::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
-                          nullptr, nullptr, &si, &pi)) {
-        return {};
+bool IsMp4Request(const ThumbnailRequest& request) {
+    return request.isVideo && std::filesystem::path(request.path).extension() == L".mp4";
+}
+
+// Helpers run inside one job object with KILL_ON_JOB_CLOSE, created on first use (no idle cost):
+// when the tray exits, however it exits, the OS closes the handle and no helper is left behind.
+HANDLE PosterHelperJob() noexcept {
+    static HANDLE job = []() -> HANDLE {
+        HANDLE h = ::CreateJobObjectW(nullptr, nullptr);
+        if (h == nullptr) {
+            return nullptr;
+        }
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!::SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+            ::CloseHandle(h);
+            return nullptr;
+        }
+        return h;  // intentionally never closed: it lives as long as the tray
+    }();
+    return job;
+}
+
+// Posters that failed once this session are not retried on every gallery open or scroll.
+std::mutex g_posterFailMutex;
+std::unordered_set<std::wstring> g_posterFailed;
+
+std::wstring PosterFailKey(const ThumbnailRequest& request) {
+    return request.path + L"|" + std::to_wstring(request.modifiedTime) + L"|" + std::to_wstring(request.fileSize);
+}
+
+bool PosterAlreadyFailed(const ThumbnailRequest& request) {
+    std::lock_guard<std::mutex> lock(g_posterFailMutex);
+    return g_posterFailed.count(PosterFailKey(request)) != 0;
+}
+
+void MarkPosterFailed(const ThumbnailRequest& request) {
+    std::lock_guard<std::mutex> lock(g_posterFailMutex);
+    if (g_posterFailed.size() > 512) {
+        g_posterFailed.clear();
     }
-    ::CloseHandle(pi.hThread);
-    ImageBuffer poster;
-    if (::WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0) {
-        poster = ImageBuffer::LoadThumbnail(out, maxWidth, maxHeight);
-    } else {
-        ::TerminateProcess(pi.hProcess, 1);  // the helper this function started
-    }
-    ::CloseHandle(pi.hProcess);
-    ::DeleteFileW(out.c_str());
-    return poster;
+    g_posterFailed.insert(PosterFailKey(request));
 }
 
 ImageBuffer LoadThumbnailFromCacheOrDecode(const ThumbnailRequest& request) {
@@ -215,9 +229,7 @@ ImageBuffer LoadThumbnailFromCacheOrDecode(const ThumbnailRequest& request) {
         return cached;
     }
 
-    const bool mp4 = request.isVideo && std::filesystem::path(request.path).extension() == L".mp4";
-    ImageBuffer decoded = mp4 ? LoadVideoPosterViaHelper(request.path, request.maxWidth, request.maxHeight)
-                              : ImageBuffer::LoadThumbnail(request.path, request.maxWidth, request.maxHeight);
+    ImageBuffer decoded = ImageBuffer::LoadThumbnail(request.path, request.maxWidth, request.maxHeight);
     if (!decoded.Empty()) {
         (void)StoreCachedThumbnail(
             request.path,
@@ -270,6 +282,11 @@ public:
             stop_ = true;
             hwnd_ = nullptr;
             queue_.clear();
+            // Do not wait for a poster helper: kill the one this worker started (handle owned
+            // here), so the UI thread joins in milliseconds.
+            if (helperProcess_ != nullptr) {
+                ::TerminateProcess(helperProcess_, 1);
+            }
         }
         cv_.notify_all();
         if (thread_.joinable()) {
@@ -278,46 +295,157 @@ public:
     }
 
 private:
+    // Posts one result to the gallery window (dropped when the worker has been stopped).
+    void Deliver(const ThumbnailRequest& request, ImageBuffer buffer) {
+        auto* result = new ThumbnailLoadResult();
+        result->generation = generation_;
+        result->request = request;
+        result->buffer = std::move(buffer);
+        HWND target = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            target = hwnd_;
+        }
+        bool posted = false;
+        if (target != nullptr) {
+            posted = ::PostMessageW(target, kMsgThumbnailReady, 0, reinterpret_cast<LPARAM>(result)) != FALSE;
+        }
+        if (!posted) {
+            delete result;
+        }
+    }
+
+    // Starts one helper for all `jobs` and waits for it. Returns false when the worker was
+    // stopped meanwhile (the helper is then killed and its outputs are not used).
+    bool RunPosterHelper(const std::vector<VideoThumbJob>& jobs, int maxWidth, int maxHeight) {
+        wchar_t exePath[MAX_PATH]{};
+        if (::GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) {
+            return true;
+        }
+        const std::wstring args = std::wstring(kVideoThumbSwitch) + SerializeVideoThumbBatch(jobs, maxWidth, maxHeight);
+        // PELLIC_POSTER_HELPER_CMD replaces the executable part (tests inject a slow fake).
+        wchar_t overrideCmd[1024]{};
+        const DWORD overrideLen = ::GetEnvironmentVariableW(L"PELLIC_POSTER_HELPER_CMD", overrideCmd, 1024);
+        std::wstring cmd = (overrideLen > 0 && overrideLen < 1024) ? std::wstring(overrideCmd) + L" " + args
+                                                                   : L"\"" + std::wstring(exePath) + L"\" " + args;
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_) {
+                return false;
+            }
+            if (!::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                                  CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED, nullptr, nullptr,
+                                  &si, &pi)) {
+                return true;
+            }
+            if (HANDLE job = PosterHelperJob()) {
+                ::AssignProcessToJobObject(job, pi.hProcess);
+            }
+            ::ResumeThread(pi.hThread);
+            helperProcess_ = pi.hProcess;
+        }
+        ::CloseHandle(pi.hThread);
+        const DWORD timeout = kPosterHelperTimeoutMs + static_cast<DWORD>(jobs.size() - 1) * 3000;
+        const DWORD waited = ::WaitForSingleObject(pi.hProcess, timeout);
+        bool stopped = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (waited != WAIT_OBJECT_0) {
+                ::TerminateProcess(pi.hProcess, 1);  // the helper this worker started
+            }
+            helperProcess_ = nullptr;
+            ::CloseHandle(pi.hProcess);
+            stopped = stop_;
+        }
+        return !stopped;
+    }
+
+    // Poster frames for uncached MP4 requests: one helper process for the whole batch.
+    void ProcessVideoBatch(const std::vector<ThumbnailRequest>& pending) {
+        wchar_t tempDir[MAX_PATH]{};
+        if (pending.empty() || ::GetTempPathW(MAX_PATH, tempDir) == 0) {
+            for (const auto& request : pending) {
+                Deliver(request, ImageBuffer());
+            }
+            return;
+        }
+        static std::atomic<uint32_t> counter{0};
+        std::vector<VideoThumbJob> jobs;
+        for (const auto& request : pending) {
+            jobs.push_back({request.path, std::wstring(tempDir) + L"pellic_poster_" +
+                                              std::to_wstring(::GetCurrentProcessId()) + L"_" +
+                                              std::to_wstring(counter.fetch_add(1)) + L".jpg"});
+        }
+        const bool completed = RunPosterHelper(jobs, pending[0].maxWidth, pending[0].maxHeight);
+        for (size_t i = 0; i < pending.size(); ++i) {
+            ImageBuffer poster;
+            if (completed) {
+                poster = ImageBuffer::LoadThumbnail(jobs[i].outPath, pending[i].maxWidth, pending[i].maxHeight);
+                if (!poster.Empty()) {
+                    (void)StoreCachedThumbnail(pending[i].path, pending[i].modifiedTime, pending[i].fileSize, poster,
+                                               pending[i].maxWidth, pending[i].maxHeight);
+                } else {
+                    MarkPosterFailed(pending[i]);
+                }
+            }
+            ::DeleteFileW(jobs[i].outPath.c_str());  // also on failure and abort
+            Deliver(pending[i], std::move(poster));
+        }
+    }
+
     void Run() noexcept {
         const HRESULT comHr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
         for (;;) {
-            ThumbnailRequest request;
+            std::vector<ThumbnailRequest> batch;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 cv_.wait(lock, [this]() { return stop_ || !queue_.empty(); });
                 if (stop_) {
                     break;
                 }
-                request = std::move(queue_.front());
+                batch.push_back(std::move(queue_.front()));
                 queue_.pop_front();
+                if (IsMp4Request(batch[0])) {
+                    // Other queued MP4s of the same size ride in the same helper process.
+                    for (auto it = queue_.begin(); it != queue_.end() && batch.size() < kMaxPosterBatch;) {
+                        if (IsMp4Request(*it) && it->maxWidth == batch[0].maxWidth && it->maxHeight == batch[0].maxHeight) {
+                            batch.push_back(std::move(*it));
+                            it = queue_.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
                 busy_ = true;
             }
 
-            auto* result = new ThumbnailLoadResult();
-            result->generation = generation_;
-            result->request = request;
-            result->buffer = LoadThumbnailFromCacheOrDecode(request);
+            std::vector<ThumbnailRequest> pendingVideos;
+            for (auto& request : batch) {
+                if (!IsMp4Request(request)) {
+                    Deliver(request, LoadThumbnailFromCacheOrDecode(request));
+                    continue;
+                }
+                ImageBuffer cached = LoadCachedThumbnail(
+                    request.path, request.modifiedTime, request.fileSize, request.maxWidth, request.maxHeight);
+                if (!cached.Empty()) {
+                    Deliver(request, std::move(cached));
+                } else if (PosterAlreadyFailed(request)) {
+                    Deliver(request, ImageBuffer());
+                } else {
+                    pendingVideos.push_back(request);
+                }
+            }
+            ProcessVideoBatch(pendingVideos);
 
-            HWND target = nullptr;
             bool idle = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                target = hwnd_;
                 busy_ = false;
                 idle = !stop_ && queue_.empty();
-            }
-
-            bool posted = false;
-            if (target != nullptr) {
-                posted = ::PostMessageW(
-                             target,
-                             kMsgThumbnailReady,
-                             0,
-                             reinterpret_cast<LPARAM>(result)) != FALSE;
-            }
-            if (!posted) {
-                delete result;
             }
 
             // Cache maintenance runs once the visible work is drained, never while painting.
@@ -336,6 +464,7 @@ private:
     std::deque<ThumbnailRequest> queue_;
     std::thread thread_;
     HWND hwnd_ = nullptr;
+    HANDLE helperProcess_ = nullptr;  // guarded by mutex_
     uint32_t generation_ = 0;
     bool busy_ = false;
     bool stop_ = false;
