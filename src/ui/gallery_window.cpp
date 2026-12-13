@@ -249,11 +249,15 @@ class ThumbnailWorker {
 public:
     ThumbnailWorker(HWND target, uint32_t generation) noexcept
         : hwnd_(target), generation_(generation) {
+        stopEvent_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
         thread_ = std::thread([this]() { Run(); });
     }
 
     ~ThumbnailWorker() {
         Stop();
+        if (stopEvent_ != nullptr) {
+            ::CloseHandle(stopEvent_);
+        }
     }
 
     ThumbnailWorker(const ThumbnailWorker&) = delete;
@@ -289,6 +293,9 @@ public:
             }
         }
         cv_.notify_all();
+        if (stopEvent_ != nullptr) {
+            ::SetEvent(stopEvent_);  // wakes a worker waiting on its helper
+        }
         if (thread_.joinable()) {
             thread_.join();
         }
@@ -353,7 +360,10 @@ private:
         }
         ::CloseHandle(pi.hThread);
         const DWORD timeout = kPosterHelperTimeoutMs + static_cast<DWORD>(jobs.size() - 1) * 3000;
-        const DWORD waited = ::WaitForSingleObject(pi.hProcess, timeout);
+        // Wait for the helper or for Stop(); never for the helper to die: tearing down a killed
+        // process can take over a second on a loaded machine, and the job object reaps it anyway.
+        const HANDLE waitHandles[2] = {pi.hProcess, stopEvent_};
+        const DWORD waited = ::WaitForMultipleObjects(stopEvent_ != nullptr ? 2 : 1, waitHandles, FALSE, timeout);
         bool stopped = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -469,6 +479,7 @@ private:
     std::thread thread_;
     HWND hwnd_ = nullptr;
     HANDLE helperProcess_ = nullptr;  // guarded by mutex_
+    HANDLE stopEvent_ = nullptr;      // set by Stop(); manual-reset
     uint32_t generation_ = 0;
     bool busy_ = false;
     bool stop_ = false;
