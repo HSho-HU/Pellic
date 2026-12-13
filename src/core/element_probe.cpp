@@ -29,6 +29,9 @@ constexpr size_t kMaxWireRects = 64;
 constexpr int kMaxFindAllCalls = 80;
 constexpr int kMaxBranches = 3;
 constexpr uint32_t kWireMagic = 0x31454C50;  // "PLE1"
+// WireRequest.reserved flag: collect and send a snapshot even for an unchanged anchor
+// (the tray dropped its snapshot, or the point missed it).
+constexpr uint32_t kWireRequestWantSnapshot = 1;
 // Whole-query budget across all descent levels. One cross-process cache build can take
 // ~650 ms by itself (plain Win32 windows), so a 400 ms budget aborted the descent before
 // level 2 and no smaller ancestor was ever sent. Keep it under the tray's reply timeout
@@ -869,29 +872,115 @@ void CollectSnapshotViaMsaa(IAccessible* anchorAcc, const RECT& anchorRect, POIN
     visit(anchorAcc, 0, 0);
 }
 
+// Identity of the anchor whose snapshot the helper last sent, so an unchanged anchor can
+// skip the ~40-70 ms subtree re-collection: same target HWND, same anchor rect/kind and
+// anchor path, and the same UIA runtime id when the anchor element has one (MSAA-only
+// anchors fall back to rect + path). collectPt is where the sent snapshot was collected;
+// the skip only applies inside that snapshot's neighbourhood, so far moves re-collect.
+struct AnchorCacheKey {
+    bool valid = false;
+    HWND hwnd = nullptr;
+    RECT anchorRect{};
+    ElementKind anchorKind = ElementKind::Unknown;
+    std::vector<ElementRect> anchorPath;
+    bool hasRuntimeId = false;
+    std::vector<int> runtimeId;
+    bool hasCollectPt = false;
+    POINT collectPt{};
+};
+
+bool AnchorKeysEqual(const AnchorCacheKey& a, const AnchorCacheKey& b) {
+    if (!a.valid || !b.valid || a.hwnd != b.hwnd || a.anchorKind != b.anchorKind ||
+        ::EqualRect(&a.anchorRect, &b.anchorRect) == FALSE ||
+        a.anchorPath.size() != b.anchorPath.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.anchorPath.size(); ++i) {
+        if (a.anchorPath[i].kind != b.anchorPath[i].kind ||
+            ::EqualRect(&a.anchorPath[i].rect, &b.anchorPath[i].rect) == FALSE) {
+            return false;
+        }
+    }
+    return !(a.hasRuntimeId && b.hasRuntimeId) || a.runtimeId == b.runtimeId;
+}
+
+bool TryGetRuntimeId(IUIAutomationElement* el, std::vector<int>& out) {
+    if (!el) {
+        return false;
+    }
+    SafeArrayHolder arr;
+    if (FAILED(el->GetRuntimeId(&arr.p)) || !arr.p) {
+        return false;
+    }
+    VARTYPE vt = VT_EMPTY;
+    LONG lo = 0, hi = 0;
+    if (::SafeArrayGetDim(arr.p) != 1 || FAILED(::SafeArrayGetVartype(arr.p, &vt)) || vt != VT_I4 ||
+        FAILED(::SafeArrayGetLBound(arr.p, 1, &lo)) || FAILED(::SafeArrayGetUBound(arr.p, 1, &hi))) {
+        return false;
+    }
+    void* data = nullptr;
+    if (FAILED(::SafeArrayAccessData(arr.p, &data)) || !data) {
+        return false;
+    }
+    const auto* ints = static_cast<const int*>(data);
+    out.assign(ints, ints + (hi - lo + 1));
+    ::SafeArrayUnaccessData(arr.p);
+    return true;
+}
+
+AnchorCacheKey ComputeAnchorKey(const ChainCandidate* winner, IUIAutomationElement* root, HWND target,
+                                POINT pt) {
+    AnchorCacheKey key;
+    key.valid = true;
+    key.hwnd = target;
+    const std::vector<ElementRect>* rects = winner ? &winner->rects : nullptr;
+    const int anchorIdx = rects ? SnapshotAnchorIndex(*rects) : -1;
+    if (rects && anchorIdx >= 0) {
+        key.anchorPath.assign(rects->begin(), rects->begin() + anchorIdx + 1);
+        key.anchorRect = (*rects)[static_cast<size_t>(anchorIdx)].rect;
+        key.anchorKind = (*rects)[static_cast<size_t>(anchorIdx)].kind;
+    } else {
+        key.anchorKind = ElementKind::Window;
+        if (!::GetWindowRect(target, &key.anchorRect)) {
+            key.anchorRect = RECT{pt.x, pt.y, pt.x + 1, pt.y + 1};
+        }
+    }
+    // Runtime id of the anchor element itself: the winner's UIA element at the anchor
+    // level, or the window root for a window anchor. MSAA-only anchors have none.
+    IUIAutomationElement* anchorEl = nullptr;
+    if (winner && anchorIdx >= 0 && anchorIdx < static_cast<int>(winner->uiaElements.size())) {
+        anchorEl = winner->uiaElements[static_cast<size_t>(anchorIdx)].p;
+    } else if (anchorIdx < 0) {
+        anchorEl = root;
+    }
+    key.hasRuntimeId = TryGetRuntimeId(anchorEl, key.runtimeId);
+    return key;
+}
+
+// Anchor-only snapshot (path + the single anchor entry): what a skipped re-collection
+// sends, and the head CollectSnapshot extends when it really walks the subtree.
+ElementSnapshot AnchorOnlySnapshot(const ChainCandidate* winner, HWND target, POINT pt) {
+    ElementSnapshot snap;
+    const AnchorCacheKey key = ComputeAnchorKey(winner, nullptr, target, pt);
+    snap.anchorPath = key.anchorPath;
+    snap.entries.push_back(SnapshotEntry{key.anchorRect, key.anchorKind, -1});
+    return snap;
+}
+
 struct UiaQueryResult {
     std::vector<ElementRect> chain;
     ElementSnapshot snapshot;
+    AnchorCacheKey anchorKey;
+    bool snapshotCollected = false;
 };
 
 ElementSnapshot CollectSnapshot(const ChainCandidate* winner, IUIAutomationElement* root, HWND target,
                                 IUIAutomationCacheRequest* cache, IUIAutomationCondition* all, POINT pt,
                                 std::chrono::steady_clock::time_point queryDeadline) {
-    ElementSnapshot snap;
     const std::vector<ElementRect>* rects = winner ? &winner->rects : nullptr;
     const int anchorIdx = rects ? SnapshotAnchorIndex(*rects) : -1;
-    if (rects && anchorIdx >= 0) {
-        snap.anchorPath.assign(rects->begin(), rects->begin() + anchorIdx + 1);
-    }
-    RECT anchorRect{};
-    ElementKind anchorKind = ElementKind::Window;
-    if (rects && anchorIdx >= 0) {
-        anchorRect = (*rects)[static_cast<size_t>(anchorIdx)].rect;
-        anchorKind = (*rects)[static_cast<size_t>(anchorIdx)].kind;
-    } else if (!::GetWindowRect(target, &anchorRect)) {
-        anchorRect = RECT{pt.x, pt.y, pt.x + 1, pt.y + 1};
-    }
-    snap.entries.push_back(SnapshotEntry{anchorRect, anchorKind, -1});
+    ElementSnapshot snap = AnchorOnlySnapshot(winner, target, pt);
+    const RECT anchorRect = snap.entries[0].rect;
     const auto now = std::chrono::steady_clock::now();
     const auto hardDeadline = queryDeadline + kSnapshotDeadlineSlack;
     if (now > hardDeadline) {
@@ -931,7 +1020,8 @@ ElementSnapshot CollectSnapshot(const ChainCandidate* winner, IUIAutomationEleme
 UiaQueryResult QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cache,
                              IUIAutomationCondition* all, IUIAutomationTreeWalker* walker,
                              HWND target, POINT pt,
-                             std::chrono::steady_clock::time_point deadline, bool& pointPathUseless) {
+                             std::chrono::steady_clock::time_point deadline, bool& pointPathUseless,
+                             const AnchorCacheKey* lastSent, bool forceSnapshot) {
     ComPtr<IUIAutomationElement> root;
     if (FAILED(uia->ElementFromHandle(target, root.put())) || !root) {
         return {};
@@ -991,7 +1081,26 @@ UiaQueryResult QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cach
     if (winner) {
         result.chain = winner->rects;
     }
-    result.snapshot = CollectSnapshot(winner ? &*winner : nullptr, root.p, target, cache, all, pt, deadline);
+    result.anchorKey = ComputeAnchorKey(winner ? &*winner : nullptr, root.p, target, pt);
+    // Skip the subtree walk (~40-70 ms) when the anchor is the one last sent, the tray did
+    // not ask for a fresh snapshot, and this point lies in the neighbourhood the sent
+    // snapshot was collected around: the tray keeps that snapshot (an anchor-only reply
+    // never replaces it), and a far move re-collects around the new point instead. The
+    // tray forces re-collection after it drops the snapshot (window change, desktop gap,
+    // new overlay session is a new helper anyway) via kWireRequestWantSnapshot.
+    const bool sameAnchor = lastSent != nullptr && AnchorKeysEqual(*lastSent, result.anchorKey);
+    const RECT collectedHood =
+        SnapshotNeighbourhood(lastSent ? lastSent->collectPt : pt, result.anchorKey.anchorRect);
+    const bool inCollectedHood =
+        sameAnchor && lastSent->hasCollectPt && ::PtInRect(&collectedHood, pt) != FALSE;
+    if (!forceSnapshot && inCollectedHood) {
+        result.snapshot = AnchorOnlySnapshot(winner ? &*winner : nullptr, target, pt);
+        result.snapshotCollected = false;
+    } else {
+        result.snapshot =
+            CollectSnapshot(winner ? &*winner : nullptr, root.p, target, cache, all, pt, deadline);
+        result.snapshotCollected = true;
+    }
     return result;
 }
 
@@ -1088,6 +1197,7 @@ void HelperLoop(HANDLE in, HANDLE out) {
         }
     }
     bool pointPathUseless = false;
+    AnchorCacheKey lastSent;
     for (;;) {
         WireRequest req;
         if (!ReadExact(in, &req, sizeof(req)) || req.magic != kWireMagic) {
@@ -1098,7 +1208,18 @@ void HelperLoop(HANDLE in, HANDLE out) {
             query = QueryUiaChain(uia.p, cache.p, all.p, walker ? walker.p : nullptr,
                                   reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)),
                                   POINT{req.x, req.y}, std::chrono::steady_clock::now() + kQueryBudget,
-                                  pointPathUseless);
+                                  pointPathUseless, lastSent.valid ? &lastSent : nullptr,
+                                  (req.reserved & kWireRequestWantSnapshot) != 0);
+            if (query.anchorKey.valid) {
+                if (query.snapshotCollected) {
+                    lastSent = query.anchorKey;
+                    lastSent.hasCollectPt = true;
+                    lastSent.collectPt = POINT{req.x, req.y};
+                } else if (!AnchorKeysEqual(lastSent, query.anchorKey)) {
+                    lastSent = query.anchorKey;  // no collect point until a real walk sends one
+                }
+                // Skipped re-collection with the same key: keep the original collect point.
+            }
         }
         std::vector<ElementRect>& elements = query.chain;
         const int anchorIndex = SnapshotAnchorIndex(elements);
@@ -1303,7 +1424,12 @@ bool SpawnHelper(HelperSession& s) {
 struct ElementProbe::State {
     std::mutex mutex;
     std::condition_variable cv;
-    std::optional<std::pair<HWND, POINT>> pending;
+    struct PendingRequest {
+        HWND hwnd = nullptr;
+        POINT pt{};
+        bool wantSnapshot = false;
+    };
+    std::optional<PendingRequest> pending;
     std::optional<ElementProbeResult> result;
     std::atomic<bool> stop{false};
     bool done = false;
@@ -1380,8 +1506,10 @@ struct HelperReply {
 };
 
 // One round trip; nullopt when the helper failed (it is closed by the caller).
-std::optional<HelperReply> AskHelper(HelperSession& s, ElementProbe::State& st, HWND hwnd, POINT pt) {
+std::optional<HelperReply> AskHelper(HelperSession& s, ElementProbe::State& st, HWND hwnd, POINT pt,
+                                     bool wantSnapshot) {
     WireRequest req;
+    req.reserved = wantSnapshot ? kWireRequestWantSnapshot : 0;
     req.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
     req.x = pt.x;
     req.y = pt.y;
@@ -1532,18 +1660,25 @@ ElementSnapshot BuildWin32Snapshot(HWND target, POINT pt, const std::vector<Elem
 void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
     HelperSession session;
     bool helperTried = false;
+    HWND lastHwnd = nullptr;
 
     for (;;) {
         HWND hwnd = nullptr;
         POINT pt{};
+        bool wantSnapshot = false;
         {
             std::unique_lock<std::mutex> lock(st->mutex);
             st->cv.wait(lock, [&] { return st->stop.load() || st->pending.has_value(); });
             if (st->stop.load()) {
                 break;
             }
-            hwnd = st->pending->first;
-            pt = st->pending->second;
+            hwnd = st->pending->hwnd;
+            pt = st->pending->pt;
+            // A new target window always wants a fresh snapshot (the helper's cache is
+            // keyed by window, and the overlay dropped the previous window's snapshot);
+            // the overlay additionally asks whenever it holds no usable snapshot.
+            wantSnapshot = st->pending->wantSnapshot || hwnd != lastHwnd;
+            lastHwnd = hwnd;
             st->pending.reset();
         }
 
@@ -1559,7 +1694,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         res.hwnd = hwnd;
         res.point = pt;
         if (session.process) {
-            if (auto reply = AskHelper(session, *st, hwnd, pt)) {
+            if (auto reply = AskHelper(session, *st, hwnd, pt, wantSnapshot)) {
                 res.elements = std::move(reply->elements);
                 res.snapshot = std::move(reply->snapshot);
                 // Classic Win32 anchors often enumerate no MSAA children (measured: the
@@ -1684,7 +1819,7 @@ bool ElementProbe::Start(HWND notify, UINT resultMsg) {
     return true;
 }
 
-void ElementProbe::Request(HWND targetWindow, POINT screenPt) {
+void ElementProbe::Request(HWND targetWindow, POINT screenPt, bool wantSnapshot) {
     if (!state_ || !targetWindow) {
         return;
     }
@@ -1693,7 +1828,7 @@ void ElementProbe::Request(HWND targetWindow, POINT screenPt) {
         if (state_->stop.load()) {
             return;
         }
-        state_->pending = std::make_pair(targetWindow, screenPt);
+        state_->pending = State::PendingRequest{targetWindow, screenPt, wantSnapshot};
     }
     state_->cv.notify_all();
 }

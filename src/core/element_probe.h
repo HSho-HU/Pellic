@@ -46,7 +46,11 @@ public:
 
     // `notify` receives `resultMsg` (no parameters) whenever a result is ready.
     bool Start(HWND notify, UINT resultMsg);
-    void Request(HWND targetWindow, POINT screenPt);
+    // `wantSnapshot` tells the helper the tray currently holds no usable snapshot for
+    // this window (it was dropped, or the point missed it), so the helper must collect
+    // and send one even when its anchor is unchanged; without it the helper may skip
+    // re-collection and send an anchor-only reply, which keeps the tray's snapshot.
+    void Request(HWND targetWindow, POINT screenPt, bool wantSnapshot = false);
     bool TakeResult(ElementProbeResult& out);
     // Joins the worker (waits a bounded time; a stuck cross-process call is left to finish alone).
     void Stop();

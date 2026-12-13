@@ -1694,7 +1694,14 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     std::abs(screenPt.y - lastRequestPt_.y) >= kProbeMoveThresholdPx) {
                     probeRequested_ = true;
                     lastRequestPt_ = screenPt;
-                    probe_.Request(snap->hwnd, screenPt);
+                    // Ask for a fresh snapshot whenever this point was not resolved
+                    // locally: no usable snapshot for the window (dropped on a window
+                    // change or a desktop gap) or a snapshot miss (anchor transition /
+                    // outside the collected neighbourhood). On a local hit the helper
+                    // skips re-collection and the confirming reply stays fast.
+                    const bool snapHit = snapshotHwnd_ == snap->hwnd && snapshot_.entries.size() >= 2 &&
+                                         FindSnapshotEntryAt(snapshot_, screenPt) >= 0;
+                    probe_.Request(snap->hwnd, screenPt, !snapHit);
                 }
                 RefreshHoverFromChain();
                 return;
