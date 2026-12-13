@@ -588,13 +588,20 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     HWND paneButton = ::CreateWindowExW(0, L"BUTTON", L"In", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 480, 280, 100, 40,
                                         pane, reinterpret_cast<HMENU>(3), hInst, nullptr);
     ASSERT_TRUE(paneButton != nullptr);
+    // A small region pane inside the large pane (same class, so a region kind on both the UI
+    // Automation and the Win32 fallback paths): below the minimum element size, kept in the
+    // chain below the large pane and reached by wheel-down only.
+    HWND smallPane = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 50, 250, 100, 40,
+                                       pane, reinterpret_cast<HMENU>(4), hInst, nullptr);
+    ASSERT_TRUE(smallPane != nullptr);
     PumpMessages(50);
 
-    RECT winRect{}, paneRect{}, buttonRect{}, paneButtonRect{};
+    RECT winRect{}, paneRect{}, buttonRect{}, paneButtonRect{}, smallPaneRect{};
     ::GetWindowRect(win, &winRect);
     ::GetWindowRect(pane, &paneRect);
     ::GetWindowRect(button, &buttonRect);
     ::GetWindowRect(paneButton, &paneButtonRect);
+    ::GetWindowRect(smallPane, &smallPaneRect);
 
     const RECT virtualRect{
         ::GetSystemMetrics(SM_XVIRTUALSCREEN), ::GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -629,6 +636,7 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     const POINT onButton{(buttonRect.left + buttonRect.right) / 2, (buttonRect.top + buttonRect.bottom) / 2};
     const POINT onPaneButton{(paneButtonRect.left + paneButtonRect.right) / 2, (paneButtonRect.top + paneButtonRect.bottom) / 2};
     const POINT onPane{paneRect.left + 400, paneRect.top + 250};  // empty part of the large pane
+    const POINT onSmallPane{(smallPaneRect.left + smallPaneRect.right) / 2, (smallPaneRect.top + smallPaneRect.bottom) / 2};
     auto moveTo = [&](POINT pt) {
         ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x - virtualRect.left, pt.y - virtualRect.top));
         PumpMessages(40);
@@ -658,6 +666,31 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(waitHover(onPaneButton, paneRect, 6000));
     PumpMessages(300);  // let the probe answer settle; the default must stay the pane
     moveTo(onPaneButton);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
+
+    // Over the small region pane inside the large pane the default stays the large pane (the
+    // small pane is below the minimum element size); wheel-down reaches the small pane and
+    // wheel-up returns to the large pane (clamped at the small pane).
+    ASSERT_TRUE(waitHover(onSmallPane, paneRect, 6000));
+    PumpMessages(300);  // let the probe answer settle; the default must stay the large pane
+    moveTo(onSmallPane);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
+    // The probe answer for this point may land after the old chain already shows the pane:
+    // keep wheeling down (clamped at the pane until the answer applies) until the small pane
+    // becomes the highlight, then wheel-up returns to the large pane.
+    bool reachedSmall = false;
+    for (int i = 0; i < 120 && !reachedSmall; ++i) {
+        moveTo(onSmallPane);
+        wheel(onSmallPane, -1);
+        reachedSmall = NearRect(overlay.HoverRect(), smallPaneRect);
+        if (!reachedSmall) {
+            PumpMessages(50);
+        }
+    }
+    ASSERT_TRUE(reachedSmall);
+    wheel(onSmallPane, -3);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), smallPaneRect));
+    wheel(onSmallPane, 1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
 
     // Over the small button outside any large region the whole window is highlighted.

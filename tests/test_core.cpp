@@ -2079,8 +2079,9 @@ void TestElementSnapLogic() {
     const RECT virt{0, 0, 1920, 1080};
     const RECT win{100, 100, 900, 700};
 
-    // Only region kinds count; near-duplicate means every edge within 8 DIP of the parent;
-    // at most three kept levels below the window.
+    // Only region kinds count; near-duplicate means every edge within 8 DIP of the parent.
+    // At most three large levels are kept below the window, but small region elements below
+    // them stay in the chain (wheel-down only).
     {
         using EK = pellic::ElementKind;
         ASSERT_TRUE(pellic::IsRegionElementKind(EK::Document));
@@ -2093,49 +2094,91 @@ void TestElementSnapLogic() {
             {{100, 100, 900, 700}, EK::Pane},      // same as the window -> dropped
             {{104, 104, 896, 696}, EK::Pane},      // every edge within 8 px of the window -> near-duplicate
             {{100, 100, 900, 300}, EK::Other},     // large but not a region kind (toolbar) -> dropped
-            {{100, 181, 900, 700}, EK::Document},  // content area 81 px shorter than the window -> kept
-            {{120, 200, 124, 600}, EK::Pane},      // 4 px wide -> dropped
+            {{100, 181, 900, 700}, EK::Document},  // content area 81 px shorter than the window -> kept (large 1)
+            {{110, 190, 300, 600}, EK::Pane},      // large 2 -> kept
+            {{115, 195, 295, 595}, EK::Pane},      // every edge within 8 px of large 2 -> near-duplicate
+            {{120, 200, 290, 590}, EK::Group},     // every edge 10 px inside large 2 -> kept (large 3)
+            {{130, 210, 280, 580}, EK::Pane},      // would be large 4 -> skipped (max 3 large below the window)
+            {{150, 250, 230, 330}, EK::Pane},      // small region below large 3 -> kept (wheel-down only)
+            {{152, 252, 228, 328}, EK::Pane},      // every edge within 8 px of the small level -> near-duplicate
             {{200, 200, 200, 300}, EK::Pane},      // empty -> dropped
-            {{110, 190, 300, 600}, EK::Pane},      // level 2 -> kept
-            {{115, 195, 295, 595}, EK::Pane},      // every edge within 8 px of level 2 -> near-duplicate
-            {{120, 200, 290, 590}, EK::Group},     // every edge 10 px inside level 2 -> kept (level 3)
-            {{130, 210, 280, 580}, EK::Pane},      // would be level 4 -> dropped (max 3 below window)
         };
         const auto chain = pellic::BuildElementChain(win, raw, virt);
-        ASSERT_EQ(chain.size(), size_t{4});
+        ASSERT_EQ(chain.size(), size_t{5});
         ASSERT_TRUE(::EqualRect(&chain[0], &win) != FALSE);
         const RECT content{100, 181, 900, 700};
         const RECT pane{110, 190, 300, 600};
         const RECT group{120, 200, 290, 590};
+        const RECT smallLevel{150, 250, 230, 330};
         ASSERT_TRUE(::EqualRect(&chain[1], &content) != FALSE);
         ASSERT_TRUE(::EqualRect(&chain[2], &pane) != FALSE);
         ASSERT_TRUE(::EqualRect(&chain[3], &group) != FALSE);
+        ASSERT_TRUE(::EqualRect(&chain[4], &smallLevel) != FALSE);
     }
 
-    // The minimum size is per side and scales with the monitor DPI (120 DIP).
+    // Deep nesting: excess large levels are skipped without cutting off the small tail, and
+    // the total kept levels below the window stay within kMaxTotalElementLevelsBelowWindow.
+    {
+        const RECT bigWin{0, 0, 4000, 4000};
+        std::vector<pellic::ElementRect> raw;
+        for (int i = 1; i <= 450; ++i) {
+            raw.push_back({{10 * i, 10 * i, 4000, 4000}, pellic::ElementKind::Pane});
+        }
+        const auto chain = pellic::BuildElementChain(bigWin, raw, bigWin, 120);
+        ASSERT_EQ(chain.size(), size_t{1} + pellic::kMaxTotalElementLevelsBelowWindow);
+        const RECT large3{30, 30, 4000, 4000};
+        ASSERT_TRUE(::EqualRect(&chain[3], &large3) != FALSE);  // third large level
+        ASSERT_EQ(chain[4].right - chain[4].left, 110L);        // first small level below it
+        ASSERT_EQ(chain.back().right - chain.back().left, 30L); // total cap stops the tail
+        // The default over the deepest point stays the innermost large level, never a small one.
+        const int lv = pellic::DefaultLevelsUp(chain, POINT{3985, 3985}, false, 120);
+        { const RECT got = pellic::RectForLevelsUp(chain, lv); ASSERT_TRUE(::EqualRect(&got, &large3) != FALSE); }
+        // Wheel-down from the default reaches the smallest kept level.
+        ASSERT_EQ(pellic::StepLevelsUp(lv, static_cast<int>(chain.size()), -1), lv - 1);
+        { const RECT got = pellic::RectForLevelsUp(chain, 0); ASSERT_TRUE(::EqualRect(&got, &chain.back()) != FALSE); }
+    }
+
+    // The minimum size is per side and scales with the monitor DPI (120 DIP). Elements below
+    // it stay in the chain; only the default rule skips them.
     {
         ASSERT_EQ(pellic::MinElementSizePx(96), 120);
         ASSERT_EQ(pellic::MinElementSizePx(144), 180);
         ASSERT_EQ(pellic::MinElementSizePx(0), 120);
         constexpr pellic::ElementKind EK = pellic::ElementKind::Pane;
-        const std::vector<pellic::ElementRect> raw = {{{150, 150, 269, 600}, EK}, {{150, 150, 600, 269}, EK}, {{150, 150, 600, 600}, EK}};
-        // 100%: 119 wide / 119 high are too small, 450x450 is kept.
-        const auto c100 = pellic::BuildElementChain(win, raw, virt, pellic::MinElementSizePx(96));
-        ASSERT_EQ(c100.size(), size_t{2});
-        // 150%: 180 px minimum, a 170 px element is dropped, a 180 px one stays.
-        const std::vector<pellic::ElementRect> raw150 = {{{150, 150, 320, 600}, EK}, {{150, 150, 330, 330}, EK}};
-        const auto c150 = pellic::BuildElementChain(win, raw150, virt, pellic::MinElementSizePx(144));
-        ASSERT_EQ(c150.size(), size_t{2});
+        // 100%: a 119-wide and a 119-high element are kept in the chain, but the default over
+        // them is still the window; wheel-down reaches them.
+        const auto narrow = pellic::BuildElementChain(win, {{{150, 150, 269, 600}, EK}}, virt, pellic::MinElementSizePx(96));
+        ASSERT_EQ(narrow.size(), size_t{2});
+        ASSERT_EQ(pellic::DefaultLevelsUp(narrow, POINT{200, 300}, false, 120), 1);
+        { const RECT got = pellic::RectForLevelsUp(narrow, 1); ASSERT_TRUE(::EqualRect(&got, &win) != FALSE); }
+        { const RECT got = pellic::RectForLevelsUp(narrow, pellic::StepLevelsUp(1, 2, -1)); const RECT narrowRect{150, 150, 269, 600}; ASSERT_TRUE(::EqualRect(&got, &narrowRect) != FALSE); }
+        const auto shorty = pellic::BuildElementChain(win, {{{150, 150, 600, 269}, EK}}, virt, pellic::MinElementSizePx(96));
+        ASSERT_EQ(shorty.size(), size_t{2});
+        ASSERT_EQ(pellic::DefaultLevelsUp(shorty, POINT{300, 200}, false, 120), 1);
+        // 450x450 reaches the minimum on both sides and becomes the default.
+        const auto large = pellic::BuildElementChain(win, {{{150, 150, 600, 600}, EK}}, virt, pellic::MinElementSizePx(96));
+        ASSERT_EQ(large.size(), size_t{2});
+        ASSERT_EQ(pellic::DefaultLevelsUp(large, POINT{200, 200}, false, 120), 0);
+        // 150%: the minimum is 180 px. A 170-wide element is below it (default: the window at
+        // 180, the element itself when the caller passes the 100% minimum), a 180x180 one is not.
+        const auto c170 = pellic::BuildElementChain(win, {{{150, 150, 320, 600}, EK}}, virt, pellic::MinElementSizePx(144));
+        ASSERT_EQ(c170.size(), size_t{2});
+        ASSERT_EQ(pellic::DefaultLevelsUp(c170, POINT{200, 300}, false, pellic::MinElementSizePx(144)), 1);
+        ASSERT_EQ(pellic::DefaultLevelsUp(c170, POINT{200, 300}), 0);
+        const auto c180 = pellic::BuildElementChain(win, {{{150, 150, 330, 330}, EK}}, virt, pellic::MinElementSizePx(144));
+        ASSERT_EQ(c180.size(), size_t{2});
         const RECT keep{150, 150, 330, 330};
-        ASSERT_TRUE(::EqualRect(&c150[1], &keep) != FALSE);
-        const auto c100b = pellic::BuildElementChain(win, raw150, virt, pellic::MinElementSizePx(96));
-        ASSERT_EQ(c100b.size(), size_t{3});
-        // The window itself is kept even when it is smaller than the minimum.
+        ASSERT_TRUE(::EqualRect(&c180[1], &keep) != FALSE);
+        ASSERT_EQ(pellic::DefaultLevelsUp(c180, POINT{200, 200}, false, pellic::MinElementSizePx(144)), 0);
+        // The window itself is the default even when it is smaller than the minimum.
         const RECT tiny{10, 10, 100, 80};
-        ASSERT_EQ(pellic::BuildElementChain(tiny, {{{10, 10, 60, 60}, EK}}, virt, 120).size(), size_t{1});
+        const auto tinyChain = pellic::BuildElementChain(tiny, {{{10, 10, 60, 60}, EK}}, virt, 120);
+        ASSERT_EQ(tinyChain.size(), size_t{2});
+        ASSERT_EQ(pellic::DefaultLevelsUp(tinyChain, POINT{30, 30}, false, 120), 1);
+        { const RECT got = pellic::RectForLevelsUp(tinyChain, 1); ASSERT_TRUE(::EqualRect(&got, &tiny) != FALSE); }
     }
 
-    // Default level: the innermost kept region containing the cursor, else the whole window.
+    // Default level: the innermost large region containing the cursor, else the whole window.
     {
         using EK = pellic::ElementKind;
         const std::vector<pellic::ElementRect> big = {{{100, 100, 900, 400}, EK::Document}, {{150, 150, 500, 390}, EK::Pane}};
@@ -2153,22 +2196,60 @@ void TestElementSnapLogic() {
         const auto chainSmall = pellic::BuildElementChain(win, smallLeaf, virt, 120);
         ASSERT_EQ(chainSmall.size(), size_t{3});  // the button is not in the chain
         ASSERT_EQ(pellic::DefaultLevelsUp(chainSmall, POINT{180, 175}), 0);
+
+        // The same small leaf as a region kind stays in the chain below the pane: the default
+        // is still the pane, wheel-down reaches the small region, wheel-up returns to the pane.
+        std::vector<pellic::ElementRect> smallRegion = big;
+        smallRegion.push_back({{160, 160, 220, 190}, EK::Pane});  // 60x30 region inside the pane
+        const auto chainRegion = pellic::BuildElementChain(win, smallRegion, virt, 120);
+        ASSERT_EQ(chainRegion.size(), size_t{4});
+        const RECT paneRect{150, 150, 500, 390};
+        const RECT smallRect{160, 160, 220, 190};
+        ASSERT_EQ(pellic::DefaultLevelsUp(chainRegion, POINT{180, 175}), 1);  // innermost large: the pane
+        { const RECT got = pellic::RectForLevelsUp(chainRegion, 1); ASSERT_TRUE(::EqualRect(&got, &paneRect) != FALSE); }
+        { const RECT got = pellic::RectForLevelsUp(chainRegion, pellic::StepLevelsUp(1, 4, -1)); ASSERT_TRUE(::EqualRect(&got, &smallRect) != FALSE); }
+        { const RECT got = pellic::RectForLevelsUp(chainRegion, pellic::StepLevelsUp(0, 4, 1)); ASSERT_TRUE(::EqualRect(&got, &paneRect) != FALSE); }
+        ASSERT_EQ(pellic::DefaultLevelsUp(chainRegion, POINT{700, 150}), 2);   // document only
+        ASSERT_EQ(pellic::DefaultLevelsUp(chainRegion, POINT{200, 650}), 3);   // window only
         // Only the window known: nothing to step to.
         ASSERT_EQ(pellic::DefaultLevelsUp({win}, POINT{200, 200}), 0);
         ASSERT_EQ(pellic::DefaultLevelsUp({}, POINT{200, 200}), 0);
 
         // Maximized-browser shape: page cursor -> content area, tab-bar cursor -> whole window.
+        // A small region inside the content area does not change that default.
         const RECT browserWin{0, 0, 3840, 2088};
         const RECT browserVirt{0, 0, 3840, 2160};
         const std::vector<pellic::ElementRect> browserRaw = {
             {{0, 181, 3840, 2088}, EK::Document},  // content area (91% of the window height)
+            {{500, 500, 560, 540}, EK::Pane},      // small region inside the content area
             {{0, 0, 3840, 181}, EK::Other},        // tabs + toolbar + bookmarks bar
         };
         const auto browserChain = pellic::BuildElementChain(browserWin, browserRaw, browserVirt, 120);
-        ASSERT_EQ(browserChain.size(), size_t{2});
-        ASSERT_EQ(pellic::DefaultLevelsUp(browserChain, POINT{1000, 1000}), 0);
-        { const RECT got = pellic::RectForLevelsUp(browserChain, 0); const RECT content{0, 181, 3840, 2088}; ASSERT_TRUE(::EqualRect(&got, &content) != FALSE); }
-        ASSERT_EQ(pellic::DefaultLevelsUp(browserChain, POINT{1000, 50}), 1);
+        ASSERT_EQ(browserChain.size(), size_t{3});
+        const RECT content{0, 181, 3840, 2088};
+        ASSERT_EQ(pellic::DefaultLevelsUp(browserChain, POINT{1000, 1000}), 1);  // the content area, as before
+        { const RECT got = pellic::RectForLevelsUp(browserChain, 1); ASSERT_TRUE(::EqualRect(&got, &content) != FALSE); }
+        ASSERT_EQ(pellic::DefaultLevelsUp(browserChain, POINT{520, 520}), 1);    // over the small region: still the content area
+        { const RECT got = pellic::RectForLevelsUp(browserChain, 0); const RECT smallPane{500, 500, 560, 540}; ASSERT_TRUE(::EqualRect(&got, &smallPane) != FALSE); }
+        ASSERT_EQ(pellic::DefaultLevelsUp(browserChain, POINT{1000, 50}), 2);
+
+        // Explorer shape: the file list is the default over a row; a small region below it is
+        // wheel-down only, and a list item (non-region kind) never joins the chain.
+        const std::vector<pellic::ElementRect> explorerRaw = {
+            {{120, 180, 900, 700}, EK::Pane},   // list host (large)
+            {{140, 220, 880, 680}, EK::List},   // file list (large)
+            {{150, 230, 870, 670}, EK::Other},  // list item -> not a region kind
+            {{160, 240, 240, 270}, EK::Group},  // small row group inside the list
+        };
+        const auto explorerChain = pellic::BuildElementChain(win, explorerRaw, virt, 120);
+        ASSERT_EQ(explorerChain.size(), size_t{4});
+        const RECT listRect{140, 220, 880, 680};
+        const RECT rowRect{160, 240, 240, 270};
+        ASSERT_EQ(pellic::DefaultLevelsUp(explorerChain, POINT{200, 255}), 1);  // the list, as before
+        { const RECT got = pellic::RectForLevelsUp(explorerChain, 1); ASSERT_TRUE(::EqualRect(&got, &listRect) != FALSE); }
+        { const RECT got = pellic::RectForLevelsUp(explorerChain, pellic::StepLevelsUp(1, 4, -1)); ASSERT_TRUE(::EqualRect(&got, &rowRect) != FALSE); }
+        ASSERT_EQ(pellic::DefaultLevelsUp(explorerChain, POINT{850, 660}), 1);  // list only
+        ASSERT_EQ(pellic::DefaultLevelsUp(explorerChain, POINT{110, 120}), 3);  // window only
     }
 
     // Elements reaching outside the window are clipped to it, and to the virtual screen.
@@ -2298,6 +2379,35 @@ void TestElementSnapLogic() {
         lv = pellic::StepLevelsUp(lv, n, -1);
         lv = pellic::StepLevelsUp(lv, n, -1);
         ASSERT_EQ(lv, 0);  // clamped at the innermost
+
+        // A small region below the innermost large one, with the display on top: the default
+        // over the small region is still the large pane (never the small one, never the
+        // display), wheel-down reaches the small region, wheel-up walks back out to the display.
+        {
+            std::vector<pellic::ElementRect> rawSmall = raw;
+            rawSmall.push_back({{160, 160, 220, 190}, EK::Pane});  // 60x30 region inside the pane
+            const auto winChainSmall = pellic::BuildElementChain(win, rawSmall, virt, 120);
+            ASSERT_EQ(winChainSmall.size(), size_t{4});
+            const auto chainSmall = pellic::WithDisplayLevel(winChainSmall, mon, virt);
+            ASSERT_EQ(chainSmall.size(), size_t{5});  // display, window, document, pane, small
+            const RECT pane{150, 150, 500, 390};
+            const RECT smallRegion{160, 160, 220, 190};
+            ASSERT_EQ(pellic::DefaultLevelsUp(chainSmall, POINT{180, 175}, true), 1);  // the pane
+            { const RECT got = pellic::RectForLevelsUp(chainSmall, 1); ASSERT_TRUE(::EqualRect(&got, &pane) != FALSE); }
+            ASSERT_EQ(pellic::DefaultLevelsUp(chainSmall, POINT{1500, 900}, true), 3);  // display only -> window
+            const int ns = static_cast<int>(chainSmall.size());
+            int lvs = pellic::DefaultLevelsUp(chainSmall, POINT{180, 175}, true);
+            lvs = pellic::StepLevelsUp(lvs, ns, -1);
+            { const RECT got = pellic::RectForLevelsUp(chainSmall, lvs); ASSERT_TRUE(::EqualRect(&got, &smallRegion) != FALSE); }
+            lvs = pellic::StepLevelsUp(lvs, ns, 1);
+            { const RECT got = pellic::RectForLevelsUp(chainSmall, lvs); ASSERT_TRUE(::EqualRect(&got, &pane) != FALSE); }
+            lvs = pellic::StepLevelsUp(lvs, ns, 1);
+            lvs = pellic::StepLevelsUp(lvs, ns, 1);
+            { const RECT got = pellic::RectForLevelsUp(chainSmall, lvs); ASSERT_TRUE(::EqualRect(&got, &win) != FALSE); }
+            lvs = pellic::StepLevelsUp(lvs, ns, 1);
+            { const RECT got = pellic::RectForLevelsUp(chainSmall, lvs); ASSERT_TRUE(::EqualRect(&got, &mon) != FALSE); }
+            ASSERT_EQ(lvs, 4);  // clamped at the display
+        }
 
         // Window-only chain (no element result, Win32 fallback with no kept children, taskbar):
         // wheel up from the window reaches the display in one step and back.
