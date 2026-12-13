@@ -1,0 +1,115 @@
+#pragma once
+
+#include <windows.h>
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <vector>
+
+#include "core/gdiplus_scope.h"
+#include "core/image_buffer.h"
+#include "core/window_snap.h"
+
+namespace pellic {
+
+struct CaptureResult {
+    bool accepted = false;
+    RECT screenRect{};  // Virtual screen coordinates
+};
+
+class CaptureOverlay {
+public:
+    CaptureOverlay() = default;
+    ~CaptureOverlay();
+
+    CaptureOverlay(const CaptureOverlay&) = delete;
+    CaptureOverlay& operator=(const CaptureOverlay&) = delete;
+
+    bool Start(
+        HINSTANCE hInst,
+        HWND notifyHwnd,
+        const ImageBuffer& frozenScreen,
+        RECT virtualRect,
+        std::vector<WindowSnapRect> windows,
+        std::function<void(CaptureResult)> onFinish);
+
+    void Cancel();
+    bool IsActive() const noexcept;
+    HWND Handle() const noexcept;
+
+private:
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+    void OnPaint();
+    void RequestFrameUpdate();
+    void ComposeAndPresent();
+    void ComposeBackBuffer(std::vector<RECT>& outDirtyRects);
+    bool EnsurePillCache(int selW, int selH, float dpiScale);
+    void EnsureLoupeMask(int loupeSize, float radius);
+    void Finish(CaptureResult result);
+    void CleanupResources() noexcept;
+
+    void UpdateHoverAt(POINT screenPt);
+    void UpdateDragRect(POINT screenPt);
+    RECT ClampToVirtualRect(const RECT& rc) const noexcept;
+    RECT GetMonitorRectAtPoint(POINT screenPt) const noexcept;
+    POINT ClientToScreenPoint(LPARAM lParam) const noexcept;
+    POINT ClampScreenPoint(POINT pt) const noexcept;
+
+    struct LoupeMaskPixel {
+        uint8_t clipAlpha = 0;
+        uint8_t frameR = 0;
+        uint8_t frameG = 0;
+        uint8_t frameB = 0;
+        uint8_t frameAlpha = 0;
+    };
+
+    HWND hwnd_ = nullptr;
+    HWND notifyHwnd_ = nullptr;
+    RECT virtualRect_{};
+    std::vector<WindowSnapRect> windows_;
+
+    ImageBuffer frozenCopy_;
+    ImageBuffer dimmedBg_;
+    ImageBuffer backBuffer_;
+    UniqueHDC backDc_;
+    UniqueHDC frozenDc_;
+    UniqueHDC dimmedDc_;
+    HGDIOBJ oldBackBmp_ = nullptr;
+    HGDIOBJ oldFrozenBmp_ = nullptr;
+    HGDIOBJ oldDimmedBmp_ = nullptr;
+    std::optional<GdiplusScope> gdiplusScope_;
+
+    ImageBuffer pillCache_;
+    int cachedPillW_ = 0;
+    int cachedPillH_ = 0;
+    float cachedPillDpi_ = 0.0f;
+
+    std::vector<LoupeMaskPixel> loupeMask_;
+    int loupeMaskSize_ = 0;
+    float loupeMaskRadius_ = 0.0f;
+
+    std::function<void(CaptureResult)> onFinish_;
+
+    bool active_ = false;
+    bool finishing_ = false;
+    bool mouseDown_ = false;
+    bool dragging_ = false;
+    bool hasPrevFrame_ = false;
+    bool dirtyPending_ = false;
+    bool timerArmed_ = false;
+    LONGLONG qpcFreq_ = 0;
+    LONGLONG lastPresentQpc_ = 0;
+    POINT anchorScreenPt_{};
+    POINT cursorScreenPt_{};
+    RECT hoverRect_{};
+    RECT dragRect_{};
+    RECT prevSelLocal_{};
+    RECT prevBorderOuter_{};
+    RECT prevPillLocal_{};
+    RECT prevLoupeLocal_{};
+};
+
+}  // namespace pellic

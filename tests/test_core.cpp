@@ -1,0 +1,1340 @@
+#include <windows.h>
+#include <objidl.h>
+#include <psapi.h>
+#include <shellapi.h>
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "core/gdiplus_scope.h"
+#include "core/image_buffer.h"
+#include "core/memory_trim.h"
+#include "core/migration.h"
+#include "core/settings.h"
+#include "core/storage.h"
+#include "core/thumbnail_cache.h"
+#include "core/window_snap.h"
+#include "ui/editor_window.h"
+#include "ui/ole_drag_drop.h"
+#include "ui/theme.h"
+#include "util/win_utils.h"
+
+namespace {
+
+int g_totalChecks = 0;
+int g_failedChecks = 0;
+
+void ReportFailure(const char* expr, const char* file, int line) {
+    ++g_failedChecks;
+    std::fprintf(stderr, "  [FAIL] %s:%d: %s\n", file, line, expr);
+}
+
+#define ASSERT_TRUE(expr)                                      \
+    do {                                                       \
+        ++g_totalChecks;                                       \
+        if (!(expr)) {                                         \
+            ReportFailure(#expr, __FILE__, __LINE__);          \
+        }                                                      \
+    } while (false)
+
+#define ASSERT_EQ(a, b)                                        \
+    do {                                                       \
+        ++g_totalChecks;                                       \
+        if (!((a) == (b))) {                                   \
+            ReportFailure(#a " == " #b, __FILE__, __LINE__);   \
+        }                                                      \
+    } while (false)
+
+#define ASSERT_NE(a, b)                                        \
+    do {                                                       \
+        ++g_totalChecks;                                       \
+        if (!((a) != (b))) {                                   \
+            ReportFailure(#a " != " #b, __FILE__, __LINE__);   \
+        }                                                      \
+    } while (false)
+
+std::filesystem::path GetBuildTestTmpDir() {
+    wchar_t exePath[MAX_PATH * 4]{};
+    const DWORD len = ::GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+    std::filesystem::path dir = (len > 0)
+        ? std::filesystem::path(exePath).parent_path() / L"test_tmp"
+        : std::filesystem::current_path() / L"test_tmp";
+    std::filesystem::create_directories(dir);
+    return dir;
+}
+
+void SetPixelBGRA(pellic::ImageBuffer& buf, int x, int y, uint8_t b, uint8_t g, uint8_t r, uint8_t a) {
+    uint8_t* p = buf.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(buf.Stride()) + static_cast<size_t>(x) * 4;
+    p[0] = b;
+    p[1] = g;
+    p[2] = r;
+    p[3] = a;
+}
+
+void GetPixelBGRA(const pellic::ImageBuffer& buf, int x, int y, uint8_t& b, uint8_t& g, uint8_t& r, uint8_t& a) {
+    const uint8_t* p = buf.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(buf.Stride()) + static_cast<size_t>(x) * 4;
+    b = p[0];
+    g = p[1];
+    r = p[2];
+    a = p[3];
+}
+
+void TestWinUtilsAndTheme() {
+    std::printf("Running TestWinUtilsAndTheme...\n");
+    const std::string utf8 = "Pellic-\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88";
+    const std::wstring wide = pellic::Utf8ToWide(utf8);
+    ASSERT_TRUE(!wide.empty());
+    ASSERT_EQ(pellic::WideToUtf8(wide), utf8);
+    ASSERT_EQ(pellic::ScaleDip(100, 1.5f), 150);
+
+    pellic::GdiplusScope scope;
+    ASSERT_TRUE(scope.IsActive());
+    const Gdiplus::Color accent = pellic::theme::ToGdiplusColor(pellic::theme::kAccent, 200);
+    ASSERT_EQ(accent.GetA(), 200);
+    ASSERT_EQ(accent.GetR(), 0x3B);
+    ASSERT_EQ(accent.GetG(), 0x82);
+    ASSERT_EQ(accent.GetB(), 0xF6);
+
+    Gdiplus::GraphicsPath path;
+    pellic::theme::AddRoundedRect(path, 0.0f, 0.0f, 100.0f, 40.0f, 8.0f);
+    ASSERT_TRUE(path.GetPointCount() > 0);
+}
+
+void TestGdiplusScopeAndMemoryTrim() {
+    std::printf("Running TestGdiplusScopeAndMemoryTrim...\n");
+    ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+    {
+        pellic::GdiplusScope outer;
+        ASSERT_TRUE(outer.IsActive());
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{1});
+        {
+            pellic::GdiplusScope inner;
+            ASSERT_TRUE(inner.IsActive());
+            ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{2});
+        }
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{1});
+    }
+    ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+
+    pellic::TrimIdleMemory();
+    const pellic::MemoryStats stats = pellic::QueryProcessMemoryStats();
+    ASSERT_TRUE(stats.workingSetBytes > 0);
+    ASSERT_TRUE(stats.privateBytes > 0);
+}
+
+void TestImageBufferOperations() {
+    std::printf("Running TestImageBufferOperations...\n");
+    auto buf = pellic::ImageBuffer::Create(8, 6);
+    ASSERT_TRUE(!buf.Empty());
+    ASSERT_EQ(buf.Width(), 8);
+    ASSERT_EQ(buf.Height(), 6);
+    ASSERT_EQ(buf.Stride(), 32);
+
+    // Paint distinct pixels
+    for (int y = 0; y < 6; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            SetPixelBGRA(buf, x, y, static_cast<uint8_t>(x * 20), static_cast<uint8_t>(y * 30), 100, 255);
+        }
+    }
+
+    // Clone check
+    auto cloned = buf.Clone();
+    ASSERT_EQ(cloned.Width(), 8);
+    ASSERT_EQ(cloned.Height(), 6);
+    uint8_t b = 0, g = 0, r = 0, a = 0;
+    GetPixelBGRA(cloned, 3, 2, b, g, r, a);
+    ASSERT_EQ(b, 60);
+    ASSERT_EQ(g, 60);
+    ASSERT_EQ(r, 100);
+    ASSERT_EQ(a, 255);
+
+    // Crop with out-of-bounds clamping
+    auto cropped = buf.Crop(RECT{-5, 1, 4, 10});
+    ASSERT_EQ(cropped.Width(), 4);
+    ASSERT_EQ(cropped.Height(), 5);
+    GetPixelBGRA(cropped, 2, 1, b, g, r, a);
+    // Maps to (2, 2) in original
+    ASSERT_EQ(b, 40);
+    ASSERT_EQ(g, 60);
+    ASSERT_EQ(r, 100);
+    ASSERT_EQ(a, 255);
+
+    // Empty/invalid crop
+    auto emptyCrop = buf.Crop(RECT{10, 10, 20, 20});
+    ASSERT_TRUE(emptyCrop.Empty());
+
+    // Mosaic check: set a 2x2 block in (2,2)-(4,4) with known values, verify exact average and untouched outside
+    auto mosaic = pellic::ImageBuffer::Create(6, 6);
+    for (int y = 0; y < 6; ++y) {
+        for (int x = 0; x < 6; ++x) {
+            SetPixelBGRA(mosaic, x, y, 10, 20, 30, 255);
+        }
+    }
+    SetPixelBGRA(mosaic, 2, 2, 0, 40, 80, 255);
+    SetPixelBGRA(mosaic, 3, 2, 20, 60, 100, 255);
+    SetPixelBGRA(mosaic, 2, 3, 40, 80, 120, 255);
+    SetPixelBGRA(mosaic, 3, 3, 60, 100, 140, 255);
+    // Average = (30, 70, 110, 255)
+    mosaic.ApplyMosaic(RECT{2, 2, 4, 4}, 2);
+    for (int y = 2; y < 4; ++y) {
+        for (int x = 2; x < 4; ++x) {
+            GetPixelBGRA(mosaic, x, y, b, g, r, a);
+            ASSERT_EQ(b, 30);
+            ASSERT_EQ(g, 70);
+            ASSERT_EQ(r, 110);
+            ASSERT_EQ(a, 255);
+        }
+    }
+    // Untouched pixel outside mosaic rect
+    GetPixelBGRA(mosaic, 1, 1, b, g, r, a);
+    ASSERT_EQ(b, 10);
+    ASSERT_EQ(g, 20);
+    ASSERT_EQ(r, 30);
+    ASSERT_EQ(a, 255);
+}
+
+void TestImageSaveLoadThumbnailAndNoLock() {
+    std::printf("Running TestImageSaveLoadThumbnailAndNoLock...\n");
+    const std::filesystem::path tmpDir = GetBuildTestTmpDir();
+    const std::wstring jpgPath = (tmpDir / L"roundtrip_test.jpg").wstring();
+
+    auto src = pellic::ImageBuffer::Create(200, 100);
+    ASSERT_TRUE(!src.Empty());
+    for (int y = 0; y < 100; ++y) {
+        for (int x = 0; x < 200; ++x) {
+            SetPixelBGRA(src, x, y, 240, 120, 30, 255);
+        }
+    }
+
+    ASSERT_TRUE(src.SaveAsJpeg(jpgPath, 92));
+
+    auto loaded = pellic::ImageBuffer::LoadFromFile(jpgPath);
+    ASSERT_TRUE(!loaded.Empty());
+    ASSERT_EQ(loaded.Width(), 200);
+    ASSERT_EQ(loaded.Height(), 100);
+
+    // Verify file handle is NOT locked after LoadFromFile by opening exclusively and overwriting
+    {
+        HANDLE hExcl = ::CreateFileW(jpgPath.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        ASSERT_NE(hExcl, INVALID_HANDLE_VALUE);
+        if (hExcl != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(hExcl);
+        }
+    }
+    ASSERT_TRUE(src.SaveAsJpeg(jpgPath, 88));
+
+    auto thumb = pellic::ImageBuffer::LoadThumbnail(jpgPath, 80, 80);
+    ASSERT_TRUE(!thumb.Empty());
+    ASSERT_EQ(thumb.Width(), 80);
+    ASSERT_EQ(thumb.Height(), 40);
+
+    // Verify file handle is NOT locked after LoadThumbnail by overwriting immediately
+    ASSERT_TRUE(src.SaveAsJpeg(jpgPath, 92));
+    ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+}
+
+double QueryNowMs() {
+    static LARGE_INTEGER freq{};
+    if (freq.QuadPart == 0) {
+        ::QueryPerformanceFrequency(&freq);
+    }
+    LARGE_INTEGER now{};
+    ::QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+}
+
+std::wstring CreateLargeTestJpeg(const std::filesystem::path& tmpDir, const wchar_t* name, int w, int h) {
+    const std::wstring path = (tmpDir / name).wstring();
+    auto img = pellic::ImageBuffer::Create(w, h);
+    if (img.Empty()) {
+        return path;
+    }
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = img.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(img.Stride());
+        for (int x = 0; x < w; ++x) {
+            const uint8_t gradX = static_cast<uint8_t>((x * 255) / (w > 1 ? (w - 1) : 1));
+            const uint8_t gradY = static_cast<uint8_t>((y * 255) / (h > 1 ? (h - 1) : 1));
+            const bool checker = (((x / 96) + (y / 96)) % 2) == 0;
+            row[static_cast<size_t>(x) * 4 + 0] = checker ? gradX : static_cast<uint8_t>(gradX / 3);
+            row[static_cast<size_t>(x) * 4 + 1] = gradY;
+            row[static_cast<size_t>(x) * 4 + 2] = checker ? static_cast<uint8_t>(235 - gradY / 2) : static_cast<uint8_t>(gradY / 4);
+            row[static_cast<size_t>(x) * 4 + 3] = 0xFF;
+        }
+    }
+    img.SaveAsJpeg(path, 92);
+    return path;
+}
+
+// Reference implementation of the previous GDI+ thumbnail path (full decode + bicubic draw).
+pellic::ImageBuffer LoadGdiplusReferenceThumbnail(const std::wstring& path, int maxWidth, int maxHeight) {
+    pellic::GdiplusScope scope;
+    if (!scope.IsActive()) {
+        return {};
+    }
+    Gdiplus::Bitmap src(path.c_str(), FALSE);
+    if (src.GetLastStatus() != Gdiplus::Ok) {
+        return {};
+    }
+    const int srcW = static_cast<int>(src.GetWidth());
+    const int srcH = static_cast<int>(src.GetHeight());
+    if (srcW <= 0 || srcH <= 0) {
+        return {};
+    }
+    const double scaleX = static_cast<double>(maxWidth) / static_cast<double>(srcW);
+    const double scaleY = static_cast<double>(maxHeight) / static_cast<double>(srcH);
+    const double scale = (std::min)(1.0, (std::min)(scaleX, scaleY));
+    const int dstW = (std::max)(1, static_cast<int>(static_cast<double>(srcW) * scale + 0.5));
+    const int dstH = (std::max)(1, static_cast<int>(static_cast<double>(srcH) * scale + 0.5));
+
+    auto out = pellic::ImageBuffer::Create(dstW, dstH);
+    if (out.Empty()) {
+        return {};
+    }
+    Gdiplus::Bitmap dst(dstW, dstH, out.Stride(), PixelFormat32bppARGB, out.Pixels());
+    if (dst.GetLastStatus() != Gdiplus::Ok) {
+        return {};
+    }
+    Gdiplus::Graphics g(&dst);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    if (g.DrawImage(&src, Gdiplus::Rect(0, 0, dstW, dstH), 0, 0, srcW, srcH, Gdiplus::UnitPixel) != Gdiplus::Ok) {
+        return {};
+    }
+    return out;
+}
+
+double MeanChannelDifference(const pellic::ImageBuffer& a, const pellic::ImageBuffer& b) {
+    if (a.Empty() || b.Empty() || a.Width() != b.Width() || a.Height() != b.Height()) {
+        return 1000.0;
+    }
+    double total = 0.0;
+    size_t samples = 0;
+    for (int y = 0; y < a.Height(); ++y) {
+        const uint8_t* ra = a.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(a.Stride());
+        const uint8_t* rb = b.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(b.Stride());
+        for (int x = 0; x < a.Width(); ++x) {
+            for (int c = 0; c < 3; ++c) {
+                total += std::abs(static_cast<int>(ra[static_cast<size_t>(x) * 4 + c]) -
+                                  static_cast<int>(rb[static_cast<size_t>(x) * 4 + c]));
+                ++samples;
+            }
+        }
+    }
+    return samples == 0 ? 1000.0 : total / static_cast<double>(samples);
+}
+
+std::vector<std::wstring> LoadedModuleNames() {
+    std::vector<HMODULE> modules(1024);
+    DWORD needed = 0;
+    if (!::K32EnumProcessModules(
+            ::GetCurrentProcess(),
+            modules.data(),
+            static_cast<DWORD>(modules.size() * sizeof(HMODULE)),
+            &needed)) {
+        return {};
+    }
+    size_t count = static_cast<size_t>(needed) / sizeof(HMODULE);
+    if (count > modules.size()) {
+        count = modules.size();
+    }
+    std::vector<std::wstring> names;
+    names.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        wchar_t buf[MAX_PATH]{};
+        if (::K32GetModuleBaseNameW(::GetCurrentProcess(), modules[i], buf, static_cast<DWORD>(std::size(buf))) > 0) {
+            names.emplace_back(buf);
+        }
+    }
+    return names;
+}
+
+void TestWicThumbnailFastDecode() {
+    std::printf("Running TestWicThumbnailFastDecode...\n");
+    const std::filesystem::path tmpDir = GetBuildTestTmpDir();
+    const std::wstring bigPath = CreateLargeTestJpeg(tmpDir, L"wic_large_7680x2160.jpg", 7680, 2160);
+    ASSERT_TRUE(std::filesystem::exists(bigPath));
+
+    // Aspect-fit into 160x120 must produce 160x45 (7680x2160 is 32:9) and never upscale.
+    const double tWic0 = QueryNowMs();
+    auto thumb = pellic::ImageBuffer::LoadThumbnail(bigPath, 160, 120);
+    const double wicMs = QueryNowMs() - tWic0;
+    ASSERT_TRUE(!thumb.Empty());
+    ASSERT_EQ(thumb.Width(), 160);
+    ASSERT_EQ(thumb.Height(), 45);
+
+    const double tGdip0 = QueryNowMs();
+    auto reference = LoadGdiplusReferenceThumbnail(bigPath, 160, 120);
+    const double gdiplusMs = QueryNowMs() - tGdip0;
+    ASSERT_TRUE(!reference.Empty());
+    ASSERT_EQ(reference.Width(), thumb.Width());
+    ASSERT_EQ(reference.Height(), thumb.Height());
+
+    const double meanDiff = MeanChannelDifference(thumb, reference);
+    std::printf(
+        "  7680x2160 -> 160x45: WIC %.1f ms, GDI+ full decode %.1f ms, mean channel diff %.2f\n",
+        wicMs,
+        gdiplusMs,
+        meanDiff);
+    ASSERT_TRUE(meanDiff < 8.0);
+
+    // No upscaling when the requested box exceeds the source size.
+    auto noScale = pellic::ImageBuffer::LoadThumbnail(bigPath, 20000, 20000);
+    ASSERT_TRUE(!noScale.Empty());
+    ASSERT_EQ(noScale.Width(), 7680);
+    ASSERT_EQ(noScale.Height(), 2160);
+
+    // Narrow box: width is the limiting dimension, height follows the source aspect.
+    auto narrow = pellic::ImageBuffer::LoadThumbnail(bigPath, 40, 400);
+    ASSERT_TRUE(!narrow.Empty());
+    ASSERT_EQ(narrow.Width(), 40);
+    ASSERT_EQ(narrow.Height(), 11);
+
+    // Missing / undecodable files return an empty buffer.
+    ASSERT_TRUE(pellic::ImageBuffer::LoadThumbnail((tmpDir / L"does_not_exist.jpg").wstring(), 80, 80).Empty());
+    const std::wstring junkPath = (tmpDir / L"wic_junk.jpg").wstring();
+    {
+        std::FILE* f = nullptr;
+        if (::_wfopen_s(&f, junkPath.c_str(), L"wb") == 0 && f) {
+            const char junk[] = "not an image at all";
+            std::fwrite(junk, 1, sizeof(junk) - 1, f);
+            std::fclose(f);
+        }
+    }
+    ASSERT_TRUE(pellic::ImageBuffer::LoadThumbnail(junkPath, 80, 80).Empty());
+
+    // WIC must not drag in GPU / DirectX user-mode drivers.
+    const std::vector<std::wstring> modules = LoadedModuleNames();
+    ASSERT_TRUE(!modules.empty());
+    std::vector<std::wstring> forbiddenFound;
+    for (const auto& name : modules) {
+        for (const wchar_t* bad : {L"d3d11.dll", L"d3d12.dll", L"dxgi.dll", L"d3d10warp.dll", L"nvwgf2umx.dll"}) {
+            if (::_wcsicmp(name.c_str(), bad) == 0) {
+                forbiddenFound.emplace_back(name);
+            }
+        }
+    }
+    std::printf("  loaded modules after WIC decode: %zu (forbidden: %zu)\n", modules.size(), forbiddenFound.size());
+    ASSERT_TRUE(forbiddenFound.empty());
+
+    ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+}
+
+size_t CountCacheBinFiles(const std::filesystem::path& dir) {
+    size_t count = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file() && entry.path().extension() == L".bin") {
+            ++count;
+        }
+    }
+    return count;
+}
+
+pellic::ImageBuffer MakeTestThumb(int w, int h) {
+    auto buf = pellic::ImageBuffer::Create(w, h);
+    for (int y = 0; y < h && !buf.Empty(); ++y) {
+        for (int x = 0; x < w; ++x) {
+            SetPixelBGRA(
+                buf,
+                x,
+                y,
+                static_cast<uint8_t>(x * 5),
+                static_cast<uint8_t>(y * 7),
+                static_cast<uint8_t>(255 - x),
+                static_cast<uint8_t>(200 + (x % 55)));
+        }
+    }
+    return buf;
+}
+
+void TestThumbnailDiskCache() {
+    std::printf("Running TestThumbnailDiskCache...\n");
+    const std::filesystem::path dir =
+        GetBuildTestTmpDir() / (L"thumb_cache_" + std::to_wstring(::GetTickCount64()));
+    std::filesystem::create_directories(dir);
+    pellic::SetThumbnailCacheDirOverrideForTest(dir.wstring());
+    ASSERT_EQ(pellic::GetThumbnailCacheDir(), dir.wstring());
+
+    const std::wstring source = (GetBuildTestTmpDir() / L"cache_source.jpg").wstring();
+    ASSERT_TRUE(pellic::ImageBuffer::Create(64, 32).SaveAsJpeg(source, 90));
+    const uint64_t mtime = 133100000000000000ull;
+    const uint64_t size = 4096;
+
+    // Miss on an empty cache.
+    ASSERT_TRUE(pellic::LoadCachedThumbnail(source, mtime, size, 40, 20).Empty());
+
+    // Store then hit, with the pixels and alpha preserved exactly.
+    auto thumb = MakeTestThumb(40, 20);
+    ASSERT_TRUE(!thumb.Empty());
+    ASSERT_TRUE(pellic::StoreCachedThumbnail(source, mtime, size, thumb, 40, 20));
+    ASSERT_EQ(CountCacheBinFiles(dir), size_t{1});
+    ASSERT_TRUE(std::filesystem::exists(
+        pellic::GetThumbnailCacheFilePath(source, mtime, size, 40, 20)));
+
+    auto hit = pellic::LoadCachedThumbnail(source, mtime, size, 40, 20);
+    ASSERT_TRUE(!hit.Empty());
+    ASSERT_EQ(hit.Width(), 40);
+    ASSERT_EQ(hit.Height(), 20);
+    bool pixelsMatch = true;
+    for (int y = 0; y < 20 && pixelsMatch; ++y) {
+        for (int x = 0; x < 40; ++x) {
+            uint8_t b1 = 0, g1 = 0, r1 = 0, a1 = 0;
+            uint8_t b2 = 0, g2 = 0, r2 = 0, a2 = 0;
+            GetPixelBGRA(thumb, x, y, b1, g1, r1, a1);
+            GetPixelBGRA(hit, x, y, b2, g2, r2, a2);
+            if (b1 != b2 || g1 != g2 || r1 != r2 || a1 != a2) {
+                pixelsMatch = false;
+                break;
+            }
+        }
+    }
+    ASSERT_TRUE(pixelsMatch);
+
+    // No leftover temp files after an atomic store.
+    size_t tempFiles = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.is_regular_file() && entry.path().wstring().find(L".tmp") != std::wstring::npos) {
+            ++tempFiles;
+        }
+    }
+    ASSERT_EQ(tempFiles, size_t{0});
+
+    // Any key component change misses.
+    ASSERT_TRUE(pellic::LoadCachedThumbnail(source, mtime + 1, size, 40, 20).Empty());
+    ASSERT_TRUE(pellic::LoadCachedThumbnail(source, mtime, size + 1, 40, 20).Empty());
+    ASSERT_TRUE(pellic::LoadCachedThumbnail(source, mtime, size, 80, 20).Empty());
+    ASSERT_TRUE(pellic::LoadCachedThumbnail(source, mtime, size, 40, 40).Empty());
+
+    // A corrupt entry is ignored instead of being returned as garbage.
+    const std::wstring cachePath = pellic::GetThumbnailCacheFilePath(source, mtime, size, 40, 20);
+    {
+        HANDLE h = ::CreateFileW(cachePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        ASSERT_NE(h, INVALID_HANDLE_VALUE);
+        if (h != INVALID_HANDLE_VALUE) {
+            const char junk[] = "PLC1-corrupt-header-payload";
+            DWORD written = 0;
+            ::WriteFile(h, junk, sizeof(junk) - 1, &written, nullptr);
+            ::CloseHandle(h);
+        }
+    }
+    ASSERT_TRUE(pellic::LoadCachedThumbnail(source, mtime, size, 40, 20).Empty());
+
+    // Truncated entry (header only) is also ignored.
+    ASSERT_TRUE(pellic::StoreCachedThumbnail(source, mtime, size, thumb, 40, 20));
+    ASSERT_TRUE(!pellic::LoadCachedThumbnail(source, mtime, size, 40, 20).Empty());
+    {
+        HANDLE h = ::CreateFileW(cachePath.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        ASSERT_NE(h, INVALID_HANDLE_VALUE);
+        if (h != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER shorten{};
+            shorten.QuadPart = 20;
+            ::SetFilePointerEx(h, shorten, nullptr, FILE_BEGIN);
+            ::SetEndOfFile(h);
+            ::CloseHandle(h);
+        }
+    }
+    ASSERT_TRUE(pellic::LoadCachedThumbnail(source, mtime, size, 40, 20).Empty());
+
+    // Deleting a capture drops every cached size for it.
+    ASSERT_TRUE(pellic::StoreCachedThumbnail(source, mtime, size, thumb, 40, 20));
+    ASSERT_TRUE(pellic::StoreCachedThumbnail(source, mtime, size, thumb, 20, 10));
+    ASSERT_EQ(CountCacheBinFiles(dir), size_t{2});
+    pellic::RemoveCachedThumbnailsForSource(source);
+    ASSERT_EQ(CountCacheBinFiles(dir), size_t{0});
+    ASSERT_TRUE(pellic::LoadCachedThumbnail(source, mtime, size, 40, 20).Empty());
+
+    // A different capture keeps its own entries.
+    const std::wstring otherSource = (GetBuildTestTmpDir() / L"cache_source_other.jpg").wstring();
+    ASSERT_TRUE(pellic::StoreCachedThumbnail(otherSource, mtime, size, thumb, 40, 20));
+    ASSERT_TRUE(pellic::StoreCachedThumbnail(source, mtime, size, thumb, 40, 20));
+    pellic::RemoveCachedThumbnailsForSource(source);
+    ASSERT_EQ(CountCacheBinFiles(dir), size_t{1});
+    ASSERT_TRUE(!pellic::LoadCachedThumbnail(otherSource, mtime, size, 40, 20).Empty());
+
+    // Pruning keeps the newest maxFiles entries (first call in this process is not throttled).
+    for (int i = 0; i < 12; ++i) {
+        const std::wstring path = (GetBuildTestTmpDir() / (L"prune_source_" + std::to_wstring(i) + L".jpg")).wstring();
+        ASSERT_TRUE(pellic::StoreCachedThumbnail(path, mtime, size, thumb, 40, 20));
+    }
+    const size_t beforePrune = CountCacheBinFiles(dir);
+    ASSERT_TRUE(beforePrune > 5);
+    pellic::PruneThumbnailCache(5);
+    ASSERT_EQ(CountCacheBinFiles(dir), size_t{5});
+
+    pellic::SetThumbnailCacheDirOverrideForTest(L"");
+}
+
+void TestClipboardCopy() {
+    std::printf("Running TestClipboardCopy...\n");
+    auto buf = pellic::ImageBuffer::Create(16, 12);
+    ASSERT_TRUE(!buf.Empty());
+    SetPixelBGRA(buf, 0, 0, 11, 22, 33, 255);        // top-left
+    SetPixelBGRA(buf, 15, 11, 44, 55, 66, 255);     // bottom-right
+
+    ASSERT_TRUE(buf.CopyToClipboard(nullptr));
+    ASSERT_TRUE(::IsClipboardFormatAvailable(CF_DIB) != FALSE);
+
+    if (::OpenClipboard(nullptr)) {
+        HANDLE hData = ::GetClipboardData(CF_DIB);
+        ASSERT_NE(hData, nullptr);
+        if (hData) {
+            const void* ptr = ::GlobalLock(hData);
+            ASSERT_NE(ptr, nullptr);
+            if (ptr) {
+                const auto* bih = static_cast<const BITMAPINFOHEADER*>(ptr);
+                ASSERT_EQ(bih->biWidth, 16);
+                ASSERT_EQ(bih->biHeight, 12);
+                ASSERT_EQ(bih->biBitCount, 24);
+                ASSERT_EQ(bih->biCompression, static_cast<DWORD>(BI_RGB));
+
+                // Bottom-up 24bpp: row 0 in DIB is y = 11 (bottom row of image)
+                const size_t dibStride = ((16 * 3 + 3) / 4) * 4;
+                const auto* pixels = static_cast<const uint8_t*>(ptr) + bih->biSize;
+                const auto* bottomRight = pixels + 15 * 3;
+                ASSERT_EQ(bottomRight[0], 44);
+                ASSERT_EQ(bottomRight[1], 55);
+                ASSERT_EQ(bottomRight[2], 66);
+
+                const auto* topLeft = pixels + 11 * dibStride;
+                ASSERT_EQ(topLeft[0], 11);
+                ASSERT_EQ(topLeft[1], 22);
+                ASSERT_EQ(topLeft[2], 33);
+
+                ::GlobalUnlock(hData);
+            }
+        }
+        ::CloseClipboard();
+    } else {
+        ASSERT_TRUE(false);
+    }
+}
+
+void WriteDummyFileWithTime(const std::wstring& path, ULONGLONG fileTimeValue) {
+    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(h, INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        const char data[] = "test";
+        DWORD written = 0;
+        ::WriteFile(h, data, 4, &written, nullptr);
+        FILETIME ft{};
+        ft.dwLowDateTime = static_cast<DWORD>(fileTimeValue & 0xFFFFFFFFULL);
+        ft.dwHighDateTime = static_cast<DWORD>((fileTimeValue >> 32) & 0xFFFFFFFFULL);
+        ::SetFileTime(h, &ft, &ft, &ft);
+        ::CloseHandle(h);
+    }
+}
+
+void TestStorage() {
+    std::printf("Running TestStorage...\n");
+    const std::filesystem::path storageDir =
+        GetBuildTestTmpDir() / (L"storage_" + std::to_wstring(::GetTickCount64()));
+    pellic::SetStorageDirOverrideForTest(storageDir.wstring());
+
+    const std::wstring resolvedDir = pellic::GetPicturesPellicDir();
+    ASSERT_EQ(resolvedDir, storageDir.wstring());
+    ASSERT_TRUE(std::filesystem::exists(storageDir));
+
+    // Collision-safe naming
+    const std::wstring p0 = pellic::GenerateNewCapturePath();
+    ASSERT_TRUE(p0.find(L"Pellic_") != std::wstring::npos);
+    ASSERT_TRUE(p0.ends_with(L".jpg"));
+    WriteDummyFileWithTime(p0, 133000000000000000ULL);
+
+    const std::wstring p1 = pellic::GenerateNewCapturePath();
+    ASSERT_NE(p1, p0);
+    ASSERT_TRUE(p1.ends_with(L"_01.jpg"));
+    WriteDummyFileWithTime(p1, 133000000010000000ULL);
+
+    const std::wstring p2 = pellic::GenerateNewCapturePath();
+    ASSERT_TRUE(p2.ends_with(L"_02.jpg"));
+
+    const std::wstring pEdit = pellic::GenerateNewCapturePath(L"_edit");
+    ASSERT_TRUE(pEdit.ends_with(L"_edit.jpg"));
+
+    // ListCaptures ordering & filtering
+    const std::wstring pngPath = (storageDir / L"alpha.PNG").wstring();
+    const std::wstring jpegPath = (storageDir / L"beta.jpeg").wstring();
+    const std::wstring txtPath = (storageDir / L"ignore.txt").wstring();
+    WriteDummyFileWithTime(pngPath, 133000000020000000ULL);
+    WriteDummyFileWithTime(jpegPath, 133000000030000000ULL);
+    WriteDummyFileWithTime(txtPath, 133000000090000000ULL);
+    std::filesystem::create_directories(storageDir / L"subdir.jpg");
+
+    const auto items = pellic::ListCaptures();
+    ASSERT_EQ(items.size(), size_t{4});
+    if (items.size() == 4) {
+        ASSERT_EQ(items[0].fileName, L"beta.jpeg");
+        ASSERT_EQ(items[1].fileName, L"alpha.PNG");
+        ASSERT_TRUE(items[0].modifiedTime >= items[1].modifiedTime);
+        ASSERT_TRUE(items[1].modifiedTime >= items[2].modifiedTime);
+        ASSERT_TRUE(items[2].modifiedTime >= items[3].modifiedTime);
+    }
+
+    pellic::SetStorageDirOverrideForTest(L"");
+}
+
+std::filesystem::path MakeScratchDir(const wchar_t* tag) {
+    const std::filesystem::path dir =
+        GetBuildTestTmpDir() / (std::wstring(tag) + L"_" + std::to_wstring(::GetTickCount64()));
+    std::filesystem::create_directories(dir);
+    return dir;
+}
+
+void WriteTextFile(const std::wstring& path, const std::string& text) {
+    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(h, INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        ::WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+        ::CloseHandle(h);
+    }
+}
+
+std::string ReadTextFile(const std::wstring& path) {
+    std::string text;
+    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return text;
+    }
+    char buf[256]{};
+    DWORD read = 0;
+    if (::ReadFile(h, buf, sizeof(buf) - 1, &read, nullptr) && read > 0) {
+        text.assign(buf, read);
+    }
+    ::CloseHandle(h);
+    return text;
+}
+
+// The whole test tree lives under HKCU\Software\PellicTests so the real Run key is never touched.
+constexpr wchar_t kTestRunKeyTree[] = L"Software\\PellicTests";
+constexpr wchar_t kTestRunSubKey[] = L"Software\\PellicTests\\Run";
+
+void ResetTestRunKeyTree() {
+    HKEY key = nullptr;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, kTestRunKeyTree, 0, KEY_ALL_ACCESS, &key) == ERROR_SUCCESS) {
+        ::RegDeleteTreeW(key, nullptr);
+        ::RegCloseKey(key);
+        ::RegDeleteKeyW(HKEY_CURRENT_USER, kTestRunKeyTree);
+    }
+}
+
+bool WriteTestRunValue(const wchar_t* valueName, const std::wstring& value) {
+    HKEY key = nullptr;
+    if (::RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            kTestRunSubKey,
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &key,
+            nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    const DWORD byteSize = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
+    const LONG res = ::RegSetValueExW(
+        key,
+        valueName,
+        0,
+        REG_SZ,
+        reinterpret_cast<const BYTE*>(value.c_str()),
+        byteSize);
+    ::RegCloseKey(key);
+    return res == ERROR_SUCCESS;
+}
+
+bool ReadTestRunValue(const wchar_t* valueName, std::wstring& out) {
+    HKEY key = nullptr;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, kTestRunSubKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    wchar_t buf[512]{};
+    DWORD size = static_cast<DWORD>(sizeof(buf));
+    DWORD type = 0;
+    const LONG res = ::RegQueryValueExW(key, valueName, nullptr, &type, reinterpret_cast<BYTE*>(buf), &size);
+    ::RegCloseKey(key);
+    if (res != ERROR_SUCCESS) {
+        return false;
+    }
+    out = buf;
+    return true;
+}
+
+void TestLegacyMigration() {
+    std::printf("Running TestLegacyMigration...\n");
+
+    // Legacy names written by the previous product name.
+    const std::wstring legacyFolder = L"ScreenX";
+    const std::wstring legacyRunValue = L"ScreenX";
+    const std::wstring currentFolder = pellic::PicturesFolderName();
+
+    // 1. The capture folder is renamed in place, without copying.
+    {
+        const std::filesystem::path root = MakeScratchDir(L"migrate_rename");
+        const std::filesystem::path legacyDir = root / legacyFolder;
+        std::filesystem::create_directories(legacyDir);
+        const std::wstring legacyCapture = (legacyDir / L"ScreenX_20260101_101010.jpg").wstring();
+        WriteTextFile(legacyCapture, "capture");
+
+        pellic::MigrationPaths paths;
+        paths.picturesParentDir = root.wstring();
+        paths.migrateScheduledTask = false;
+
+        const pellic::MigrationResult result = pellic::MigrateLegacyProfile(paths, false, false);
+        ASSERT_TRUE(result.picturesRenamed);
+        ASSERT_TRUE(!result.legacyPicturesLeftInPlace);
+        ASSERT_TRUE(std::filesystem::exists(root / currentFolder / L"ScreenX_20260101_101010.jpg"));
+        ASSERT_TRUE(!std::filesystem::exists(legacyDir));
+
+        // 2. Renamed captures stay in the gallery and new captures use the current prefix.
+        pellic::SetStorageDirOverrideForTest((root / currentFolder).wstring());
+        const auto items = pellic::ListCaptures();
+        ASSERT_EQ(items.size(), size_t{1});
+        if (items.size() == 1) {
+            ASSERT_EQ(items[0].fileName, L"ScreenX_20260101_101010.jpg");
+        }
+        const std::wstring newCapture = pellic::GenerateNewCapturePath();
+        ASSERT_TRUE(newCapture.find(L"Pellic_") != std::wstring::npos);
+        pellic::SetStorageDirOverrideForTest(L"");
+    }
+
+    // 3. An existing capture folder wins; the legacy folder is left untouched.
+    {
+        const std::filesystem::path root = MakeScratchDir(L"migrate_keep");
+        std::filesystem::create_directories(root / legacyFolder);
+        std::filesystem::create_directories(root / currentFolder);
+        WriteTextFile((root / legacyFolder / L"legacy.jpg").wstring(), "legacy");
+        WriteTextFile((root / currentFolder / L"current.jpg").wstring(), "current");
+
+        pellic::MigrationPaths paths;
+        paths.picturesParentDir = root.wstring();
+        paths.migrateScheduledTask = false;
+
+        const pellic::MigrationResult result = pellic::MigrateLegacyProfile(paths, false, false);
+        ASSERT_TRUE(!result.picturesRenamed);
+        ASSERT_TRUE(result.legacyPicturesLeftInPlace);
+        ASSERT_TRUE(std::filesystem::exists(root / legacyFolder / L"legacy.jpg"));
+        ASSERT_TRUE(std::filesystem::exists(root / currentFolder / L"current.jpg"));
+    }
+
+    // 4. A failed rename leaves the legacy folder (and every file in it) untouched.
+    {
+        const std::filesystem::path root = MakeScratchDir(L"migrate_fail");
+        std::filesystem::create_directories(root / legacyFolder);
+        WriteTextFile((root / legacyFolder / L"capture.jpg").wstring(), "capture");
+
+        pellic::MigrationPaths paths;
+        paths.picturesParentDir = root.wstring();
+        paths.migrateScheduledTask = false;
+
+        pellic::MigrationOps failingOps;
+        failingOps.moveDirectory = [](const std::wstring&, const std::wstring&) { return false; };
+
+        const pellic::MigrationResult result = pellic::MigrateLegacyProfile(paths, false, false, failingOps);
+        ASSERT_TRUE(!result.picturesRenamed);
+        ASSERT_TRUE(result.legacyPicturesLeftInPlace);
+        ASSERT_TRUE(std::filesystem::exists(root / legacyFolder / L"capture.jpg"));
+        ASSERT_TRUE(!std::filesystem::exists(root / currentFolder));
+    }
+
+    // 5. settings.ini is copied; the thumbnail cache is not, and the old profile folder stays.
+    {
+        const std::filesystem::path root = MakeScratchDir(L"migrate_settings");
+        std::filesystem::create_directories(root / legacyFolder / L"thumbs");
+        WriteTextFile((root / legacyFolder / L"settings.ini").wstring(), "launch_at_startup=1\r\n");
+        WriteTextFile((root / legacyFolder / L"thumbs" / L"entry.bin").wstring(), "thumb");
+
+        pellic::MigrationPaths paths;
+        paths.localAppDataDir = root.wstring();
+        paths.migrateScheduledTask = false;
+
+        const pellic::MigrationResult result = pellic::MigrateLegacyProfile(paths, false, false);
+        ASSERT_TRUE(result.settingsCopied);
+        ASSERT_TRUE(std::filesystem::exists(root / currentFolder / L"settings.ini"));
+        ASSERT_EQ(ReadTextFile((root / currentFolder / L"settings.ini").wstring()),
+                  std::string("launch_at_startup=1\r\n"));
+        ASSERT_TRUE(std::filesystem::exists(root / legacyFolder / L"settings.ini"));
+        ASSERT_TRUE(std::filesystem::exists(root / legacyFolder / L"thumbs" / L"entry.bin"));
+        ASSERT_TRUE(!std::filesystem::exists(root / currentFolder / L"thumbs"));
+    }
+
+    // 6. An existing settings.ini is never overwritten.
+    {
+        const std::filesystem::path root = MakeScratchDir(L"migrate_settings_keep");
+        std::filesystem::create_directories(root / legacyFolder);
+        std::filesystem::create_directories(root / currentFolder);
+        WriteTextFile((root / legacyFolder / L"settings.ini").wstring(), "old");
+        WriteTextFile((root / currentFolder / L"settings.ini").wstring(), "new");
+
+        pellic::MigrationPaths paths;
+        paths.localAppDataDir = root.wstring();
+        paths.migrateScheduledTask = false;
+
+        const pellic::MigrationResult result = pellic::MigrateLegacyProfile(paths, false, false);
+        ASSERT_TRUE(!result.settingsCopied);
+        ASSERT_EQ(ReadTextFile((root / currentFolder / L"settings.ini").wstring()), std::string("new"));
+    }
+
+    // 7. Autostart moves from the legacy Run value to the current one.
+    {
+        ResetTestRunKeyTree();
+        ASSERT_TRUE(WriteTestRunValue(legacyRunValue.c_str(), L"\"C:\\Old\\ScreenX.exe\""));
+
+        pellic::MigrationPaths paths;
+        paths.runSubKey = kTestRunSubKey;
+        paths.exePath = L"C:\\Apps\\Pellic.exe";
+        paths.migrateScheduledTask = false;
+
+        const pellic::MigrationResult result = pellic::MigrateLegacyProfile(paths, true, false);
+        ASSERT_TRUE(result.legacyAutostartRemoved);
+        ASSERT_TRUE(result.autostartRewritten);
+
+        std::wstring value;
+        ASSERT_TRUE(!ReadTestRunValue(legacyRunValue.c_str(), value));
+        ASSERT_TRUE(ReadTestRunValue(pellic::AutostartRunValueName(), value));
+        ASSERT_EQ(value, std::wstring(L"\"C:\\Apps\\Pellic.exe\""));
+
+        // Running again is a no-op: nothing legacy is left to remove.
+        const pellic::MigrationResult again = pellic::MigrateLegacyProfile(paths, true, false);
+        ASSERT_TRUE(!again.legacyAutostartRemoved);
+        ASSERT_TRUE(!again.autostartRewritten);
+        ASSERT_TRUE(ReadTestRunValue(pellic::AutostartRunValueName(), value));
+        ASSERT_EQ(value, std::wstring(L"\"C:\\Apps\\Pellic.exe\""));
+        ResetTestRunKeyTree();
+    }
+
+    // 8. With autostart turned off the legacy entry is dropped and nothing is registered again.
+    {
+        ResetTestRunKeyTree();
+        ASSERT_TRUE(WriteTestRunValue(legacyRunValue.c_str(), L"\"C:\\Old\\ScreenX.exe\""));
+
+        pellic::MigrationPaths paths;
+        paths.runSubKey = kTestRunSubKey;
+        paths.exePath = L"C:\\Apps\\Pellic.exe";
+        paths.migrateScheduledTask = false;
+
+        const pellic::MigrationResult result = pellic::MigrateLegacyProfile(paths, false, false);
+        ASSERT_TRUE(result.legacyAutostartRemoved);
+        ASSERT_TRUE(!result.autostartRewritten);
+
+        std::wstring value;
+        ASSERT_TRUE(!ReadTestRunValue(legacyRunValue.c_str(), value));
+        ASSERT_TRUE(!ReadTestRunValue(pellic::AutostartRunValueName(), value));
+        ResetTestRunKeyTree();
+    }
+}
+
+void TestWindowSnap() {
+    std::printf("Running TestWindowSnap...\n");
+    std::vector<pellic::WindowSnapRect> mockRects = {
+        {reinterpret_cast<HWND>(1), RECT{100, 100, 300, 300}},  // topmost
+        {reinterpret_cast<HWND>(2), RECT{50, 50, 400, 400}},    // underneath
+    };
+
+    RECT hit{};
+    ASSERT_TRUE(pellic::FindWindowAtPoint(mockRects, POINT{150, 150}, hit));
+    ASSERT_EQ(hit.left, 100);
+    ASSERT_EQ(hit.right, 300);
+
+    ASSERT_TRUE(pellic::FindWindowAtPoint(mockRects, POINT{60, 60}, hit));
+    ASSERT_EQ(hit.left, 50);
+    ASSERT_EQ(hit.right, 400);
+
+    ASSERT_TRUE(!pellic::FindWindowAtPoint(mockRects, POINT{10, 10}, hit));
+
+    // Live enumeration smoke check
+    const auto liveRects = pellic::CaptureVisibleWindowRects();
+    for (const auto& item : liveRects) {
+        ASSERT_TRUE(item.rect.right > item.rect.left);
+        ASSERT_TRUE(item.rect.bottom > item.rect.top);
+    }
+}
+
+void TestOleDragDropDataObject() {
+    std::printf("Running TestOleDragDropDataObject...\n");
+    const std::vector<std::wstring> paths = {
+        L"C:\\Temp\\first_shot.jpg",
+        L"C:\\Temp\\second_shot.png",
+    };
+
+    IDataObject* dataObj = nullptr;
+    ASSERT_EQ(pellic::CreateFileDropDataObject(paths, &dataObj), S_OK);
+    ASSERT_NE(dataObj, nullptr);
+    if (!dataObj) {
+        return;
+    }
+
+    FORMATETC validFmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    FORMATETC invalidFmt{CF_TEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    ASSERT_EQ(dataObj->QueryGetData(&validFmt), S_OK);
+    ASSERT_EQ(dataObj->QueryGetData(&invalidFmt), DV_E_FORMATETC);
+
+    IEnumFORMATETC* enumFmt = nullptr;
+    ASSERT_EQ(dataObj->EnumFormatEtc(DATADIR_GET, &enumFmt), S_OK);
+    ASSERT_NE(enumFmt, nullptr);
+    if (enumFmt) {
+        FORMATETC fetched{};
+        ULONG count = 0;
+        ASSERT_EQ(enumFmt->Next(1, &fetched, &count), S_OK);
+        ASSERT_EQ(count, 1ul);
+        ASSERT_EQ(fetched.cfFormat, static_cast<CLIPFORMAT>(CF_HDROP));
+        ASSERT_EQ(fetched.tymed, static_cast<DWORD>(TYMED_HGLOBAL));
+        enumFmt->Release();
+    }
+
+    STGMEDIUM medium{};
+    ASSERT_EQ(dataObj->GetData(&validFmt, &medium), S_OK);
+    ASSERT_EQ(medium.tymed, static_cast<DWORD>(TYMED_HGLOBAL));
+    ASSERT_NE(medium.hGlobal, nullptr);
+    if (medium.hGlobal) {
+        auto hDrop = reinterpret_cast<HDROP>(medium.hGlobal);
+        const UINT fileCount = ::DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+        ASSERT_EQ(fileCount, 2u);
+
+        wchar_t buf1[MAX_PATH]{};
+        wchar_t buf2[MAX_PATH]{};
+        ::DragQueryFileW(hDrop, 0, buf1, static_cast<UINT>(std::size(buf1)));
+        ::DragQueryFileW(hDrop, 1, buf2, static_cast<UINT>(std::size(buf2)));
+        ASSERT_EQ(std::wstring(buf1), paths[0]);
+        ASSERT_EQ(std::wstring(buf2), paths[1]);
+    }
+    ::ReleaseStgMedium(&medium);
+    dataObj->Release();
+}
+
+void TestEditorRenderComposited() {
+    std::printf("Running TestEditorRenderComposited...\n");
+
+    auto fillBase = [](int w, int h, uint8_t b, uint8_t g, uint8_t r) {
+        auto buf = pellic::ImageBuffer::Create(w, h);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                SetPixelBGRA(buf, x, y, b, g, r, 255);
+            }
+        }
+        return buf;
+    };
+
+    uint8_t b = 0, g = 0, r = 0, a = 0;
+
+    // 1. Filled Rectangle draws exact swatch color inside bounds and leaves exterior untouched.
+    {
+        auto base = fillBase(40, 40, 10, 20, 30);
+        pellic::EditorAnnotation rectAnn;
+        rectAnn.kind = pellic::EditorTool::Rectangle;
+        rectAnn.bounds = RECT{10, 10, 30, 30};
+        rectAnn.color = RGB(0xEF, 0x44, 0x44);
+        rectAnn.filled = true;
+
+        auto out = pellic::EditorWindow::RenderComposited(base, {rectAnn});
+        ASSERT_TRUE(!out.Empty());
+        GetPixelBGRA(out, 20, 20, b, g, r, a);
+        ASSERT_EQ(b, 0x44);
+        ASSERT_EQ(g, 0x44);
+        ASSERT_EQ(r, 0xEF);
+        ASSERT_EQ(a, 255);
+
+        GetPixelBGRA(out, 5, 5, b, g, r, a);
+        ASSERT_EQ(b, 10);
+        ASSERT_EQ(g, 20);
+        ASSERT_EQ(r, 30);
+        ASSERT_EQ(a, 255);
+
+        GetPixelBGRA(out, 35, 35, b, g, r, a);
+        ASSERT_EQ(b, 10);
+        ASSERT_EQ(g, 20);
+        ASSERT_EQ(r, 30);
+        ASSERT_EQ(a, 255);
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+    }
+
+    // 2. Outline Rectangle draws border and preserves interior center pixel.
+    {
+        auto base = fillBase(50, 50, 15, 25, 35);
+        pellic::EditorAnnotation outlineAnn;
+        outlineAnn.kind = pellic::EditorTool::Rectangle;
+        outlineAnn.bounds = RECT{10, 10, 40, 40};
+        outlineAnn.color = RGB(0x3B, 0x82, 0xF6);
+        outlineAnn.strokeWidth = 4;
+        outlineAnn.filled = false;
+
+        auto out = pellic::EditorWindow::RenderComposited(base, {outlineAnn});
+        ASSERT_TRUE(!out.Empty());
+        GetPixelBGRA(out, 25, 10, b, g, r, a);
+        ASSERT_EQ(b, 0xF6);
+        ASSERT_EQ(g, 0x82);
+        ASSERT_EQ(r, 0x3B);
+        ASSERT_EQ(a, 255);
+
+        GetPixelBGRA(out, 10, 25, b, g, r, a);
+        ASSERT_EQ(b, 0xF6);
+        ASSERT_EQ(g, 0x82);
+        ASSERT_EQ(r, 0x3B);
+        ASSERT_EQ(a, 255);
+
+        GetPixelBGRA(out, 25, 25, b, g, r, a);
+        ASSERT_EQ(b, 15);
+        ASSERT_EQ(g, 25);
+        ASSERT_EQ(r, 35);
+        ASSERT_EQ(a, 255);
+
+        GetPixelBGRA(out, 5, 5, b, g, r, a);
+        ASSERT_EQ(b, 15);
+        ASSERT_EQ(g, 25);
+        ASSERT_EQ(r, 35);
+        ASSERT_EQ(a, 255);
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+    }
+
+    // 3. Filled Ellipse draws center pixel with swatch color and leaves corner outside ellipse untouched.
+    {
+        auto base = fillBase(60, 60, 40, 50, 60);
+        pellic::EditorAnnotation ellipseAnn;
+        ellipseAnn.kind = pellic::EditorTool::Ellipse;
+        ellipseAnn.bounds = RECT{10, 10, 50, 50};
+        ellipseAnn.color = RGB(0x22, 0xC5, 0x5E);
+        ellipseAnn.filled = true;
+
+        auto out = pellic::EditorWindow::RenderComposited(base, {ellipseAnn});
+        ASSERT_TRUE(!out.Empty());
+        GetPixelBGRA(out, 30, 30, b, g, r, a);
+        ASSERT_EQ(b, 0x5E);
+        ASSERT_EQ(g, 0xC5);
+        ASSERT_EQ(r, 0x22);
+        ASSERT_EQ(a, 255);
+
+        GetPixelBGRA(out, 11, 11, b, g, r, a);
+        ASSERT_EQ(b, 40);
+        ASSERT_EQ(g, 50);
+        ASSERT_EQ(r, 60);
+        ASSERT_EQ(a, 255);
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+    }
+
+    // 4. Mosaic averages pixels inside region and respects ordering relative to subsequent shapes.
+    {
+        auto base = fillBase(40, 40, 10, 20, 30);
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 0; x < 16; ++x) {
+                if (((x + y) & 1) == 0) {
+                    SetPixelBGRA(base, x, y, 0, 40, 80, 255);
+                } else {
+                    SetPixelBGRA(base, x, y, 40, 80, 120, 255);
+                }
+            }
+        }
+
+        pellic::EditorAnnotation mosaicAnn;
+        mosaicAnn.kind = pellic::EditorTool::Mosaic;
+        mosaicAnn.bounds = RECT{0, 0, 16, 16};
+        mosaicAnn.mosaicBlockSize = 8;
+
+        pellic::EditorAnnotation topRectAnn;
+        topRectAnn.kind = pellic::EditorTool::Rectangle;
+        topRectAnn.bounds = RECT{6, 6, 14, 14};
+        topRectAnn.color = RGB(0xF5, 0x9E, 0x0B);
+        topRectAnn.filled = true;
+
+        auto out = pellic::EditorWindow::RenderComposited(base, {mosaicAnn, topRectAnn});
+        ASSERT_TRUE(!out.Empty());
+
+        // Inside mosaic, outside subsequent rectangle -> averaged (20, 60, 100)
+        GetPixelBGRA(out, 2, 2, b, g, r, a);
+        ASSERT_EQ(b, 20);
+        ASSERT_EQ(g, 60);
+        ASSERT_EQ(r, 100);
+        ASSERT_EQ(a, 255);
+
+        // Inside both mosaic and subsequent rectangle -> rectangle painted on top
+        GetPixelBGRA(out, 10, 10, b, g, r, a);
+        ASSERT_EQ(b, 0x0B);
+        ASSERT_EQ(g, 0x9E);
+        ASSERT_EQ(r, 0xF5);
+        ASSERT_EQ(a, 255);
+
+        // Outside both -> untouched
+        GetPixelBGRA(out, 30, 30, b, g, r, a);
+        ASSERT_EQ(b, 10);
+        ASSERT_EQ(g, 20);
+        ASSERT_EQ(r, 30);
+        ASSERT_EQ(a, 255);
+
+        // Also verify shape -> mosaic order blurs the shapes underneath
+        auto base2 = fillBase(24, 24, 0, 0, 0);
+        pellic::EditorAnnotation leftRect{
+            pellic::EditorTool::Rectangle, RECT{0, 0, 8, 16}, RGB(200, 0, 0), 1, true, 8};
+        pellic::EditorAnnotation rightRect{
+            pellic::EditorTool::Rectangle, RECT{8, 0, 16, 16}, RGB(0, 0, 200), 1, true, 8};
+        pellic::EditorAnnotation fullMosaic{
+            pellic::EditorTool::Mosaic, RECT{0, 0, 16, 16}, RGB(0, 0, 0), 1, true, 16};
+
+        auto out2 = pellic::EditorWindow::RenderComposited(base2, {leftRect, rightRect, fullMosaic});
+        ASSERT_TRUE(!out2.Empty());
+        GetPixelBGRA(out2, 4, 8, b, g, r, a);
+        ASSERT_TRUE(r > 50 && r < 150);
+        ASSERT_TRUE(b > 50 && b < 150);
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+    }
+}
+
+void TestSettingsPersistence() {
+    std::printf("Running TestSettingsPersistence...\n");
+    const std::filesystem::path settingsPath = GetBuildTestTmpDir() / L"settings.ini";
+    std::error_code ec;
+    std::filesystem::remove(settingsPath, ec);
+
+    pellic::SetSettingsPathOverrideForTest(settingsPath.wstring());
+    ASSERT_EQ(pellic::GetSettingsFilePath(), settingsPath.wstring());
+
+    const pellic::AppSettings defaults = pellic::LoadSettings();
+    ASSERT_TRUE(!defaults.captureElevatedApps);
+    ASSERT_EQ(defaults.galleryAutoHideMs, 7000u);
+    ASSERT_TRUE(!defaults.launchAtStartup);
+
+    pellic::AppSettings custom;
+    custom.captureElevatedApps = true;
+    custom.galleryAutoHideMs = 0u;
+    custom.launchAtStartup = true;
+    ASSERT_TRUE(pellic::SaveSettings(custom));
+    ASSERT_TRUE(std::filesystem::exists(settingsPath));
+
+    const pellic::AppSettings loaded = pellic::LoadSettings();
+    ASSERT_TRUE(loaded.captureElevatedApps);
+    ASSERT_EQ(loaded.galleryAutoHideMs, 0u);
+    ASSERT_TRUE(loaded.launchAtStartup);
+
+    pellic::AppSettings second;
+    second.captureElevatedApps = false;
+    second.galleryAutoHideMs = 10000u;
+    second.launchAtStartup = false;
+    ASSERT_TRUE(pellic::SaveSettings(second));
+
+    const pellic::AppSettings loadedSecond = pellic::LoadSettings();
+    ASSERT_TRUE(!loadedSecond.captureElevatedApps);
+    ASSERT_EQ(loadedSecond.galleryAutoHideMs, 10000u);
+    ASSERT_TRUE(!loadedSecond.launchAtStartup);
+
+    pellic::SetSettingsPathOverrideForTest(L"");
+}
+
+void TestMultiMonitorCropAndStitch() {
+    std::printf("Running TestMultiMonitorCropAndStitch...\n");
+    // Scaled 1/4 representation of bottom-aligned WQHD + 4K + 4K monitors:
+    // Left WQHD: (-640, 180, 0, 540), Center 4K: (0, 0, 960, 540), Right 4K: (960, 0, 1920, 540)
+    const RECT virtualRect{-640, 0, 1920, 540};
+    const std::vector<RECT> monitors = {
+        RECT{-640, 180, 0, 540},
+        RECT{0, 0, 960, 540},
+        RECT{960, 0, 1920, 540},
+    };
+
+    auto vbuf = pellic::ImageBuffer::Create(2560, 540);
+    ASSERT_TRUE(!vbuf.Empty());
+
+    auto fillScreenRect = [&](const RECT& sr, uint8_t b, uint8_t g, uint8_t r, uint8_t a) {
+        const int x0 = sr.left - virtualRect.left;
+        const int y0 = sr.top - virtualRect.top;
+        const int x1 = sr.right - virtualRect.left;
+        const int y1 = sr.bottom - virtualRect.top;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                SetPixelBGRA(vbuf, x, y, b, g, r, a);
+            }
+        }
+    };
+
+    // Dead black region above left WQHD: (-640, 0, 0, 180)
+    fillScreenRect(RECT{-640, 0, 0, 180}, 0, 0, 0, 255);
+    // Valid monitor regions with distinct colors
+    fillScreenRect(monitors[0], 220, 140, 40, 255);  // Left WQHD
+    fillScreenRect(monitors[1], 60, 200, 50, 255);   // Center 4K
+    fillScreenRect(monitors[2], 40, 90, 230, 255);   // Right 4K
+
+    uint8_t b = 0, g = 0, r = 0, a = 0;
+
+    // 1. Left-to-right full drag (-640, 180, 1920, 540) -> 2880 x 540, top of 4K preserved, zero black bars
+    {
+        auto out = vbuf.CropAndStitchMonitors(virtualRect, RECT{-640, 180, 1920, 540}, monitors);
+        ASSERT_EQ(out.Width(), 2880);
+        ASSERT_EQ(out.Height(), 540);
+
+        GetPixelBGRA(out, 480, 10, b, g, r, a);
+        ASSERT_TRUE(b > 180 && g > 100 && r < 80);
+        ASSERT_EQ(a, 255);
+
+        GetPixelBGRA(out, 960 + 480, 10, b, g, r, a);
+        ASSERT_EQ(b, 60);
+        ASSERT_EQ(g, 200);
+        ASSERT_EQ(r, 50);
+        ASSERT_EQ(a, 255);
+
+        GetPixelBGRA(out, 1920 + 480, 10, b, g, r, a);
+        ASSERT_EQ(b, 40);
+        ASSERT_EQ(g, 90);
+        ASSERT_EQ(r, 230);
+        ASSERT_EQ(a, 255);
+    }
+
+    // 2. Right-to-left full drag (-640, 0, 1920, 540) -> 2880 x 540, WQHD upscaled, zero black bars
+    {
+        auto out = vbuf.CropAndStitchMonitors(virtualRect, RECT{-640, 0, 1920, 540}, monitors);
+        ASSERT_EQ(out.Width(), 2880);
+        ASSERT_EQ(out.Height(), 540);
+
+        GetPixelBGRA(out, 480, 10, b, g, r, a);
+        ASSERT_TRUE(b > 180 && g > 100 && r < 80);
+        ASSERT_EQ(a, 255);
+
+        GetPixelBGRA(out, 480, 530, b, g, r, a);
+        ASSERT_TRUE(b > 180 && g > 100 && r < 80);
+        ASSERT_EQ(a, 255);
+
+        GetPixelBGRA(out, 960 + 100, 100, b, g, r, a);
+        ASSERT_EQ(b, 60);
+        ASSERT_EQ(g, 200);
+        ASSERT_EQ(r, 50);
+        ASSERT_EQ(a, 255);
+    }
+
+    // 3. Single-monitor drag (100, 100, 400, 300) -> exact 300 x 200 unscaled crop
+    {
+        auto out = vbuf.CropAndStitchMonitors(virtualRect, RECT{100, 100, 400, 300}, monitors);
+        ASSERT_EQ(out.Width(), 300);
+        ASSERT_EQ(out.Height(), 200);
+        GetPixelBGRA(out, 150, 100, b, g, r, a);
+        ASSERT_EQ(b, 60);
+        ASSERT_EQ(g, 200);
+        ASSERT_EQ(r, 50);
+        ASSERT_EQ(a, 255);
+    }
+
+    ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+}
+
+}  // namespace
+
+int main() {
+    TestWinUtilsAndTheme();
+    TestGdiplusScopeAndMemoryTrim();
+    TestImageBufferOperations();
+    TestImageSaveLoadThumbnailAndNoLock();
+    TestWicThumbnailFastDecode();
+    TestClipboardCopy();
+    TestStorage();
+    TestLegacyMigration();
+    TestThumbnailDiskCache();
+    TestWindowSnap();
+    TestOleDragDropDataObject();
+    TestEditorRenderComposited();
+    TestSettingsPersistence();
+    TestMultiMonitorCropAndStitch();
+
+    std::printf("\nSummary: %d checks, %d failed\n", g_totalChecks, g_failedChecks);
+    return (g_failedChecks == 0) ? 0 : 1;
+}

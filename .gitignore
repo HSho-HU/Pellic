@@ -1,0 +1,25 @@
+# Build outputs
+build/
+out/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.exp
+*.ilk
+*.res
+*.log
+
+# IDE / Editor
+.vs/
+.vscode/
+*.user
+*.suo
+CMakeUserPresets.json
+
+# Temporary / test artifacts
+tmp/
+temp/
+scratch/
+*.tmp

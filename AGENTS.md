@@ -1,0 +1,24 @@
+# Pellic Project Instructions
+
+## Project Overview
+
+- **Target**: Lightweight, modern Windows screenshot tool with a fast capture → gallery → quick-edit workflow.
+- **Tech Stack**: Native C++20, Win32 API, GDI+ (on-demand), DWM, OLE Drag & Drop, MSVC x64 (VS 2022 BuildTools), CMake + Ninja.
+- **Key Non-Functional Constraint**: Average idle resident RAM usage must stay **under 10 MB** (both Private Working Set and Working Set). Never load Direct3D/GPU driver UMDs or retain large bitmaps / UI windows while idle in the tray.
+- **UI Policy**: Clean, dark modern Windows 11 styling. Avoid unnecessary secondary labels, taglines, or permanent explanatory text; let layout, spacing, clear icons, and concise action labels communicate.
+
+## Build & Test Commands
+
+Run inside a VS 2022 Developer Command Prompt / `vcvars64.bat` environment:
+
+```powershell
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+## Architecture Reference
+
+See `docs/architecture.md` for module boundaries, shared headers, and memory lifecycle rules.
+
+- Product data lives in `Pictures\Pellic` and `%LOCALAPPDATA%\Pellic` (settings.ini, thumbs). `src/core/migration.*` owns the one-time move from the previous product name; keep legacy names inside that unit and its tests.

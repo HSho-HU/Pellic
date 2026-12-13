@@ -1,0 +1,1608 @@
+#include "ui/capture_overlay.h"
+
+#include <windowsx.h>
+#include <objidl.h>
+#include <gdiplus.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iterator>
+#include <utility>
+
+#include "ui/theme.h"
+#include "util/win_utils.h"
+
+namespace pellic {
+
+namespace {
+
+constexpr wchar_t kOverlayClassName[] = L"Pellic_CaptureOverlay_Wnd";
+constexpr int kDragThresholdPx = 4;
+constexpr int kMinSelectionSizePx = 2;
+constexpr int kLoupeDip = 112;
+constexpr int kLoupeSourceSidePx = 28;
+constexpr int kLoupeOffsetDip = 18;
+constexpr int kLoupeMarginDip = 10;
+constexpr int kLoupeMaskPadPx = 2;
+constexpr int kBorderStripThicknessPx = 3;
+constexpr UINT_PTR kTimerFramePace = 1;
+constexpr double kMinFrameIntervalSec = 1.0 / 300.0;
+
+int RectWidth(const RECT& rc) noexcept {
+    return (std::max)(0, static_cast<int>(rc.right - rc.left));
+}
+
+int RectHeight(const RECT& rc) noexcept {
+    return (std::max)(0, static_cast<int>(rc.bottom - rc.top));
+}
+
+int64_t RectArea(const RECT& rc) noexcept {
+    return static_cast<int64_t>(RectWidth(rc)) * static_cast<int64_t>(RectHeight(rc));
+}
+
+RECT ClampRectToCanvas(const RECT& rc, int canvasW, int canvasH) noexcept {
+    const int left = (std::max)(0, static_cast<int>(rc.left));
+    const int top = (std::max)(0, static_cast<int>(rc.top));
+    const int right = (std::min)(canvasW, static_cast<int>(rc.right));
+    const int bottom = (std::min)(canvasH, static_cast<int>(rc.bottom));
+    if (right <= left || bottom <= top) {
+        return RECT{};
+    }
+    return RECT{left, top, right, bottom};
+}
+
+constexpr uint8_t ColorR(COLORREF color) noexcept {
+    return static_cast<uint8_t>(color & 0xFFu);
+}
+
+constexpr uint8_t ColorG(COLORREF color) noexcept {
+    return static_cast<uint8_t>((color >> 8) & 0xFFu);
+}
+
+constexpr uint8_t ColorB(COLORREF color) noexcept {
+    return static_cast<uint8_t>((color >> 16) & 0xFFu);
+}
+
+constexpr uint32_t PackBgra(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noexcept {
+    return static_cast<uint32_t>(b) |
+           (static_cast<uint32_t>(g) << 8) |
+           (static_cast<uint32_t>(r) << 16) |
+           (static_cast<uint32_t>(a) << 24);
+}
+
+constexpr uint32_t ColorRefToBgra(COLORREF color, uint8_t alpha = 255) noexcept {
+    return PackBgra(ColorR(color), ColorG(color), ColorB(color), alpha);
+}
+
+inline void BlendOverOpaque(uint8_t* dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) noexcept {
+    if (a == 0) {
+        return;
+    }
+    if (a == 255) {
+        dst[0] = b;
+        dst[1] = g;
+        dst[2] = r;
+        dst[3] = 255u;
+        return;
+    }
+    const uint32_t alpha = a;
+    const uint32_t invAlpha = 255u - alpha;
+    dst[0] = static_cast<uint8_t>((static_cast<uint32_t>(b) * alpha + static_cast<uint32_t>(dst[0]) * invAlpha + 127u) / 255u);
+    dst[1] = static_cast<uint8_t>((static_cast<uint32_t>(g) * alpha + static_cast<uint32_t>(dst[1]) * invAlpha + 127u) / 255u);
+    dst[2] = static_cast<uint8_t>((static_cast<uint32_t>(r) * alpha + static_cast<uint32_t>(dst[2]) * invAlpha + 127u) / 255u);
+    dst[3] = 255u;
+}
+
+inline void BlendChannelOverOpaque(
+    uint8_t& dstR,
+    uint8_t& dstG,
+    uint8_t& dstB,
+    uint8_t srcR,
+    uint8_t srcG,
+    uint8_t srcB,
+    uint8_t alpha) noexcept {
+    const uint32_t a = alpha;
+    const uint32_t invA = 255u - a;
+    dstB = static_cast<uint8_t>((static_cast<uint32_t>(srcB) * a + static_cast<uint32_t>(dstB) * invA + 127u) / 255u);
+    dstG = static_cast<uint8_t>((static_cast<uint32_t>(srcG) * a + static_cast<uint32_t>(dstG) * invA + 127u) / 255u);
+    dstR = static_cast<uint8_t>((static_cast<uint32_t>(srcR) * a + static_cast<uint32_t>(dstR) * invA + 127u) / 255u);
+}
+
+void CopyBufferRect(const ImageBuffer& src, ImageBuffer& dst, const RECT& rc) noexcept {
+    if (src.Empty() || dst.Empty()) {
+        return;
+    }
+
+    const int left = (std::max)(0, static_cast<int>(rc.left));
+    const int top = (std::max)(0, static_cast<int>(rc.top));
+    const int right = (std::min)({src.Width(), dst.Width(), static_cast<int>(rc.right)});
+    const int bottom = (std::min)({src.Height(), dst.Height(), static_cast<int>(rc.bottom)});
+    if (right <= left || bottom <= top) {
+        return;
+    }
+
+    const size_t rowBytes = static_cast<size_t>(right - left) * 4u;
+    const size_t srcStride = static_cast<size_t>(src.Stride());
+    const size_t dstStride = static_cast<size_t>(dst.Stride());
+    const uint8_t* srcPtr =
+        src.Pixels() + static_cast<size_t>(top) * srcStride + static_cast<size_t>(left) * 4u;
+    uint8_t* dstPtr =
+        dst.Pixels() + static_cast<size_t>(top) * dstStride + static_cast<size_t>(left) * 4u;
+
+    if (left == 0 && right == dst.Width() && srcStride == dstStride && rowBytes == srcStride) {
+        std::memcpy(dstPtr, srcPtr, rowBytes * static_cast<size_t>(bottom - top));
+        return;
+    }
+
+    for (int y = top; y < bottom; ++y) {
+        std::memcpy(dstPtr, srcPtr, rowBytes);
+        srcPtr += srcStride;
+        dstPtr += dstStride;
+    }
+}
+
+void SubtractRectStrips(const RECT& a, const RECT& b, std::vector<RECT>& outStrips) {
+    if (RectWidth(a) <= 0 || RectHeight(a) <= 0) {
+        return;
+    }
+    if (RectWidth(b) <= 0 || RectHeight(b) <= 0) {
+        outStrips.push_back(a);
+        return;
+    }
+
+    RECT inter{};
+    if (!::IntersectRect(&inter, &a, &b)) {
+        outStrips.push_back(a);
+        return;
+    }
+
+    if (inter.top > a.top) {
+        outStrips.push_back(RECT{a.left, a.top, a.right, inter.top});
+    }
+    if (a.bottom > inter.bottom) {
+        outStrips.push_back(RECT{a.left, inter.bottom, a.right, a.bottom});
+    }
+    if (inter.left > a.left) {
+        outStrips.push_back(RECT{a.left, inter.top, inter.left, inter.bottom});
+    }
+    if (a.right > inter.right) {
+        outStrips.push_back(RECT{inter.right, inter.top, a.right, inter.bottom});
+    }
+}
+
+void AddBorderStrips(const RECT& outer, std::vector<RECT>& outStrips) {
+    const int w = RectWidth(outer);
+    const int h = RectHeight(outer);
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    if (w <= kBorderStripThicknessPx * 2 || h <= kBorderStripThicknessPx * 2) {
+        outStrips.push_back(outer);
+        return;
+    }
+    outStrips.push_back(RECT{outer.left, outer.top, outer.right, outer.top + kBorderStripThicknessPx});
+    outStrips.push_back(RECT{outer.left, outer.bottom - kBorderStripThicknessPx, outer.right, outer.bottom});
+    outStrips.push_back(RECT{
+        outer.left,
+        outer.top + kBorderStripThicknessPx,
+        outer.left + kBorderStripThicknessPx,
+        outer.bottom - kBorderStripThicknessPx});
+    outStrips.push_back(RECT{
+        outer.right - kBorderStripThicknessPx,
+        outer.top + kBorderStripThicknessPx,
+        outer.right,
+        outer.bottom - kBorderStripThicknessPx});
+}
+
+void RestoreRectFromBackground(
+    const ImageBuffer& dimmedBg,
+    const ImageBuffer& frozenCopy,
+    ImageBuffer& backBuffer,
+    const RECT& rc,
+    const RECT& currSelLocal,
+    std::vector<RECT>& dirtyRects) {
+    if (RectWidth(rc) <= 0 || RectHeight(rc) <= 0) {
+        return;
+    }
+    CopyBufferRect(dimmedBg, backBuffer, rc);
+    if (RectWidth(currSelLocal) > 0 && RectHeight(currSelLocal) > 0) {
+        RECT inter{};
+        if (::IntersectRect(&inter, &rc, &currSelLocal)) {
+            CopyBufferRect(frozenCopy, backBuffer, inter);
+        }
+    }
+    dirtyRects.push_back(rc);
+}
+
+void RestoreBorderStripsFromBackground(
+    const ImageBuffer& dimmedBg,
+    const ImageBuffer& frozenCopy,
+    ImageBuffer& backBuffer,
+    const RECT& borderOuter,
+    const RECT& currSelLocal,
+    std::vector<RECT>& dirtyRects) {
+    const int w = RectWidth(borderOuter);
+    const int h = RectHeight(borderOuter);
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    if (w <= kBorderStripThicknessPx * 2 || h <= kBorderStripThicknessPx * 2) {
+        RestoreRectFromBackground(dimmedBg, frozenCopy, backBuffer, borderOuter, currSelLocal, dirtyRects);
+        return;
+    }
+
+    const RECT strips[4] = {
+        RECT{borderOuter.left, borderOuter.top, borderOuter.right, borderOuter.top + kBorderStripThicknessPx},
+        RECT{borderOuter.left, borderOuter.bottom - kBorderStripThicknessPx, borderOuter.right, borderOuter.bottom},
+        RECT{
+            borderOuter.left,
+            borderOuter.top + kBorderStripThicknessPx,
+            borderOuter.left + kBorderStripThicknessPx,
+            borderOuter.bottom - kBorderStripThicknessPx},
+        RECT{
+            borderOuter.right - kBorderStripThicknessPx,
+            borderOuter.top + kBorderStripThicknessPx,
+            borderOuter.right,
+            borderOuter.bottom - kBorderStripThicknessPx},
+    };
+    for (const RECT& strip : strips) {
+        RestoreRectFromBackground(dimmedBg, frozenCopy, backBuffer, strip, currSelLocal, dirtyRects);
+    }
+}
+
+void CoalesceDirtyRects(std::vector<RECT>& rects) {
+    rects.erase(
+        std::remove_if(
+            rects.begin(),
+            rects.end(),
+            [](const RECT& rc) noexcept { return RectWidth(rc) <= 0 || RectHeight(rc) <= 0; }),
+        rects.end());
+
+    if (rects.size() <= 1) {
+        return;
+    }
+
+    constexpr int64_t kMergeSlackPixels = 256;
+    bool merged = true;
+    while (merged) {
+        merged = false;
+        for (size_t i = 0; i < rects.size(); ++i) {
+            for (size_t j = i + 1; j < rects.size(); ++j) {
+                const RECT uni{
+                    (std::min)(rects[i].left, rects[j].left),
+                    (std::min)(rects[i].top, rects[j].top),
+                    (std::max)(rects[i].right, rects[j].right),
+                    (std::max)(rects[i].bottom, rects[j].bottom)};
+                const int64_t unionArea = RectArea(uni);
+                const int64_t sumArea = RectArea(rects[i]) + RectArea(rects[j]);
+                if (unionArea <= sumArea + kMergeSlackPixels) {
+                    rects[i] = uni;
+                    rects[j] = rects.back();
+                    rects.pop_back();
+                    merged = true;
+                    break;
+                }
+            }
+            if (merged) {
+                break;
+            }
+        }
+    }
+}
+
+ImageBuffer CreateDimmedBuffer(const ImageBuffer& src) {
+    if (src.Empty()) {
+        return {};
+    }
+
+    const int width = src.Width();
+    const int height = src.Height();
+    ImageBuffer dimmed = ImageBuffer::Create(width, height);
+    if (dimmed.Empty()) {
+        return {};
+    }
+
+    const uint8_t* srcPixels = src.Pixels();
+    uint8_t* dstPixels = dimmed.Pixels();
+    const size_t srcStride = static_cast<size_t>(src.Stride());
+    const size_t dstStride = static_cast<size_t>(dimmed.Stride());
+
+    // ~45% dark overlay => keep ~55% (141 / 256) of source brightness via 32-bit SWAR.
+    for (int y = 0; y < height; ++y) {
+        const auto* __restrict sRow =
+            reinterpret_cast<const uint32_t*>(srcPixels + static_cast<size_t>(y) * srcStride);
+        auto* __restrict dRow =
+            reinterpret_cast<uint32_t*>(dstPixels + static_cast<size_t>(y) * dstStride);
+        for (int x = 0; x < width; ++x) {
+            const uint32_t p = sRow[x];
+            const uint32_t rb = (((p & 0x00FF00FFu) * 141u) >> 8) & 0x00FF00FFu;
+            const uint32_t g = (((p & 0x0000FF00u) >> 8) * 141u) & 0x0000FF00u;
+            dRow[x] = rb | g | 0xFF000000u;
+        }
+    }
+
+    return dimmed;
+}
+
+bool EnsureOverlayClassRegistered(HINSTANCE hInst, WNDPROC wndProc) noexcept {
+    WNDCLASSEXW existing{};
+    existing.cbSize = sizeof(existing);
+    if (::GetClassInfoExW(hInst, kOverlayClassName, &existing)) {
+        return true;
+    }
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = wndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = ::LoadCursorW(nullptr, IDC_CROSS);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = kOverlayClassName;
+
+    if (::RegisterClassExW(&wc) == 0) {
+        return ::GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    }
+    return true;
+}
+
+void DrawSolidOutlinePixels(
+    ImageBuffer& buf,
+    int x,
+    int y,
+    int w,
+    int h,
+    uint32_t bgra) noexcept {
+    if (buf.Empty() || w <= 0 || h <= 0) {
+        return;
+    }
+
+    const int canvasW = buf.Width();
+    const int canvasH = buf.Height();
+    const int stride = buf.Stride();
+    uint8_t* base = buf.Pixels();
+
+    const int left = x;
+    const int top = y;
+    const int right = x + w - 1;
+    const int bottom = y + h - 1;
+
+    const int hStart = (std::max)(0, left);
+    const int hEnd = (std::min)(canvasW - 1, right);
+    if (hEnd >= hStart) {
+        if (top >= 0 && top < canvasH) {
+            auto* row = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(top) * static_cast<size_t>(stride));
+            for (int px = hStart; px <= hEnd; ++px) {
+                row[px] = bgra;
+            }
+        }
+        if (bottom != top && bottom >= 0 && bottom < canvasH) {
+            auto* row = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(bottom) * static_cast<size_t>(stride));
+            for (int px = hStart; px <= hEnd; ++px) {
+                row[px] = bgra;
+            }
+        }
+    }
+
+    const int vStart = (std::max)(0, top + 1);
+    const int vEnd = (std::min)(canvasH - 1, bottom - 1);
+    if (vEnd >= vStart) {
+        if (left >= 0 && left < canvasW) {
+            uint8_t* ptr = base + static_cast<size_t>(vStart) * static_cast<size_t>(stride) + static_cast<size_t>(left) * 4u;
+            for (int py = vStart; py <= vEnd; ++py) {
+                *reinterpret_cast<uint32_t*>(ptr) = bgra;
+                ptr += stride;
+            }
+        }
+        if (right != left && right >= 0 && right < canvasW) {
+            uint8_t* ptr = base + static_cast<size_t>(vStart) * static_cast<size_t>(stride) + static_cast<size_t>(right) * 4u;
+            for (int py = vStart; py <= vEnd; ++py) {
+                *reinterpret_cast<uint32_t*>(ptr) = bgra;
+                ptr += stride;
+            }
+        }
+    }
+}
+
+void DrawSelectionBorderPixels(
+    ImageBuffer& backBuffer,
+    int selX,
+    int selY,
+    int selW,
+    int selH) noexcept {
+    if (backBuffer.Empty() || selW <= 0 || selH <= 0) {
+        return;
+    }
+
+    const int canvasW = backBuffer.Width();
+    const int canvasH = backBuffer.Height();
+    const int stride = backBuffer.Stride();
+    uint8_t* base = backBuffer.Pixels();
+
+    // Subtle 1px outer white highlight (alpha=168) clamped inside the virtual canvas.
+    const int outerLeft = (std::max)(0, selX - 1);
+    const int outerTop = (std::max)(0, selY - 1);
+    const int outerRight = (std::min)(canvasW - 1, selX + selW);
+    const int outerBottom = (std::min)(canvasH - 1, selY + selH);
+    if (outerRight > outerLeft && outerBottom > outerTop) {
+        constexpr uint8_t kHighlightAlpha = 168;
+        uint8_t* topRow = base + static_cast<size_t>(outerTop) * static_cast<size_t>(stride);
+        for (int px = outerLeft; px <= outerRight; ++px) {
+            BlendOverOpaque(topRow + static_cast<size_t>(px) * 4u, 255, 255, 255, kHighlightAlpha);
+        }
+        uint8_t* bottomRow = base + static_cast<size_t>(outerBottom) * static_cast<size_t>(stride);
+        for (int px = outerLeft; px <= outerRight; ++px) {
+            BlendOverOpaque(bottomRow + static_cast<size_t>(px) * 4u, 255, 255, 255, kHighlightAlpha);
+        }
+        for (int py = outerTop + 1; py < outerBottom; ++py) {
+            uint8_t* row = base + static_cast<size_t>(py) * static_cast<size_t>(stride);
+            BlendOverOpaque(row + static_cast<size_t>(outerLeft) * 4u, 255, 255, 255, kHighlightAlpha);
+            BlendOverOpaque(row + static_cast<size_t>(outerRight) * 4u, 255, 255, 255, kHighlightAlpha);
+        }
+    }
+
+    // Crisp 2px accent border along the inside boundary of the selection.
+    const uint32_t accentBgra = ColorRefToBgra(theme::kAccent, 255);
+    DrawSolidOutlinePixels(backBuffer, selX, selY, selW, selH, accentBgra);
+    if (selW >= 4 && selH >= 4) {
+        DrawSolidOutlinePixels(backBuffer, selX + 1, selY + 1, selW - 2, selH - 2, accentBgra);
+    }
+}
+
+void BlitPremultipliedRect(
+    const ImageBuffer& src,
+    ImageBuffer& dst,
+    int dstX,
+    int dstY) noexcept {
+    if (src.Empty() || dst.Empty()) {
+        return;
+    }
+
+    const int clipLeft = (std::max)(0, dstX);
+    const int clipTop = (std::max)(0, dstY);
+    const int clipRight = (std::min)(dst.Width(), dstX + src.Width());
+    const int clipBottom = (std::min)(dst.Height(), dstY + src.Height());
+    if (clipRight <= clipLeft || clipBottom <= clipTop) {
+        return;
+    }
+
+    const int srcStartX = clipLeft - dstX;
+    const int srcStartY = clipTop - dstY;
+    const int copyW = clipRight - clipLeft;
+    const int copyH = clipBottom - clipTop;
+
+    const size_t srcStride = static_cast<size_t>(src.Stride());
+    const size_t dstStride = static_cast<size_t>(dst.Stride());
+
+    for (int row = 0; row < copyH; ++row) {
+        const uint8_t* __restrict sPtr =
+            src.Pixels() + static_cast<size_t>(srcStartY + row) * srcStride + static_cast<size_t>(srcStartX) * 4u;
+        uint8_t* __restrict dPtr =
+            dst.Pixels() + static_cast<size_t>(clipTop + row) * dstStride + static_cast<size_t>(clipLeft) * 4u;
+
+        for (int col = 0; col < copyW; ++col) {
+            const uint8_t sA = sPtr[3];
+            if (sA == 255u) {
+                dPtr[0] = sPtr[0];
+                dPtr[1] = sPtr[1];
+                dPtr[2] = sPtr[2];
+                dPtr[3] = 255u;
+            } else if (sA != 0u) {
+                const uint32_t invA = 255u - sA;
+                dPtr[0] = static_cast<uint8_t>((std::min)(
+                    255u,
+                    static_cast<uint32_t>(sPtr[0]) + (static_cast<uint32_t>(dPtr[0]) * invA + 127u) / 255u));
+                dPtr[1] = static_cast<uint8_t>((std::min)(
+                    255u,
+                    static_cast<uint32_t>(sPtr[1]) + (static_cast<uint32_t>(dPtr[1]) * invA + 127u) / 255u));
+                dPtr[2] = static_cast<uint8_t>((std::min)(
+                    255u,
+                    static_cast<uint32_t>(sPtr[2]) + (static_cast<uint32_t>(dPtr[2]) * invA + 127u) / 255u));
+                dPtr[3] = 255u;
+            }
+            sPtr += 4;
+            dPtr += 4;
+        }
+    }
+}
+
+POINT ComputePillOrigin(
+    int pillW,
+    int pillH,
+    float dpiScale,
+    int selX,
+    int selY,
+    int selH,
+    const RECT& monLocal,
+    const RECT& virtualLocal) noexcept {
+    const int gap = ScaleDip(8, dpiScale);
+    const int boundsLeft = (std::max)(static_cast<int>(virtualLocal.left), static_cast<int>(monLocal.left)) + 4;
+    const int boundsTop = (std::max)(static_cast<int>(virtualLocal.top), static_cast<int>(monLocal.top)) + 4;
+    const int boundsRight = (std::min)(static_cast<int>(virtualLocal.right), static_cast<int>(monLocal.right)) - 4;
+    const int boundsBottom = (std::min)(static_cast<int>(virtualLocal.bottom), static_cast<int>(monLocal.bottom)) - 4;
+
+    int pillX = selX;
+    int pillY = selY - pillH - gap;
+
+    if (pillY < boundsTop) {
+        const int belowY = selY + selH + gap;
+        if (belowY + pillH <= boundsBottom) {
+            pillY = belowY;
+        } else {
+            pillX = selX + gap;
+            pillY = selY + gap;
+        }
+    }
+
+    if (pillX + pillW > boundsRight) {
+        pillX = boundsRight - pillW;
+    }
+    if (pillX < boundsLeft) {
+        pillX = boundsLeft;
+    }
+    if (pillY + pillH > boundsBottom) {
+        pillY = boundsBottom - pillH;
+    }
+    if (pillY < boundsTop) {
+        pillY = boundsTop;
+    }
+
+    return POINT{pillX, pillY};
+}
+
+bool ComputeLoupeOrigin(
+    float dpiScale,
+    POINT cursorLocalPt,
+    const RECT& monLocal,
+    const RECT& virtualLocal,
+    int& outX,
+    int& outY,
+    int& outSize) noexcept {
+    const int loupeSize = ScaleDip(kLoupeDip, dpiScale);
+    const int offset = ScaleDip(kLoupeOffsetDip, dpiScale);
+    const int margin = ScaleDip(kLoupeMarginDip, dpiScale);
+
+    const int boundLeft = (std::max)(static_cast<int>(virtualLocal.left), static_cast<int>(monLocal.left)) + margin;
+    const int boundTop = (std::max)(static_cast<int>(virtualLocal.top), static_cast<int>(monLocal.top)) + margin;
+    const int boundRight = (std::min)(static_cast<int>(virtualLocal.right), static_cast<int>(monLocal.right)) - margin;
+    const int boundBottom = (std::min)(static_cast<int>(virtualLocal.bottom), static_cast<int>(monLocal.bottom)) - margin;
+
+    if (boundRight - boundLeft < loupeSize || boundBottom - boundTop < loupeSize) {
+        return false;
+    }
+
+    int loupeX = cursorLocalPt.x + offset;
+    if (loupeX + loupeSize > boundRight) {
+        loupeX = cursorLocalPt.x - offset - loupeSize;
+    }
+    loupeX = std::clamp(loupeX, boundLeft, boundRight - loupeSize);
+
+    int loupeY = cursorLocalPt.y + offset;
+    if (loupeY + loupeSize > boundBottom) {
+        loupeY = cursorLocalPt.y - offset - loupeSize;
+    }
+    loupeY = std::clamp(loupeY, boundTop, boundBottom - loupeSize);
+
+    outX = loupeX;
+    outY = loupeY;
+    outSize = loupeSize;
+    return true;
+}
+
+}  // namespace
+
+CaptureOverlay::~CaptureOverlay() {
+    onFinish_ = nullptr;
+    if (hwnd_ || active_) {
+        finishing_ = true;
+        active_ = false;
+        mouseDown_ = false;
+        dragging_ = false;
+        if (hwnd_ && ::GetCapture() == hwnd_) {
+            ::ReleaseCapture();
+        }
+        if (hwnd_) {
+            if (timerArmed_) {
+                ::KillTimer(hwnd_, kTimerFramePace);
+                timerArmed_ = false;
+            }
+            HWND hwndToDestroy = hwnd_;
+            hwnd_ = nullptr;
+            ::SetWindowLongPtrW(hwndToDestroy, GWLP_USERDATA, 0);
+            ::DestroyWindow(hwndToDestroy);
+        }
+        CleanupResources();
+        finishing_ = false;
+    } else {
+        CleanupResources();
+    }
+}
+
+bool CaptureOverlay::Start(
+    HINSTANCE hInst,
+    HWND notifyHwnd,
+    const ImageBuffer& frozenScreen,
+    RECT virtualRect,
+    std::vector<WindowSnapRect> windows,
+    std::function<void(CaptureResult)> onFinish) {
+    if (active_ || finishing_) {
+        return false;
+    }
+
+    const int vw = RectWidth(virtualRect);
+    const int vh = RectHeight(virtualRect);
+    if (!hInst || frozenScreen.Empty() || vw <= 0 || vh <= 0) {
+        return false;
+    }
+
+    if (!EnsureOverlayClassRegistered(hInst, &CaptureOverlay::WndProc)) {
+        return false;
+    }
+
+    gdiplusScope_.emplace();
+    frozenCopy_ = frozenScreen.Clone();
+    dimmedBg_ = CreateDimmedBuffer(frozenCopy_);
+    backBuffer_ = ImageBuffer::Create(vw, vh);
+
+    if (frozenCopy_.Empty() || dimmedBg_.Empty() || backBuffer_.Empty()) {
+        CleanupResources();
+        return false;
+    }
+
+    HDC screenDc = ::GetDC(nullptr);
+    backDc_.reset(::CreateCompatibleDC(screenDc));
+    frozenDc_.reset(::CreateCompatibleDC(screenDc));
+    dimmedDc_.reset(::CreateCompatibleDC(screenDc));
+    if (screenDc) {
+        ::ReleaseDC(nullptr, screenDc);
+    }
+    if (!backDc_ || !frozenDc_ || !dimmedDc_) {
+        CleanupResources();
+        return false;
+    }
+
+    oldBackBmp_ = ::SelectObject(backDc_.get(), backBuffer_.Bitmap());
+    oldFrozenBmp_ = ::SelectObject(frozenDc_.get(), frozenCopy_.Bitmap());
+    oldDimmedBmp_ = ::SelectObject(dimmedDc_.get(), dimmedBg_.Bitmap());
+    if (!oldBackBmp_ || oldBackBmp_ == HGDI_ERROR ||
+        !oldFrozenBmp_ || oldFrozenBmp_ == HGDI_ERROR ||
+        !oldDimmedBmp_ || oldDimmedBmp_ == HGDI_ERROR) {
+        if (oldBackBmp_ == HGDI_ERROR) {
+            oldBackBmp_ = nullptr;
+        }
+        if (oldFrozenBmp_ == HGDI_ERROR) {
+            oldFrozenBmp_ = nullptr;
+        }
+        if (oldDimmedBmp_ == HGDI_ERROR) {
+            oldDimmedBmp_ = nullptr;
+        }
+        CleanupResources();
+        return false;
+    }
+
+    // Initialize backBuffer_ once from dimmedBg_ (single contiguous memcpy when widths match).
+    CopyBufferRect(dimmedBg_, backBuffer_, RECT{0, 0, vw, vh});
+
+    LARGE_INTEGER freq{};
+    ::QueryPerformanceFrequency(&freq);
+    qpcFreq_ = freq.QuadPart > 0 ? freq.QuadPart : 10000000LL;
+    lastPresentQpc_ = 0;
+
+    notifyHwnd_ = notifyHwnd;
+    virtualRect_ = virtualRect;
+    windows_ = std::move(windows);
+    onFinish_ = std::move(onFinish);
+    mouseDown_ = false;
+    dragging_ = false;
+    hasPrevFrame_ = false;
+    dirtyPending_ = false;
+    timerArmed_ = false;
+    anchorScreenPt_ = {};
+    hoverRect_ = {};
+    dragRect_ = {};
+    prevSelLocal_ = {};
+    prevBorderOuter_ = {};
+    prevPillLocal_ = {};
+    prevLoupeLocal_ = {};
+
+    POINT initialPt{};
+    if (!::GetCursorPos(&initialPt)) {
+        initialPt.x = virtualRect_.left + vw / 2;
+        initialPt.y = virtualRect_.top + vh / 2;
+    }
+    cursorScreenPt_ = ClampScreenPoint(initialPt);
+    UpdateHoverAt(cursorScreenPt_);
+
+    active_ = true;
+    hwnd_ = ::CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        kOverlayClassName,
+        L"Pellic Capture",
+        WS_POPUP,
+        virtualRect_.left,
+        virtualRect_.top,
+        vw,
+        vh,
+        nullptr,
+        nullptr,
+        hInst,
+        this);
+
+    if (!hwnd_) {
+        active_ = false;
+        onFinish_ = nullptr;
+        CleanupResources();
+        return false;
+    }
+
+    ::SetWindowPos(
+        hwnd_,
+        HWND_TOPMOST,
+        virtualRect_.left,
+        virtualRect_.top,
+        vw,
+        vh,
+        SWP_SHOWWINDOW);
+    ::ShowWindow(hwnd_, SW_SHOW);
+    ::SetForegroundWindow(hwnd_);
+    ::SetFocus(hwnd_);
+    ::UpdateWindow(hwnd_);
+    return true;
+}
+
+void CaptureOverlay::Cancel() {
+    Finish(CaptureResult{false, RECT{}});
+}
+
+bool CaptureOverlay::IsActive() const noexcept {
+    return active_;
+}
+
+HWND CaptureOverlay::Handle() const noexcept {
+    return hwnd_;
+}
+
+LRESULT CALLBACK CaptureOverlay::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    CaptureOverlay* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        self = static_cast<CaptureOverlay*>(cs->lpCreateParams);
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<CaptureOverlay*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (msg == WM_NCDESTROY) {
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    }
+
+    if (self) {
+        return self->HandleMessage(hwnd, msg, wParam, lParam);
+    }
+    return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                ::SetCursor(::LoadCursorW(nullptr, IDC_CROSS));
+                return TRUE;
+            }
+            break;
+
+        case WM_PAINT:
+            OnPaint();
+            return 0;
+
+        case WM_PRINTCLIENT: {
+            if (!hasPrevFrame_ || dirtyPending_) {
+                if (timerArmed_) {
+                    ::KillTimer(hwnd, kTimerFramePace);
+                    timerArmed_ = false;
+                }
+                std::vector<RECT> dummyDirty;
+                ComposeBackBuffer(dummyDirty);
+                LARGE_INTEGER now{};
+                ::QueryPerformanceCounter(&now);
+                lastPresentQpc_ = now.QuadPart;
+                dirtyPending_ = false;
+            }
+            HDC targetDc = reinterpret_cast<HDC>(wParam);
+            if (targetDc && backDc_ && !backBuffer_.Empty()) {
+                ::BitBlt(
+                    targetDc,
+                    0,
+                    0,
+                    backBuffer_.Width(),
+                    backBuffer_.Height(),
+                    backDc_.get(),
+                    0,
+                    0,
+                    SRCCOPY);
+            }
+            return 0;
+        }
+
+        case WM_TIMER:
+            if (wParam == kTimerFramePace) {
+                ::KillTimer(hwnd, kTimerFramePace);
+                timerArmed_ = false;
+                if (dirtyPending_ && active_ && !finishing_) {
+                    ComposeAndPresent();
+                }
+                return 0;
+            }
+            break;
+
+        case WM_MOUSEMOVE: {
+            const POINT screenPt = ClampScreenPoint(ClientToScreenPoint(lParam));
+            cursorScreenPt_ = screenPt;
+            if (mouseDown_) {
+                if (!dragging_) {
+                    const int dx = std::abs(screenPt.x - anchorScreenPt_.x);
+                    const int dy = std::abs(screenPt.y - anchorScreenPt_.y);
+                    if (dx * dx + dy * dy >= kDragThresholdPx * kDragThresholdPx) {
+                        dragging_ = true;
+                    }
+                }
+                if (dragging_) {
+                    UpdateDragRect(screenPt);
+                    RequestFrameUpdate();
+                }
+            } else {
+                const RECT prevHover = hoverRect_;
+                UpdateHoverAt(screenPt);
+                if (!::EqualRect(&prevHover, &hoverRect_)) {
+                    RequestFrameUpdate();
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            const POINT screenPt = ClampScreenPoint(ClientToScreenPoint(lParam));
+            cursorScreenPt_ = screenPt;
+            anchorScreenPt_ = screenPt;
+            mouseDown_ = true;
+            dragging_ = false;
+            dragRect_ = RECT{screenPt.x, screenPt.y, screenPt.x, screenPt.y};
+            ::SetCapture(hwnd);
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            if (!mouseDown_) {
+                return 0;
+            }
+            const POINT screenPt = ClampScreenPoint(ClientToScreenPoint(lParam));
+            cursorScreenPt_ = screenPt;
+            const bool wasDragging = dragging_;
+            if (wasDragging) {
+                UpdateDragRect(screenPt);
+            }
+            mouseDown_ = false;
+            dragging_ = false;
+            if (::GetCapture() == hwnd) {
+                ::ReleaseCapture();
+            }
+
+            const RECT candidate = wasDragging ? dragRect_ : hoverRect_;
+            if (RectWidth(candidate) >= kMinSelectionSizePx &&
+                RectHeight(candidate) >= kMinSelectionSizePx) {
+                Finish(CaptureResult{true, candidate});
+            } else {
+                Cancel();
+            }
+            return 0;
+        }
+
+        case WM_RBUTTONDOWN:
+            Cancel();
+            return 0;
+
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                Cancel();
+                return 0;
+            }
+            if (wParam == VK_RETURN || wParam == VK_SPACE) {
+                POINT pt{};
+                if (!::GetCursorPos(&pt)) {
+                    pt = cursorScreenPt_;
+                }
+                const RECT monitorRect = GetMonitorRectAtPoint(ClampScreenPoint(pt));
+                if (RectWidth(monitorRect) >= kMinSelectionSizePx &&
+                    RectHeight(monitorRect) >= kMinSelectionSizePx) {
+                    Finish(CaptureResult{true, monitorRect});
+                } else {
+                    Cancel();
+                }
+                return 0;
+            }
+            break;
+
+        case WM_CAPTURECHANGED:
+            if (mouseDown_ && !finishing_ && reinterpret_cast<HWND>(lParam) != hwnd) {
+                mouseDown_ = false;
+                dragging_ = false;
+                Cancel();
+                return 0;
+            }
+            break;
+
+        case WM_ACTIVATEAPP:
+            if (wParam == FALSE && active_ && !finishing_) {
+                Cancel();
+                return 0;
+            }
+            break;
+
+        case WM_CLOSE:
+            Cancel();
+            return 0;
+
+        case WM_DESTROY:
+            if (active_ && !finishing_) {
+                if (timerArmed_) {
+                    ::KillTimer(hwnd, kTimerFramePace);
+                    timerArmed_ = false;
+                }
+                hwnd_ = nullptr;
+                Cancel();
+                return 0;
+            }
+            break;
+
+        default:
+            break;
+    }
+
+    return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void CaptureOverlay::OnPaint() {
+    if (dirtyPending_ && hasPrevFrame_) {
+        if (timerArmed_) {
+            ::KillTimer(hwnd_, kTimerFramePace);
+            timerArmed_ = false;
+        }
+        ComposeAndPresent();
+    }
+
+    PAINTSTRUCT ps{};
+    HDC hdc = ::BeginPaint(hwnd_, &ps);
+    if (!hdc || !backDc_ || backBuffer_.Empty()) {
+        ::EndPaint(hwnd_, &ps);
+        return;
+    }
+
+    if (!hasPrevFrame_) {
+        std::vector<RECT> dummyDirty;
+        ComposeBackBuffer(dummyDirty);
+        LARGE_INTEGER now{};
+        ::QueryPerformanceCounter(&now);
+        lastPresentQpc_ = now.QuadPart;
+        dirtyPending_ = false;
+    }
+
+    const int vw = backBuffer_.Width();
+    const int vh = backBuffer_.Height();
+    const int paintX = (std::max)(0, static_cast<int>(ps.rcPaint.left));
+    const int paintY = (std::max)(0, static_cast<int>(ps.rcPaint.top));
+    const int paintR = (std::min)(vw, static_cast<int>(ps.rcPaint.right));
+    const int paintB = (std::min)(vh, static_cast<int>(ps.rcPaint.bottom));
+    if (paintR > paintX && paintB > paintY) {
+        ::BitBlt(
+            hdc,
+            paintX,
+            paintY,
+            paintR - paintX,
+            paintB - paintY,
+            backDc_.get(),
+            paintX,
+            paintY,
+            SRCCOPY);
+    }
+
+    ::EndPaint(hwnd_, &ps);
+}
+
+void CaptureOverlay::RequestFrameUpdate() {
+    if (!hwnd_ || !active_ || finishing_) {
+        return;
+    }
+
+    LARGE_INTEGER now{};
+    ::QueryPerformanceCounter(&now);
+    const double elapsedSec =
+        (lastPresentQpc_ == 0)
+            ? kMinFrameIntervalSec
+            : static_cast<double>(now.QuadPart - lastPresentQpc_) / static_cast<double>(qpcFreq_);
+
+    if (elapsedSec >= kMinFrameIntervalSec) {
+        if (timerArmed_) {
+            ::KillTimer(hwnd_, kTimerFramePace);
+            timerArmed_ = false;
+        }
+        ComposeAndPresent();
+    } else {
+        dirtyPending_ = true;
+        if (!timerArmed_) {
+            ::SetTimer(hwnd_, kTimerFramePace, 4, nullptr);
+            timerArmed_ = true;
+        }
+    }
+}
+
+void CaptureOverlay::ComposeAndPresent() {
+    if (!hwnd_ || !backDc_ || dimmedBg_.Empty() || frozenCopy_.Empty() || backBuffer_.Empty()) {
+        return;
+    }
+
+    std::vector<RECT> dirtyRects;
+    dirtyRects.reserve(24);
+    ComposeBackBuffer(dirtyRects);
+
+    LARGE_INTEGER now{};
+    ::QueryPerformanceCounter(&now);
+    lastPresentQpc_ = now.QuadPart;
+    dirtyPending_ = false;
+
+    if (dirtyRects.empty()) {
+        return;
+    }
+
+    CoalesceDirtyRects(dirtyRects);
+
+    HDC wndDc = ::GetDC(hwnd_);
+    if (!wndDc) {
+        return;
+    }
+
+    for (const RECT& rc : dirtyRects) {
+        const int w = RectWidth(rc);
+        const int h = RectHeight(rc);
+        if (w > 0 && h > 0) {
+            ::BitBlt(wndDc, rc.left, rc.top, w, h, backDc_.get(), rc.left, rc.top, SRCCOPY);
+        }
+    }
+    ::ReleaseDC(hwnd_, wndDc);
+}
+
+bool CaptureOverlay::EnsurePillCache(int selW, int selH, float dpiScale) {
+    if (selW <= 0 || selH <= 0) {
+        return false;
+    }
+    if (!pillCache_.Empty() &&
+        cachedPillW_ == selW &&
+        cachedPillH_ == selH &&
+        std::abs(cachedPillDpi_ - dpiScale) < 1e-4f) {
+        return true;
+    }
+
+    wchar_t text[64]{};
+    ::swprintf_s(text, std::size(text), L"%d \u00D7 %d", selW, selH);
+
+    const float fontPx = static_cast<float>(ScaleDip(12, dpiScale));
+    Gdiplus::FontFamily preferredFamily(theme::ResolvePreferredUiFontName());
+    Gdiplus::FontFamily fallbackFamily(L"Segoe UI");
+    const Gdiplus::FontFamily* activeFamily =
+        preferredFamily.IsAvailable() ? &preferredFamily : &fallbackFamily;
+    Gdiplus::Font font(activeFamily, fontPx, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+    Gdiplus::StringFormat fmt;
+    fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+    Gdiplus::RectF measured{};
+    {
+        Gdiplus::Bitmap measureBmp(1, 1, PixelFormat32bppPARGB);
+        Gdiplus::Graphics measureG(&measureBmp);
+        measureG.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        measureG.MeasureString(text, -1, &font, Gdiplus::PointF(0.0f, 0.0f), &fmt, &measured);
+    }
+
+    const float padX = static_cast<float>(ScaleDip(9, dpiScale));
+    const float padY = static_cast<float>(ScaleDip(4, dpiScale));
+    const int pillW = (std::max)(1, static_cast<int>(std::ceil(measured.Width + padX * 2.0f)));
+    const int pillH = (std::max)(1, static_cast<int>(std::ceil(measured.Height + padY * 2.0f)));
+
+    ImageBuffer cache = ImageBuffer::Create(pillW, pillH);
+    if (cache.Empty()) {
+        return false;
+    }
+
+    {
+        Gdiplus::Bitmap bmp(
+            pillW,
+            pillH,
+            cache.Stride(),
+            PixelFormat32bppPARGB,
+            cache.Pixels());
+        if (bmp.GetLastStatus() != Gdiplus::Ok) {
+            return false;
+        }
+
+        Gdiplus::Graphics graphics(&bmp);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+
+        const Gdiplus::RectF pillRect(
+            0.5f,
+            0.5f,
+            (std::max)(1.0f, static_cast<float>(pillW) - 1.0f),
+            (std::max)(1.0f, static_cast<float>(pillH) - 1.0f));
+        const float radius = static_cast<float>(ScaleDip(theme::kRadiusSmall, dpiScale));
+
+        Gdiplus::GraphicsPath path;
+        theme::AddRoundedRect(path, pillRect, radius);
+
+        Gdiplus::SolidBrush bgBrush(theme::ToGdiplusColor(theme::kBgWindow, 232));
+        graphics.FillPath(&bgBrush, &path);
+
+        Gdiplus::Pen borderPen(theme::ToGdiplusColor(theme::kBorderSubtle, 240), 1.0f);
+        graphics.DrawPath(&borderPen, &path);
+
+        Gdiplus::SolidBrush textBrush(theme::ToGdiplusColor(theme::kTextPrimary, 255));
+        const Gdiplus::RectF textRect(0.0f, 0.0f, static_cast<float>(pillW), static_cast<float>(pillH));
+        graphics.DrawString(text, -1, &font, textRect, &fmt, &textBrush);
+    }
+
+    pillCache_ = std::move(cache);
+    cachedPillW_ = selW;
+    cachedPillH_ = selH;
+    cachedPillDpi_ = dpiScale;
+    return true;
+}
+
+void CaptureOverlay::EnsureLoupeMask(int loupeSize, float radius) {
+    if (!loupeMask_.empty() &&
+        loupeMaskSize_ == loupeSize &&
+        std::abs(loupeMaskRadius_ - radius) < 1e-4f) {
+        return;
+    }
+
+    const int maskSide = loupeSize + kLoupeMaskPadPx * 2;
+    loupeMask_.assign(static_cast<size_t>(maskSide) * static_cast<size_t>(maskSide), LoupeMaskPixel{});
+
+    const float half = static_cast<float>(loupeSize) * 0.5f;
+    const float clampedR = (std::min)(radius, half);
+    const float innerHalfExtent = half - clampedR;
+
+    const float accentR = static_cast<float>(ColorR(theme::kAccent));
+    const float accentG = static_cast<float>(ColorG(theme::kAccent));
+    const float accentB = static_cast<float>(ColorB(theme::kAccent));
+
+    for (int my = 0; my < maskSide; ++my) {
+        const int ly = my - kLoupeMaskPadPx;
+        const float py = static_cast<float>(ly) + 0.5f;
+        const float cy = py - half;
+        const float qy = std::abs(cy) - innerHalfExtent;
+
+        for (int mx = 0; mx < maskSide; ++mx) {
+            const int lx = mx - kLoupeMaskPadPx;
+            const float px = static_cast<float>(lx) + 0.5f;
+            const float cx = px - half;
+            const float qx = std::abs(cx) - innerHalfExtent;
+
+            const float outDist = std::hypot((std::max)(qx, 0.0f), (std::max)(qy, 0.0f));
+            const float inDist = (std::min)((std::max)(qx, qy), 0.0f);
+            const float sdf = outDist + inDist - clampedR;
+
+            const float clipCov = std::clamp(0.5f - sdf, 0.0f, 1.0f);
+            const float outerCov =
+                std::clamp(1.0f - std::abs(sdf - 0.35f) / 0.95f, 0.0f, 1.0f) * (200.0f / 255.0f);
+            const float innerCov =
+                std::clamp(1.0f - std::abs(sdf + 0.6f) / 0.85f, 0.0f, 1.0f) * (240.0f / 255.0f);
+
+            const float outAlpha = innerCov + outerCov * (1.0f - innerCov);
+            LoupeMaskPixel& cell = loupeMask_[static_cast<size_t>(my) * static_cast<size_t>(maskSide) + static_cast<size_t>(mx)];
+            cell.clipAlpha = static_cast<uint8_t>(std::lround(clipCov * 255.0f));
+
+            if (outAlpha > 0.002f) {
+                const float invOutA = 1.0f / outAlpha;
+                const float outerWeight = outerCov * (1.0f - innerCov);
+                cell.frameR = static_cast<uint8_t>(std::clamp(
+                    std::lround((accentR * innerCov + 10.0f * outerWeight) * invOutA), 0L, 255L));
+                cell.frameG = static_cast<uint8_t>(std::clamp(
+                    std::lround((accentG * innerCov + 12.0f * outerWeight) * invOutA), 0L, 255L));
+                cell.frameB = static_cast<uint8_t>(std::clamp(
+                    std::lround((accentB * innerCov + 16.0f * outerWeight) * invOutA), 0L, 255L));
+                cell.frameAlpha = static_cast<uint8_t>(std::clamp(
+                    std::lround(outAlpha * 255.0f), 0L, 255L));
+            }
+        }
+    }
+
+    loupeMaskSize_ = loupeSize;
+    loupeMaskRadius_ = radius;
+}
+
+void CaptureOverlay::ComposeBackBuffer(std::vector<RECT>& outDirtyRects) {
+    const int vw = backBuffer_.Width();
+    const int vh = backBuffer_.Height();
+    const RECT virtualLocal{0, 0, vw, vh};
+
+    const RECT activeScreenRect = dragging_ ? dragRect_ : hoverRect_;
+    const int selX = activeScreenRect.left - virtualRect_.left;
+    const int selY = activeScreenRect.top - virtualRect_.top;
+    const int selW = RectWidth(activeScreenRect);
+    const int selH = RectHeight(activeScreenRect);
+
+    const RECT currSelLocal =
+        (selW > 0 && selH > 0)
+            ? ClampRectToCanvas(RECT{selX, selY, selX + selW, selY + selH}, vw, vh)
+            : RECT{};
+    const RECT currBorderOuter =
+        (selW > 0 && selH > 0)
+            ? ClampRectToCanvas(RECT{selX - 1, selY - 1, selX + selW + 1, selY + selH + 1}, vw, vh)
+            : RECT{};
+
+    const float dpiScale = GetWindowDpiScale(hwnd_);
+    const RECT monScreen = GetMonitorRectAtPoint(cursorScreenPt_);
+    const RECT monLocal{
+        monScreen.left - virtualRect_.left,
+        monScreen.top - virtualRect_.top,
+        monScreen.right - virtualRect_.left,
+        monScreen.bottom - virtualRect_.top};
+
+    POINT pillOrigin{};
+    RECT currPillLocal{};
+    bool hasPill = false;
+    if (selW > 0 && selH > 0 && EnsurePillCache(selW, selH, dpiScale)) {
+        pillOrigin = ComputePillOrigin(
+            pillCache_.Width(),
+            pillCache_.Height(),
+            dpiScale,
+            selX,
+            selY,
+            selH,
+            monLocal,
+            virtualLocal);
+        currPillLocal = ClampRectToCanvas(
+            RECT{
+                pillOrigin.x,
+                pillOrigin.y,
+                pillOrigin.x + pillCache_.Width(),
+                pillOrigin.y + pillCache_.Height()},
+            vw,
+            vh);
+        hasPill = RectWidth(currPillLocal) > 0 && RectHeight(currPillLocal) > 0;
+    }
+
+    int loupeX = 0;
+    int loupeY = 0;
+    int loupeSize = 0;
+    RECT currLoupeLocal{};
+    bool hasLoupe = false;
+    const POINT cursorLocal{
+        cursorScreenPt_.x - virtualRect_.left,
+        cursorScreenPt_.y - virtualRect_.top};
+    if (dragging_ && ComputeLoupeOrigin(dpiScale, cursorLocal, monLocal, virtualLocal, loupeX, loupeY, loupeSize)) {
+        currLoupeLocal = ClampRectToCanvas(
+            RECT{
+                loupeX - kLoupeMaskPadPx,
+                loupeY - kLoupeMaskPadPx,
+                loupeX + loupeSize + kLoupeMaskPadPx,
+                loupeY + loupeSize + kLoupeMaskPadPx},
+            vw,
+            vh);
+        hasLoupe = RectWidth(currLoupeLocal) > 0 && RectHeight(currLoupeLocal) > 0;
+    }
+
+    if (hasPrevFrame_ &&
+        !dragging_ &&
+        ::EqualRect(&currSelLocal, &prevSelLocal_) &&
+        ::EqualRect(&currBorderOuter, &prevBorderOuter_) &&
+        ::EqualRect(&currPillLocal, &prevPillLocal_) &&
+        ::EqualRect(&currLoupeLocal, &prevLoupeLocal_)) {
+        return;
+    }
+
+    if (!hasPrevFrame_) {
+        // backBuffer_ was initialized from dimmedBg_ in Start(); apply initial bright cutout.
+        if (RectWidth(currSelLocal) > 0 && RectHeight(currSelLocal) > 0) {
+            CopyBufferRect(frozenCopy_, backBuffer_, currSelLocal);
+        }
+        outDirtyRects.push_back(virtualLocal);
+    } else {
+        // Step A: Restore previously-drawn HUD overlays (pill, loupe, 3px border strips).
+        RestoreRectFromBackground(dimmedBg_, frozenCopy_, backBuffer_, prevPillLocal_, currSelLocal, outDirtyRects);
+        RestoreRectFromBackground(dimmedBg_, frozenCopy_, backBuffer_, prevLoupeLocal_, currSelLocal, outDirtyRects);
+        RestoreBorderStripsFromBackground(
+            dimmedBg_,
+            frozenCopy_,
+            backBuffer_,
+            prevBorderOuter_,
+            currSelLocal,
+            outDirtyRects);
+
+        // Step B: Update only the brightness delta between prevSelLocal_ and currSelLocal.
+        if (!::EqualRect(&currSelLocal, &prevSelLocal_)) {
+            std::vector<RECT> brightStrips;
+            brightStrips.reserve(4);
+            SubtractRectStrips(currSelLocal, prevSelLocal_, brightStrips);
+            for (const RECT& strip : brightStrips) {
+                CopyBufferRect(frozenCopy_, backBuffer_, strip);
+                outDirtyRects.push_back(strip);
+            }
+
+            std::vector<RECT> dimStrips;
+            dimStrips.reserve(4);
+            SubtractRectStrips(prevSelLocal_, currSelLocal, dimStrips);
+            for (const RECT& strip : dimStrips) {
+                CopyBufferRect(dimmedBg_, backBuffer_, strip);
+                outDirtyRects.push_back(strip);
+            }
+        }
+    }
+
+    // Step C: Direct pixel rendering of selection border, cached size pill, and magnifier loupe.
+    if (selW > 0 && selH > 0) {
+        DrawSelectionBorderPixels(backBuffer_, selX, selY, selW, selH);
+        if (hasPrevFrame_) {
+            AddBorderStrips(currBorderOuter, outDirtyRects);
+        }
+
+        if (hasPill) {
+            BlitPremultipliedRect(pillCache_, backBuffer_, pillOrigin.x, pillOrigin.y);
+            if (hasPrevFrame_) {
+                outDirtyRects.push_back(currPillLocal);
+            }
+        }
+    }
+
+    if (hasLoupe) {
+        const float loupeRadius = static_cast<float>(ScaleDip(theme::kRadiusLarge, dpiScale));
+        EnsureLoupeMask(loupeSize, loupeRadius);
+
+        const int maskStride = loupeSize + kLoupeMaskPadPx * 2;
+        const int halfSrc = kLoupeSourceSidePx / 2;
+        const int cx = loupeSize / 2;
+        const int cy = loupeSize / 2;
+
+        const uint8_t bgR = ColorR(theme::kBgWindow);
+        const uint8_t bgG = ColorG(theme::kBgWindow);
+        const uint8_t bgB = ColorB(theme::kBgWindow);
+        const uint8_t accentHoverR = ColorR(theme::kAccentHover);
+        const uint8_t accentHoverG = ColorG(theme::kAccentHover);
+        const uint8_t accentHoverB = ColorB(theme::kAccentHover);
+
+        const int frozenW = frozenCopy_.Width();
+        const int frozenH = frozenCopy_.Height();
+        const size_t frozenStride = static_cast<size_t>(frozenCopy_.Stride());
+        const uint8_t* frozenPixels = frozenCopy_.Pixels();
+
+        const size_t backStride = static_cast<size_t>(backBuffer_.Stride());
+        uint8_t* backPixels = backBuffer_.Pixels();
+
+        const int lyBegin = (std::max)(-kLoupeMaskPadPx, -loupeY);
+        const int lyEnd = (std::min)(loupeSize + kLoupeMaskPadPx, vh - loupeY);
+        const int lxBegin = (std::max)(-kLoupeMaskPadPx, -loupeX);
+        const int lxEnd = (std::min)(loupeSize + kLoupeMaskPadPx, vw - loupeX);
+
+        for (int ly = lyBegin; ly < lyEnd; ++ly) {
+            const int dstY = loupeY + ly;
+            uint8_t* __restrict dRow = backPixels + static_cast<size_t>(dstY) * backStride;
+            const int my = ly + kLoupeMaskPadPx;
+            const LoupeMaskPixel* __restrict maskRow =
+                loupeMask_.data() + static_cast<size_t>(my) * static_cast<size_t>(maskStride);
+
+            const bool insideY = (ly >= 0 && ly < loupeSize);
+            const int sy = insideY ? (cursorLocal.y - halfSrc + (ly * kLoupeSourceSidePx) / loupeSize) : -1;
+            const bool validSrcY = insideY && (sy >= 0 && sy < frozenH);
+            const uint8_t* __restrict sRow =
+                validSrcY ? (frozenPixels + static_cast<size_t>(sy) * frozenStride) : nullptr;
+            const bool crossDarkY = insideY && (std::abs(ly - cy) <= 1);
+            const bool crossAccentY = insideY && (ly == cy);
+
+            for (int lx = lxBegin; lx < lxEnd; ++lx) {
+                const LoupeMaskPixel& mask = maskRow[lx + kLoupeMaskPadPx];
+                if (mask.clipAlpha == 0 && mask.frameAlpha == 0) {
+                    continue;
+                }
+
+                const int dstX = loupeX + lx;
+                uint8_t* dPx = dRow + static_cast<size_t>(dstX) * 4u;
+
+                if (mask.clipAlpha > 0) {
+                    uint8_t r = bgR;
+                    uint8_t g = bgG;
+                    uint8_t b = bgB;
+
+                    if (lx >= 0 && lx < loupeSize && sRow) {
+                        const int sx = cursorLocal.x - halfSrc + (lx * kLoupeSourceSidePx) / loupeSize;
+                        if (sx >= 0 && sx < frozenW) {
+                            const uint8_t* sPx = sRow + static_cast<size_t>(sx) * 4u;
+                            b = sPx[0];
+                            g = sPx[1];
+                            r = sPx[2];
+                        }
+                    }
+
+                    if (lx >= 0 && lx < loupeSize && insideY) {
+                        if (crossDarkY || std::abs(lx - cx) <= 1) {
+                            BlendChannelOverOpaque(r, g, b, 15, 23, 42, 150);
+                        }
+                        if (crossAccentY || lx == cx) {
+                            BlendChannelOverOpaque(r, g, b, accentHoverR, accentHoverG, accentHoverB, 235);
+                        }
+                    }
+
+                    BlendOverOpaque(dPx, r, g, b, mask.clipAlpha);
+                }
+
+                if (mask.frameAlpha > 0) {
+                    BlendOverOpaque(dPx, mask.frameR, mask.frameG, mask.frameB, mask.frameAlpha);
+                }
+            }
+        }
+
+        if (hasPrevFrame_) {
+            outDirtyRects.push_back(currLoupeLocal);
+        }
+    }
+
+    hasPrevFrame_ = true;
+    prevSelLocal_ = currSelLocal;
+    prevBorderOuter_ = currBorderOuter;
+    prevPillLocal_ = currPillLocal;
+    prevLoupeLocal_ = currLoupeLocal;
+}
+
+void CaptureOverlay::Finish(CaptureResult result) {
+    if (finishing_ || !active_) {
+        return;
+    }
+
+    finishing_ = true;
+    active_ = false;
+    mouseDown_ = false;
+    dragging_ = false;
+
+    if (hwnd_ && ::GetCapture() == hwnd_) {
+        ::ReleaseCapture();
+    }
+
+    auto callback = std::move(onFinish_);
+    onFinish_ = nullptr;
+
+    if (hwnd_) {
+        if (timerArmed_) {
+            ::KillTimer(hwnd_, kTimerFramePace);
+            timerArmed_ = false;
+        }
+        HWND hwndToDestroy = hwnd_;
+        hwnd_ = nullptr;
+        ::SetWindowLongPtrW(hwndToDestroy, GWLP_USERDATA, 0);
+        ::DestroyWindow(hwndToDestroy);
+    }
+
+    CleanupResources();
+    finishing_ = false;
+
+    if (callback) {
+        callback(result);
+    }
+}
+
+void CaptureOverlay::CleanupResources() noexcept {
+    if (hwnd_ && timerArmed_) {
+        ::KillTimer(hwnd_, kTimerFramePace);
+    }
+    timerArmed_ = false;
+    dirtyPending_ = false;
+
+    if (backDc_) {
+        if (oldBackBmp_) {
+            ::SelectObject(backDc_.get(), oldBackBmp_);
+            oldBackBmp_ = nullptr;
+        }
+        backDc_.reset();
+    }
+    if (frozenDc_) {
+        if (oldFrozenBmp_) {
+            ::SelectObject(frozenDc_.get(), oldFrozenBmp_);
+            oldFrozenBmp_ = nullptr;
+        }
+        frozenDc_.reset();
+    }
+    if (dimmedDc_) {
+        if (oldDimmedBmp_) {
+            ::SelectObject(dimmedDc_.get(), oldDimmedBmp_);
+            oldDimmedBmp_ = nullptr;
+        }
+        dimmedDc_.reset();
+    }
+
+    pillCache_.Reset();
+    cachedPillW_ = 0;
+    cachedPillH_ = 0;
+    cachedPillDpi_ = 0.0f;
+
+    loupeMask_.clear();
+    loupeMask_.shrink_to_fit();
+    loupeMaskSize_ = 0;
+    loupeMaskRadius_ = 0.0f;
+
+    hasPrevFrame_ = false;
+    prevSelLocal_ = {};
+    prevBorderOuter_ = {};
+    prevPillLocal_ = {};
+    prevLoupeLocal_ = {};
+    qpcFreq_ = 0;
+    lastPresentQpc_ = 0;
+
+    frozenCopy_.Reset();
+    dimmedBg_.Reset();
+    backBuffer_.Reset();
+    windows_.clear();
+    windows_.shrink_to_fit();
+    notifyHwnd_ = nullptr;
+    gdiplusScope_.reset();
+}
+
+void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
+    RECT candidate{};
+    if (FindWindowAtPoint(windows_, screenPt, candidate)) {
+        const RECT clamped = ClampToVirtualRect(candidate);
+        if (RectWidth(clamped) >= kMinSelectionSizePx &&
+            RectHeight(clamped) >= kMinSelectionSizePx) {
+            hoverRect_ = clamped;
+            return;
+        }
+    }
+    hoverRect_ = GetMonitorRectAtPoint(screenPt);
+}
+
+void CaptureOverlay::UpdateDragRect(POINT screenPt) {
+    const POINT clamped = ClampScreenPoint(screenPt);
+    dragRect_.left = (std::min)(anchorScreenPt_.x, clamped.x);
+    dragRect_.top = (std::min)(anchorScreenPt_.y, clamped.y);
+    dragRect_.right = (std::max)(anchorScreenPt_.x, clamped.x);
+    dragRect_.bottom = (std::max)(anchorScreenPt_.y, clamped.y);
+}
+
+RECT CaptureOverlay::ClampToVirtualRect(const RECT& rc) const noexcept {
+    RECT out{};
+    if (!::IntersectRect(&out, &rc, &virtualRect_)) {
+        return RECT{};
+    }
+    return out;
+}
+
+RECT CaptureOverlay::GetMonitorRectAtPoint(POINT screenPt) const noexcept {
+    HMONITOR hMon = ::MonitorFromPoint(screenPt, MONITOR_DEFAULTTONEAREST);
+    if (hMon) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (::GetMonitorInfoW(hMon, &mi)) {
+            const RECT clamped = ClampToVirtualRect(mi.rcMonitor);
+            if (RectWidth(clamped) > 0 && RectHeight(clamped) > 0) {
+                return clamped;
+            }
+        }
+    }
+    return virtualRect_;
+}
+
+POINT CaptureOverlay::ClientToScreenPoint(LPARAM lParam) const noexcept {
+    return POINT{
+        virtualRect_.left + GET_X_LPARAM(lParam),
+        virtualRect_.top + GET_Y_LPARAM(lParam)};
+}
+
+POINT CaptureOverlay::ClampScreenPoint(POINT pt) const noexcept {
+    return POINT{
+        std::clamp(pt.x, virtualRect_.left, virtualRect_.right),
+        std::clamp(pt.y, virtualRect_.top, virtualRect_.bottom)};
+}
+
+}  // namespace pellic

@@ -1,0 +1,185 @@
+# Pellic Architecture & Contracts
+
+## 1. Design Goals
+
+- **Fast capture → gallery → quick-edit workflow**, simple, modern, and ultra-lightweight.
+- **Idle Resident RAM < 10 MB** (average Working Set and Private Working Set while idle in tray).
+- **Hardware portability**: Standard x64 MSVC build (no AVX2/vendor-specific CPU requirements); pure Win32 + on-demand GDI+ / 32bpp DIB + DWM (no Direct3D / Vulkan / OpenGL / WebView2 / GPU UMD loading). Works identically on Ryzen/Intel CPUs and GeForce/Radeon/Intel GPUs.
+- **Modern Windows 11 UI**: Dark neutral palette, crisp antialiasing, rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE`), Per-Monitor DPI v2 aware, minimal text (let layout, icons, and actions speak).
+
+## 2. Memory Lifecycle (Idle < 10 MB Strategy)
+
+When Pellic is idle in the system tray:
+1. Only the hidden message-only/coordinator HWND, tray icon (`Shell_NotifyIconW`), single-instance mutex, and low-level keyboard hook (`WH_KEYBOARD_LL`) exist.
+2. **No UI windows exist**: `CaptureOverlay`, `GalleryWindow`, and `EditorWindow` destroy their HWNDs and release all `HBITMAP` / pixel buffers / cached thumbnails as soon as they close or auto-hide. The gallery's thumbnail worker thread is joined at the same point, so no decoder thread survives a hide.
+3. **On-demand GDI+**: `GdiplusScope` reference-counts GDI+ initialization. When the last active consumer (`CaptureOverlay`, `GalleryWindow`, `EditorWindow`, or image save/load) releases its scope, `GdiplusShutdown` runs. Thumbnails decode through WIC (`windowscodecs`), which decodes at a reduced JPEG DCT scale and never loads GPU/DirectX drivers.
+4. **Idle trim**: After transitioning back to idle (all windows closed and GDI+ shut down), call `TrimIdleMemory()` (`SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1)` plus heap compaction via `HeapCompact(GetProcessHeap(), 0)`).
+
+## 3. Core Flows
+
+### 3.1 Capture Flow (`PrintScreen`)
+1. `WH_KEYBOARD_LL` intercepts un-modified `VK_SNAPSHOT` key-down (consumes the key so Windows Snipping Tool does not steal it) and posts `WM_APP_START_CAPTURE` to the coordinator window.
+2. Immediately on capture start (before showing any overlay):
+   - Snapshot the entire virtual desktop (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`, `SM_CXVIRTUALSCREEN`, `SM_CYVIRTUALSCREEN`) into an `ImageBuffer` (32bpp top-down BGRA DIB) using `BitBlt(..., SRCCOPY | CAPTUREBLT)`.
+   - Snapshot all visible top-level windows in Z-order via `CaptureWindowRects()` using `DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS)` while excluding cloaked (`DWMWA_CLOAKED`), invisible, minimized, empty, and Pellic's own windows.
+3. Show `CaptureOverlay` spanning the full virtual desktop (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW`, borderless) displaying the frozen screenshot so the underlying desktop cannot move or react during selection.
+4. Selection interaction:
+   - Hover (before drag): highlight the topmost window under cursor (bright inside, dimmed outside, accent border, concise `W × H` size pill). Single click captures that window immediately.
+   - Drag (move >= 4px): free-form rectangular selection with live `W × H` pill and corner magnifier loupe. Release captures the rectangle.
+   - `Enter` / `Space`: capture the monitor under the cursor.
+   - `Esc` / Right-click: cancel capture cleanly.
+5. On capture completion:
+   - Crop `ImageBuffer` to the selected rect (clamped to virtual desktop bounds).
+   - Destroy `CaptureOverlay` and free the full-screen `ImageBuffer` immediately.
+   - Save JPEG (quality 92) to `%USERPROFILE%\Pictures\Pellic\Pellic_YYYYMMDD_HHMMSS.jpg` (collision-safe `_01`, `_02` suffix).
+   - Copy cropped image to clipboard as `CF_DIB` (standard 24bpp or 32bpp `BI_RGB` DIB compatible with browsers, Discord, Slack, Office, Paint).
+   - Show / refresh `GalleryWindow` docked at the bottom-right work area of the active/primary monitor with auto-hide timer (default 7 seconds, paused while hovering, focused, dragging, or pinned).
+
+### 3.2 Gallery Window (Bottom-Right Workspace)
+- Frameless modern dark popup (`360 x 500` DIPs, rounded corners via DWM, drop shadow).
+- Minimal header bar: compact title `Pellic` + icon buttons (New Capture, Open Folder, Pin toggle, Close). No explanatory subtitles or status clutter.
+- Scrollable 2-column thumbnail card grid of images in `Pictures\Pellic` sorted newest first (`.jpg`, `.jpeg`, `.png`).
+- Async thumbnail loading (only decode thumbnails for visible + small buffer items; cap thumbnail dimensions to ~160px wide to keep RAM tiny).
+  - `RenderToBackBuffer` never decodes: it draws card frames/placeholders and queues missing thumbnails.
+  - One `ThumbnailWorker` background thread loads cards visible-first, then the prefetch buffer; each card reads the disk cache, else decodes with WIC and writes the cache entry.
+  - Results come back as `WM_APP + 20` with a per-instance generation tag, are applied on the UI thread, and repaint only that card. The worker never touches `GalleryWindow::Impl`.
+  - `HideAndRelease` joins the worker and drains queued payloads, so no thread and no thumbnail bitmaps survive a hide.
+  - The back buffer is rendered before `ShowWindow`, so the first visible frame is already complete.
+- Selection & interaction:
+  - Single click: select single item.
+  - `Ctrl + Click`: toggle multi-selection.
+  - `Shift + Click`: range selection.
+  - **OLE Drag & Drop**: dragging any selected item (or multiple selected items) initiates `DoDragDrop` with a `CF_HDROP` `IDataObject` containing full paths of all selected files, enabling drop into Explorer, browsers, Discord, Slack, Office, Photoshop, etc. Auto-hide timer stays paused during drag.
+  - **Double-click**: opens `EditorWindow` for that image.
+  - `Ctrl+C`: copy primary selected image to clipboard.
+  - `Delete`: move selected file(s) to Recycle Bin (`SHFileOperationW` / `IFileOperation` with `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT`) and refresh list.
+  - Right-click context menu: Edit, Copy Image, Open in Explorer, Delete.
+- Auto-hide: hides after 7s of inactivity (mouse outside, not dragging, not pinned, context menu closed), destroying its HWND and thumbnail buffers so RAM returns to idle < 10 MB.
+
+### 3.3 Simple Image Editor (`EditorWindow`)
+- Opens on double-click of a gallery item (or context menu "Edit").
+- Modern dark window (`960 x 680` DIPs default, resizable, centered on monitor).
+- Minimal top toolbar (icon + tooltip, clean active states):
+  - Tools: **Crop**, **Rectangle**, **Ellipse**, **Mosaic**
+  - Style controls (shown cleanly in toolbar): **Fill / Outline** toggle (for Rect & Ellipse), **Color swatches** (Red `#EF4444`, Amber `#F59E0B`, Green `#22C55E`, Blue `#3B82F6`, White `#F8FAFC`, Black `#0F172A`), **Size/Strength** (S / M / L — stroke width for outline, block size for mosaic).
+  - History: **Undo** (`Ctrl+Z`), **Redo** (`Ctrl+Y`).
+  - Save actions (right side of toolbar): **上書き保存** (`Ctrl+S`), **コピー保存** (`Ctrl+Shift+S`).
+- Non-destructive annotation stack on top of the loaded `ImageBuffer`:
+  - `RectAnnotation` (bounds, color, strokeWidth, filled)
+  - `EllipseAnnotation` (bounds, color, strokeWidth, filled)
+  - `MosaicAnnotation` (bounds, blockSize)
+  - `Crop` applies to the working canvas and is pushable onto the undo stack (store full snapshot or compact action for undo/redo so Crop + Draw + Mosaic all undo/redo cleanly!).
+- `Shift` while dragging Rectangle or Ellipse constrains to square / circle.
+- In Crop mode: drag to define crop rect (or drag corner/edge handles), press `Enter` or click inline Apply button to commit crop, `Esc` to cancel.
+- Save behavior:
+  - **Overwrite Save** (`上書き保存`): renders final composited image, overwrites original JPEG (quality 92), copies to clipboard, notifies gallery to refresh thumbnail, shows brief subtle confirmation feedback.
+  - **Save Copy** (`コピー保存`): renders final composited image, saves as new collision-safe JPEG in `Pictures\Pellic` (e.g. `Pellic_YYYYMMDD_HHMMSS_edit.jpg`), copies to clipboard, notifies gallery to insert/refresh, updates current editor path or keeps clear feedback.
+- Closing `EditorWindow` releases all bitmaps and undo buffers immediately and triggers idle trim if gallery is also hidden.
+
+## 4. Module Interfaces
+
+### `src/util/win_utils.h`
+- RAII wrappers: `UniqueHBitmap`, `UniqueHDC`, `UniqueHRgn`, `UniqueHIcon`, `UniqueHBrush`, `UniqueHFont`.
+- `Utf8ToWide`, `WideToUtf8`.
+- `EnableDarkRoundedWindow(HWND hwnd)` (`DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`, `DWMWA_BORDER_COLOR`).
+- `GetWindowDpiScale(HWND hwnd)` and `ScaleDip(int dip, float scale)`.
+
+### `src/core/gdiplus_scope.h`
+- `class GdiplusScope`: RAII ref-counted `GdiplusStartup` / `GdiplusShutdown`. Thread-safe (UI thread primary, mutex guarded).
+
+### `src/core/memory_trim.h`
+- `void TrimIdleMemory();`
+- `struct MemoryStats { size_t workingSetBytes; size_t privateBytes; };`
+- `MemoryStats QueryProcessMemoryStats();`
+
+### `src/core/image_buffer.h`
+- `class ImageBuffer`: owns a 32bpp top-down BGRA `HBITMAP` (`CreateDIBSection`) + raw `uint8_t* pixels_` + `width_`, `height_`, `stride_`.
+- Move-only, clean `Reset()`.
+- Static/member methods:
+  - `static ImageBuffer Create(int width, int height);`
+  - `static ImageBuffer CaptureVirtualScreen(RECT& outVirtualRect);`
+  - `static ImageBuffer LoadFromFile(const std::wstring& path);`
+  - `static ImageBuffer LoadThumbnail(const std::wstring& path, int maxWidth, int maxHeight);` (aspect-fit, never upscales, empty on failure; decodes at a reduced JPEG DCT scale via WIC and falls back to GDI+ when WIC cannot decode)
+  - `bool SaveAsJpeg(const std::wstring& path, int quality = 92) const;`
+  - `ImageBuffer Crop(const RECT& localRect) const;`
+  - `void ApplyMosaic(const RECT& localRect, int blockSize);`
+  - `bool CopyToClipboard(HWND owner = nullptr) const;`
+  - `HBITMAP Bitmap() const`, `uint8_t* Pixels()`, `const uint8_t* Pixels() const`, `int Width() const`, `int Height() const`, `int Stride() const`, `bool Empty() const`.
+
+### `src/core/thumbnail_cache.h`
+- `std::wstring GetThumbnailCacheDir();` — `%LOCALAPPDATA%\Pellic\thumbs`; follows an active storage-dir override, and supports `SetThumbnailCacheDirOverrideForTest(const std::wstring&)`.
+- `std::wstring GetThumbnailCacheFilePath(path, modifiedTime, fileSize, maxWidth, maxHeight);` — filename is `<hash(path)>-<hash(key)>.bin`, so a changed source or target size misses automatically.
+- `ImageBuffer LoadCachedThumbnail(...)` / `bool StoreCachedThumbnail(...)` — tiny header (magic, width, height, stride, byte count) followed by raw BGRA rows; atomic temp-file + rename write, corrupt/truncated entries are ignored.
+- `void RemoveCachedThumbnailsForSource(const std::wstring& sourcePath);` (called when a capture is deleted), `void PruneThumbnailCache(size_t maxFiles = 500);` (oldest first, throttled; called when the loader goes idle).
+
+### `src/core/storage.h`
+- `struct CaptureItem { std::wstring path; std::wstring fileName; uint64_t modifiedTime; uint64_t fileSize; };`
+- `std::wstring GetPicturesPellicDir();` (creates directory if missing; supports test override via `SetStorageDirOverrideForTest(const std::wstring&)`).
+- `bool IsStorageDirOverridden();` (per-profile state such as the thumbnail cache follows the override).
+- `std::wstring GenerateNewCapturePath(const std::wstring& suffix = L"");`
+- `std::vector<CaptureItem> ListCaptures();` (newest first; lists every supported image so captures saved under the previous product name keep showing up).
+- `bool MoveFilesToRecycleBin(const std::vector<std::wstring>& paths);`
+- `void OpenFolderInExplorer(const std::wstring& dir, const std::wstring& selectFile = L"");`
+- `const wchar_t* PicturesFolderName();` (capture folder name, reused by the legacy-name migration).
+
+### `src/core/migration.h`
+- `struct MigrationPaths { picturesParentDir; localAppDataDir; runSubKey; exePath; migrateScheduledTask; };` — every location is injected, so tests never touch the real profile or the real Run key.
+- `struct MigrationOps { moveDirectory; copyFile; };` — replaceable operations, so a failing rename is testable.
+- `struct MigrationResult { picturesRenamed; legacyPicturesLeftInPlace; settingsCopied; legacyAutostartRemoved; autostartRewritten; };`
+- `MigrationResult MigrateLegacyProfile(const MigrationPaths&, bool launchAtStartup, bool elevated, const MigrationOps& = {});`
+- `MigrationResult MigrateLegacyProfileAtStartup();` — production entry point, called from `PellicApp::Run` before any path resolves; does nothing while `IsStorageDirOverridden()` or `IsSettingsPathOverridden()` is true.
+
+### `src/core/window_snap.h`
+- `struct WindowSnapRect { HWND hwnd; RECT rect; };`
+- `std::vector<WindowSnapRect> CaptureVisibleWindowRects(HWND excludeOwner = nullptr);`
+- `bool FindWindowAtPoint(const std::vector<WindowSnapRect>& rects, POINT pt, RECT& outRect);`
+
+### `src/ui/theme.h`
+- Centralized dark color palette, corner radii, spacing constants, GDI+ color/rect/rounded-rect path helpers.
+
+### `src/ui/ole_drag_drop.h`
+- `HRESULT CreateFileDropDataObject(const std::vector<std::wstring>& filePaths, IDataObject** outDataObject);`
+- `HRESULT StartFileDragDrop(const std::vector<std::wstring>& filePaths, DWORD* outEffect = nullptr);`
+
+### `src/ui/capture_overlay.h`
+- `struct CaptureResult { bool accepted = false; RECT screenRect{}; };`
+- `class CaptureOverlay`:
+  - `bool Start(HINSTANCE hInst, HWND notifyHwnd, const ImageBuffer& frozenScreen, RECT virtualRect, std::vector<WindowSnapRect> windows, std::function<void(CaptureResult)> onFinish);`
+  - `void Cancel();`
+  - `bool IsActive() const;`
+
+### `src/ui/gallery_window.h`
+- `struct GalleryCallbacks { std::function<void()> onRequestCapture; std::function<void(const std::wstring&)> onOpenEditor; std::function<void()> onHidden; };`
+- `class GalleryWindow`:
+  - `bool Show(HINSTANCE hInst, HWND ownerHwnd, const GalleryCallbacks& callbacks, bool startAutoHideTimer, const std::wstring& highlightPath = L"");`
+  - `void Refresh(const std::wstring& highlightPath = L"");`
+  - `void HideAndRelease();`
+  - `bool IsVisible() const;`
+  - `HWND Handle() const;`
+
+### `src/ui/editor_window.h`
+- `struct EditorCallbacks { std::function<void(const std::wstring& savedPath, bool isCopy)> onSaved; std::function<void()> onClosed; };`
+- `class EditorWindow`:
+  - `bool Open(HINSTANCE hInst, HWND ownerHwnd, const std::wstring& imagePath, const EditorCallbacks& callbacks);`
+  - `void CloseAndRelease();`
+  - `bool IsOpen() const;`
+  - `HWND Handle() const;`
+
+## 5. IPC / Automation Hooks (for Headless/Automated Verification)
+
+The coordinator window registers a unique window class `Pellic_Coordinator_Wnd` and handles custom `WM_APP` messages:
+- `WM_APP + 1`: Start interactive capture
+- `WM_APP + 2`: Show gallery window
+- `WM_APP + 3`: Hide gallery window
+- `WM_APP + 4`: Trigger instant test capture of a specified rect (used only when launched with `--enable-test-ipc` for automated E2E / RAM verification)
+- `WM_APP + 5`: Exit cleanly
+
+## 6. Legacy Name Migration (`src/core/migration.*`)
+
+`PellicApp::Run` calls `MigrateLegacyProfileAtStartup()` once, after the `--storage-dir` / `--settings-path` overrides are applied and before any path or setting is read. While either override is active (tests, RAM benchmark) the migration returns immediately, so scratch profiles are never mixed with the real one.
+
+- **Capture folder**: `Pictures\<previous name>` is renamed to `Pictures\Pellic` with `MoveFileExW(from, to, 0)`. The missing `MOVEFILE_COPY_ALLOWED` keeps this a same-volume rename instead of a copy-then-delete. An existing `Pellic` folder wins (the legacy folder is left untouched rather than merged), and a failed rename also leaves the legacy folder as it was. Nothing is ever deleted.
+- **Settings**: `%LOCALAPPDATA%\<previous name>\settings.ini` is copied to `%LOCALAPPDATA%\Pellic\settings.ini` only when the destination is missing. The thumbnail cache is not migrated (it rebuilds from the captures) and the legacy profile folder stays in place, so a rollback loses nothing.
+- **Autostart**: the legacy HKCU Run value is deleted, a legacy elevated Task Scheduler entry is removed (detected first through its `%SystemRoot%\System32\Tasks` file, so the app does not spawn `schtasks.exe` when no legacy task exists), and the current registration is written back — Run value or `Pellic_AutoStart` task, matching `AppSettings::captureElevatedApps` — only when the migrated settings still enable autostart.
+- `MigrateLegacyProfile()` takes injected directories, an injected HKCU subkey, and replaceable move/copy operations. `pellic_tests` covers the rename, the settings copy, both existing-target no-ops, a failing rename, both autostart directions (rewritten / dropped), and legacy capture names still being listed.
+- Captures are written as `Pellic_YYYYMMDD_HHMMSS.jpg`; `ListCaptures()` accepts both the current and the legacy file names because it lists every supported image in the folder.

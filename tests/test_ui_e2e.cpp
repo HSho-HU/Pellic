@@ -1,0 +1,1502 @@
+#include <windows.h>
+#include <commctrl.h>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <ole2.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "core/gdiplus_scope.h"
+#include "core/image_buffer.h"
+#include "core/settings.h"
+#include "core/storage.h"
+#include "core/thumbnail_cache.h"
+#include "core/window_snap.h"
+#include "ui/capture_overlay.h"
+#include "ui/editor_window.h"
+#include "ui/gallery_window.h"
+#include "ui/settings_window.h"
+#include "ui/theme.h"
+#include "util/win_utils.h"
+
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
+
+namespace {
+
+int g_totalChecks = 0;
+int g_failedChecks = 0;
+
+void ReportFailure(const char* expr, const char* file, int line) {
+    ++g_failedChecks;
+    std::fprintf(stderr, "  [FAIL] %s:%d: %s\n", file, line, expr);
+}
+
+#define ASSERT_TRUE(expr)                                      \
+    do {                                                       \
+        ++g_totalChecks;                                       \
+        if (!(expr)) {                                         \
+            ReportFailure(#expr, __FILE__, __LINE__);          \
+        }                                                      \
+    } while (false)
+
+#define ASSERT_EQ(a, b)                                        \
+    do {                                                       \
+        ++g_totalChecks;                                       \
+        if (!((a) == (b))) {                                   \
+            ReportFailure(#a " == " #b, __FILE__, __LINE__);   \
+        }                                                      \
+    } while (false)
+
+#define ASSERT_NE(a, b)                                        \
+    do {                                                       \
+        ++g_totalChecks;                                       \
+        if (!((a) != (b))) {                                   \
+            ReportFailure(#a " != " #b, __FILE__, __LINE__);   \
+        }                                                      \
+    } while (false)
+
+std::filesystem::path GetExeDir() {
+    wchar_t exePath[MAX_PATH * 4]{};
+    const DWORD len = ::GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+    if (len > 0 && len < std::size(exePath)) {
+        return std::filesystem::path(exePath).parent_path();
+    }
+    return std::filesystem::current_path();
+}
+
+std::filesystem::path ParseScreenshotsDir() {
+    int argc = 0;
+    LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    std::filesystem::path result = GetExeDir() / L"e2e_screenshots";
+    if (argv) {
+        const std::wstring prefix = L"--screenshots-dir=";
+        for (int i = 1; i < argc; ++i) {
+            std::wstring arg(argv[i]);
+            if (arg.rfind(prefix, 0) == 0 && arg.size() > prefix.size()) {
+                result = std::filesystem::path(arg.substr(prefix.size()));
+            }
+        }
+        ::LocalFree(argv);
+    }
+    std::filesystem::create_directories(result);
+    return result;
+}
+
+void PumpMessages(DWORD durationMs = 0) {
+    const ULONGLONG deadline = ::GetTickCount64() + durationMs;
+    MSG msg{};
+    for (;;) {
+        while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            ::TranslateMessage(&msg);
+            ::DispatchMessageW(&msg);
+        }
+        if (durationMs == 0 || ::GetTickCount64() >= deadline) {
+            break;
+        }
+        ::Sleep(10);
+    }
+}
+
+bool GetEncoderClsid(const wchar_t* mimeType, CLSID& outClsid) {
+    UINT numEncoders = 0;
+    UINT size = 0;
+    if (Gdiplus::GetImageEncodersSize(&numEncoders, &size) != Gdiplus::Ok || size == 0) {
+        return false;
+    }
+
+    std::vector<uint8_t> buffer(size);
+    auto* encoders = reinterpret_cast<Gdiplus::ImageCodecInfo*>(buffer.data());
+    if (Gdiplus::GetImageEncoders(numEncoders, size, encoders) != Gdiplus::Ok) {
+        return false;
+    }
+
+    for (UINT i = 0; i < numEncoders; ++i) {
+        if (encoders[i].MimeType && ::wcscmp(encoders[i].MimeType, mimeType) == 0) {
+            outClsid = encoders[i].Clsid;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HasNonBlankVariedRgb(const pellic::ImageBuffer& buf) {
+    if (buf.Empty()) {
+        return false;
+    }
+    bool hasNonZero = false;
+    bool hasVariation = false;
+    uint32_t firstRgb = 0;
+    bool firstSet = false;
+
+    const int w = buf.Width();
+    const int h = buf.Height();
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* row = buf.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(buf.Stride());
+        for (int x = 0; x < w; ++x) {
+            const uint8_t b = row[static_cast<size_t>(x) * 4 + 0];
+            const uint8_t g = row[static_cast<size_t>(x) * 4 + 1];
+            const uint8_t r = row[static_cast<size_t>(x) * 4 + 2];
+            const uint32_t rgb = static_cast<uint32_t>(r) |
+                                 (static_cast<uint32_t>(g) << 8) |
+                                 (static_cast<uint32_t>(b) << 16);
+            if (rgb != 0) {
+                hasNonZero = true;
+            }
+            if (!firstSet) {
+                firstRgb = rgb;
+                firstSet = true;
+            } else if (rgb != firstRgb) {
+                hasVariation = true;
+            }
+            if (hasNonZero && hasVariation) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void ForceOpaqueAlpha(pellic::ImageBuffer& buf) {
+    if (buf.Empty()) {
+        return;
+    }
+    const int w = buf.Width();
+    const int h = buf.Height();
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = buf.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(buf.Stride());
+        for (int x = 0; x < w; ++x) {
+            row[static_cast<size_t>(x) * 4 + 3] = 0xFF;
+        }
+    }
+}
+
+bool SaveWindowSnapshotPng(HWND hwnd, const std::wstring& pngPath) {
+    if (!hwnd || !::IsWindow(hwnd)) {
+        return false;
+    }
+
+    ::UpdateWindow(hwnd);
+
+    RECT rc{};
+    if (!::GetWindowRect(hwnd, &rc)) {
+        return false;
+    }
+    const int w = static_cast<int>(rc.right - rc.left);
+    const int h = static_cast<int>(rc.bottom - rc.top);
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+
+    pellic::ImageBuffer buf = pellic::ImageBuffer::Create(w, h);
+    if (buf.Empty()) {
+        return false;
+    }
+
+    HDC screenDC = ::GetDC(nullptr);
+    pellic::UniqueHDC memDC(::CreateCompatibleDC(screenDC ? screenDC : nullptr));
+    if (screenDC) {
+        ::ReleaseDC(nullptr, screenDC);
+    }
+    if (!memDC) {
+        return false;
+    }
+
+    HGDIOBJ oldBmp = ::SelectObject(memDC.get(), buf.Bitmap());
+    const size_t totalBytes = static_cast<size_t>(buf.Stride()) * static_cast<size_t>(h);
+
+    auto tryCapture = [&](int mode) -> bool {
+        std::memset(buf.Pixels(), 0, totalBytes);
+        BOOL ok = FALSE;
+        if (mode == 0) {
+            ok = ::PrintWindow(hwnd, memDC.get(), PW_RENDERFULLCONTENT);
+        } else if (mode == 1) {
+            ok = ::PrintWindow(hwnd, memDC.get(), 0);
+        } else {
+            ::SendMessageW(
+                hwnd,
+                WM_PRINT,
+                reinterpret_cast<WPARAM>(memDC.get()),
+                PRF_CLIENT | PRF_NONCLIENT | PRF_CHILDREN | PRF_ERASEBKGND);
+            ok = TRUE;
+        }
+        ::GdiFlush();
+        return ok != FALSE && HasNonBlankVariedRgb(buf);
+    };
+
+    bool captured = tryCapture(0);
+    if (!captured) {
+        captured = tryCapture(1);
+    }
+    if (!captured) {
+        captured = tryCapture(2);
+    }
+
+    ::SelectObject(memDC.get(), oldBmp);
+
+    if (!captured) {
+        return false;
+    }
+
+    ForceOpaqueAlpha(buf);
+
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(pngPath).parent_path(), ec);
+
+    pellic::GdiplusScope gdip;
+    if (!gdip.IsActive()) {
+        return false;
+    }
+
+    CLSID pngClsid{};
+    if (!GetEncoderClsid(L"image/png", pngClsid)) {
+        return false;
+    }
+
+    Gdiplus::Bitmap bmp(w, h, buf.Stride(), PixelFormat32bppARGB, buf.Pixels());
+    if (bmp.GetLastStatus() != Gdiplus::Ok) {
+        return false;
+    }
+
+    return bmp.Save(pngPath.c_str(), &pngClsid, nullptr) == Gdiplus::Ok;
+}
+
+void DrawMockAppWindow(
+    Gdiplus::Graphics& g,
+    const RECT& rc,
+    const wchar_t* title,
+    Gdiplus::Color accent,
+    bool codeStyle) {
+    const float x = static_cast<float>(rc.left);
+    const float y = static_cast<float>(rc.top);
+    const float w = static_cast<float>(rc.right - rc.left);
+    const float h = static_cast<float>(rc.bottom - rc.top);
+
+    // Subtle drop shadow
+    Gdiplus::SolidBrush shadowBrush(Gdiplus::Color(110, 0, 0, 0));
+    Gdiplus::GraphicsPath shadowPath;
+    pellic::theme::AddRoundedRect(shadowPath, x + 6.0f, y + 8.0f, w, h, 10.0f);
+    g.FillPath(&shadowBrush, &shadowPath);
+
+    // Window body
+    Gdiplus::GraphicsPath bodyPath;
+    pellic::theme::AddRoundedRect(bodyPath, x, y, w, h, 10.0f);
+    Gdiplus::SolidBrush bodyBrush(Gdiplus::Color(255, 22, 26, 34));
+    g.FillPath(&bodyBrush, &bodyPath);
+
+    // Titlebar
+    Gdiplus::GraphicsState saved = g.Save();
+    g.SetClip(&bodyPath);
+
+    const float titleH = 34.0f;
+    Gdiplus::SolidBrush titleBrush(Gdiplus::Color(255, 30, 35, 45));
+    g.FillRectangle(&titleBrush, x, y, w, titleH);
+
+    // Window dots
+    const std::array<Gdiplus::Color, 3> dots = {
+        Gdiplus::Color(255, 239, 68, 68),
+        Gdiplus::Color(255, 245, 158, 11),
+        Gdiplus::Color(255, 34, 197, 94),
+    };
+    for (int i = 0; i < 3; ++i) {
+        Gdiplus::SolidBrush dotBrush(dots[static_cast<size_t>(i)]);
+        g.FillEllipse(&dotBrush, x + 14.0f + static_cast<float>(i) * 18.0f, y + 12.0f, 10.0f, 10.0f);
+    }
+
+    Gdiplus::FontFamily ff(L"Segoe UI");
+    Gdiplus::Font titleFont(&ff, 12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::SolidBrush titleTxt(Gdiplus::Color(255, 226, 232, 240));
+    g.DrawString(title, -1, &titleFont, Gdiplus::PointF(x + 76.0f, y + 9.0f), &titleTxt);
+
+    // Sidebar
+    const float sideW = 136.0f;
+    Gdiplus::SolidBrush sideBrush(Gdiplus::Color(255, 18, 21, 28));
+    g.FillRectangle(&sideBrush, x, y + titleH, sideW, h - titleH);
+
+    for (int i = 0; i < 6; ++i) {
+        const float itemY = y + titleH + 16.0f + static_cast<float>(i) * 32.0f;
+        Gdiplus::SolidBrush itemBrush(
+            i == 1 ? Gdiplus::Color(55, accent.GetR(), accent.GetG(), accent.GetB())
+                   : Gdiplus::Color(255, 38, 44, 58));
+        Gdiplus::GraphicsPath itemPath;
+        pellic::theme::AddRoundedRect(itemPath, x + 12.0f, itemY, sideW - 24.0f, 20.0f, 5.0f);
+        g.FillPath(&itemBrush, &itemPath);
+    }
+
+    const float contentX = x + sideW + 18.0f;
+    const float contentY = y + titleH + 18.0f;
+    const float contentW = w - sideW - 36.0f;
+
+    if (codeStyle) {
+        const std::array<Gdiplus::Color, 5> syntaxColors = {
+            accent,
+            Gdiplus::Color(255, 56, 189, 248),
+            Gdiplus::Color(255, 168, 85, 247),
+            Gdiplus::Color(255, 34, 197, 94),
+            Gdiplus::Color(255, 245, 158, 11),
+        };
+        for (int row = 0; row < 12; ++row) {
+            const float ly = contentY + static_cast<float>(row) * 24.0f;
+            const float indent = static_cast<float>((row % 3) * 22);
+            const float seg1W = 48.0f + static_cast<float>((row * 17) % 45);
+            const float seg2W = 70.0f + static_cast<float>((row * 29) % 90);
+            Gdiplus::SolidBrush b1(syntaxColors[static_cast<size_t>(row % 5)]);
+            Gdiplus::SolidBrush b2(Gdiplus::Color(255, 100, 116, 139));
+            g.FillRectangle(&b1, contentX + indent, ly, (std::min)(seg1W, contentW - indent), 10.0f);
+            if (contentX + indent + seg1W + 10.0f + seg2W < x + w - 18.0f) {
+                g.FillRectangle(&b2, contentX + indent + seg1W + 10.0f, ly, seg2W, 10.0f);
+            }
+        }
+    } else {
+        // Colorful metric cards + bar chart
+        const float cardGap = 12.0f;
+        const float cardW = (contentW - cardGap * 2.0f) / 3.0f;
+        const std::array<Gdiplus::Color, 3> cardColors = {
+            Gdiplus::Color(255, 59, 130, 246),
+            Gdiplus::Color(255, 16, 185, 129),
+            Gdiplus::Color(255, 245, 158, 11),
+        };
+        for (int c = 0; c < 3; ++c) {
+            const float cx = contentX + static_cast<float>(c) * (cardW + cardGap);
+            Gdiplus::GraphicsPath cp;
+            pellic::theme::AddRoundedRect(cp, cx, contentY, cardW, 74.0f, 8.0f);
+            Gdiplus::SolidBrush cb(Gdiplus::Color(255, 31, 37, 48));
+            g.FillPath(&cb, &cp);
+
+            Gdiplus::SolidBrush bar(cardColors[static_cast<size_t>(c)]);
+            g.FillRectangle(&bar, cx + 12.0f, contentY + 14.0f, cardW * 0.45f, 8.0f);
+            Gdiplus::SolidBrush val(Gdiplus::Color(255, 226, 232, 240));
+            g.FillRectangle(&val, cx + 12.0f, contentY + 36.0f, cardW * 0.65f, 16.0f);
+        }
+
+        const float chartY = contentY + 94.0f;
+        const float chartH = h - titleH - 130.0f;
+        if (chartH > 40.0f) {
+            Gdiplus::GraphicsPath chartPath;
+            pellic::theme::AddRoundedRect(chartPath, contentX, chartY, contentW, chartH, 8.0f);
+            Gdiplus::SolidBrush chartBg(Gdiplus::Color(255, 28, 33, 44));
+            g.FillPath(&chartBg, &chartPath);
+
+            const int bars = 10;
+            const float bw = (contentW - 40.0f) / static_cast<float>(bars);
+            for (int b = 0; b < bars; ++b) {
+                const float bh = (chartH - 36.0f) * (0.28f + 0.65f * static_cast<float>((b * 37 + 19) % 10) / 10.0f);
+                Gdiplus::SolidBrush bb(Gdiplus::Color(220, accent.GetR(), accent.GetG(), accent.GetB()));
+                g.FillRectangle(
+                    &bb,
+                    contentX + 20.0f + static_cast<float>(b) * bw + 3.0f,
+                    chartY + chartH - 18.0f - bh,
+                    (std::max)(4.0f, bw - 8.0f),
+                    bh);
+            }
+        }
+    }
+
+    g.Restore(saved);
+
+    Gdiplus::Pen borderPen(Gdiplus::Color(255, 64, 74, 94), 1.5f);
+    g.DrawPath(&borderPen, &bodyPath);
+}
+
+pellic::ImageBuffer BuildMockDesktop(const RECT& win1Rect, const RECT& win2Rect) {
+    const int w = 1280;
+    const int h = 720;
+    pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(w, h);
+    if (desktop.Empty()) {
+        return {};
+    }
+
+    {
+        pellic::GdiplusScope gdip;
+        Gdiplus::Bitmap bmp(w, h, desktop.Stride(), PixelFormat32bppARGB, desktop.Pixels());
+        Gdiplus::Graphics g(&bmp);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        // Rich gradient wallpaper
+        Gdiplus::LinearGradientBrush bgBrush(
+            Gdiplus::Point(0, 0),
+            Gdiplus::Point(w, h),
+            Gdiplus::Color(255, 16, 24, 42),
+            Gdiplus::Color(255, 42, 24, 62));
+        g.FillRectangle(&bgBrush, 0, 0, w, h);
+
+        // Decorative glowing accents
+        Gdiplus::SolidBrush orb1(Gdiplus::Color(70, 59, 130, 246));
+        g.FillEllipse(&orb1, 780, -80, 540, 540);
+        Gdiplus::SolidBrush orb2(Gdiplus::Color(60, 16, 185, 129));
+        g.FillEllipse(&orb2, -100, 360, 480, 480);
+
+        // Window #2 behind, Window #1 in front
+        DrawMockAppWindow(g, win2Rect, L"Analytics Studio", Gdiplus::Color(255, 16, 185, 129), false);
+        DrawMockAppWindow(g, win1Rect, L"Pellic Editor.cpp", Gdiplus::Color(255, 59, 130, 246), true);
+    }
+
+    ForceOpaqueAlpha(desktop);
+    return desktop;
+}
+
+std::vector<std::wstring> SeedTestJpegs(const std::filesystem::path& tmpDir) {
+    std::filesystem::create_directories(tmpDir);
+    for (const auto& entry : std::filesystem::directory_iterator(tmpDir)) {
+        if (entry.is_regular_file()) {
+            std::error_code ec;
+            std::filesystem::remove(entry.path(), ec);
+        }
+    }
+
+    struct Spec {
+        const wchar_t* name;
+        int w;
+        int h;
+        const wchar_t* title;
+        Gdiplus::Color c1;
+        Gdiplus::Color c2;
+        bool codeStyle;
+        ULONGLONG ageSeconds;
+    };
+
+    const std::vector<Spec> specs = {
+        {L"Pellic_20260401_100001.jpg", 640, 400, L"Release Metrics - v2.4",
+         Gdiplus::Color(255, 19, 30, 52), Gdiplus::Color(255, 36, 59, 102), false, 300},
+        {L"Pellic_20260401_100002.jpg", 520, 340, L"capture_overlay.cpp",
+         Gdiplus::Color(255, 18, 36, 40), Gdiplus::Color(255, 22, 78, 72), true, 240},
+        {L"Pellic_20260401_100003.jpg", 480, 360, L"Memory Profiler",
+         Gdiplus::Color(255, 38, 22, 52), Gdiplus::Color(255, 76, 36, 98), false, 180},
+        {L"Pellic_20260401_100004.jpg", 560, 360, L"settings_window.cpp",
+         Gdiplus::Color(255, 24, 34, 48), Gdiplus::Color(255, 44, 72, 110), true, 120},
+        {L"Pellic_20260401_100005.jpg", 600, 380, L"Multi-Monitor Stitch",
+         Gdiplus::Color(255, 28, 36, 26), Gdiplus::Color(255, 42, 86, 54), false, 60},
+        {L"Pellic_20260401_100006.jpg", 540, 350, L"gallery_window.cpp",
+         Gdiplus::Color(255, 46, 26, 36), Gdiplus::Color(255, 104, 44, 68), true, 0},
+    };
+
+    FILETIME ftNow{};
+    ::GetSystemTimeAsFileTime(&ftNow);
+    ULARGE_INTEGER nowInt{};
+    nowInt.LowPart = ftNow.dwLowDateTime;
+    nowInt.HighPart = ftNow.dwHighDateTime;
+
+    std::vector<std::wstring> paths;
+    for (const auto& sp : specs) {
+        pellic::ImageBuffer buf = pellic::ImageBuffer::Create(sp.w, sp.h);
+        ASSERT_TRUE(!buf.Empty());
+
+        {
+            pellic::GdiplusScope gdip;
+            Gdiplus::Bitmap bmp(sp.w, sp.h, buf.Stride(), PixelFormat32bppARGB, buf.Pixels());
+            Gdiplus::Graphics g(&bmp);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+            Gdiplus::LinearGradientBrush bg(
+                Gdiplus::Point(0, 0),
+                Gdiplus::Point(sp.w, sp.h),
+                sp.c1,
+                sp.c2);
+            g.FillRectangle(&bg, 0, 0, sp.w, sp.h);
+
+            RECT cardRc{24, 24, sp.w - 24, sp.h - 24};
+            DrawMockAppWindow(g, cardRc, sp.title, Gdiplus::Color(255, 59, 130, 246), sp.codeStyle);
+        }
+
+        ForceOpaqueAlpha(buf);
+        const std::wstring fullPath = (tmpDir / sp.name).wstring();
+        ASSERT_TRUE(buf.SaveAsJpeg(fullPath, 92));
+
+        ULARGE_INTEGER stamp{};
+        stamp.QuadPart = nowInt.QuadPart - sp.ageSeconds * 10000000ULL;
+        FILETIME ft{};
+        ft.dwLowDateTime = stamp.LowPart;
+        ft.dwHighDateTime = stamp.HighPart;
+        HANDLE hf = ::CreateFileW(fullPath.c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            ::SetFileTime(hf, &ft, &ft, &ft);
+            ::CloseHandle(hf);
+        }
+
+        paths.push_back(fullPath);
+    }
+
+    return paths;
+}
+
+bool ReadAllFileBytes(const std::wstring& path, std::vector<uint8_t>& outBytes) {
+    outBytes.clear();
+    std::ifstream ifs(std::filesystem::path(path), std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        return false;
+    }
+    const auto sz = ifs.tellg();
+    if (sz <= 0) {
+        return false;
+    }
+    outBytes.resize(static_cast<size_t>(sz));
+    ifs.seekg(0, std::ios::beg);
+    return static_cast<bool>(ifs.read(reinterpret_cast<char*>(outBytes.data()), sz));
+}
+
+void TestCaptureOverlayLiveE2E(HINSTANCE hInst, const std::filesystem::path& screenshotsDir) {
+    std::printf("Running TestCaptureOverlayLiveE2E...\n");
+    const RECT virtualRect{0, 0, 1280, 720};
+    const RECT win1Rect{90, 70, 650, 460};
+    const RECT win2Rect{560, 220, 1180, 640};
+
+    pellic::ImageBuffer mockDesktop = BuildMockDesktop(win1Rect, win2Rect);
+    ASSERT_TRUE(!mockDesktop.Empty());
+
+    std::vector<pellic::WindowSnapRect> windows = {
+        {nullptr, win1Rect},
+        {nullptr, win2Rect},
+    };
+
+    // 1. Hover over window #1, capture overlay_hover.png, click without drag -> snaps win1Rect
+    {
+        pellic::CaptureOverlay overlay;
+        bool finished = false;
+        pellic::CaptureResult result{};
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, mockDesktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finished = true;
+            result = r;
+        }));
+        ASSERT_TRUE(overlay.IsActive());
+        HWND hwnd = overlay.Handle();
+        ASSERT_TRUE(hwnd != nullptr && ::IsWindow(hwnd));
+
+        ::SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(260, 220));
+        PumpMessages(30);
+
+        const std::wstring hoverPng = (screenshotsDir / L"overlay_hover.png").wstring();
+        ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, hoverPng));
+        ASSERT_TRUE(std::filesystem::exists(hoverPng));
+
+        ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(260, 220));
+        ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(260, 220));
+        PumpMessages(30);
+
+        ASSERT_TRUE(finished);
+        ASSERT_TRUE(result.accepted);
+        ASSERT_TRUE(::EqualRect(&result.screenRect, &win1Rect) != FALSE);
+        ASSERT_TRUE(!overlay.IsActive());
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+    }
+
+    // 2. Drag selection from (220, 180) to (760, 490), capture overlay_drag.png -> exact drag rect
+    {
+        pellic::CaptureOverlay overlay;
+        bool finished = false;
+        pellic::CaptureResult result{};
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, mockDesktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finished = true;
+            result = r;
+        }));
+        HWND hwnd = overlay.Handle();
+        ASSERT_TRUE(hwnd != nullptr && ::IsWindow(hwnd));
+
+        ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(220, 180));
+        ::SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(760, 490));
+        PumpMessages(30);
+
+        const std::wstring dragPng = (screenshotsDir / L"overlay_drag.png").wstring();
+        ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, dragPng));
+        ASSERT_TRUE(std::filesystem::exists(dragPng));
+
+        ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(760, 490));
+        PumpMessages(30);
+
+        const RECT expectedDrag{220, 180, 760, 490};
+        ASSERT_TRUE(finished);
+        ASSERT_TRUE(result.accepted);
+        ASSERT_TRUE(::EqualRect(&result.screenRect, &expectedDrag) != FALSE);
+        ASSERT_TRUE(!overlay.IsActive());
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+    }
+
+    // 3. Escape cancels cleanly and releases GdiplusScope
+    {
+        pellic::CaptureOverlay overlay;
+        bool finished = false;
+        pellic::CaptureResult result{};
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, mockDesktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finished = true;
+            result = r;
+        }));
+        HWND hwnd = overlay.Handle();
+        ASSERT_TRUE(hwnd != nullptr && ::IsWindow(hwnd));
+
+        ::SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        PumpMessages(30);
+
+        ASSERT_TRUE(finished);
+        ASSERT_TRUE(!result.accepted);
+        ASSERT_TRUE(!overlay.IsActive());
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+    }
+
+    // 4. 1920x1080 drag benchmark (120 simulated drag updates, verify >300 FPS capability)
+    {
+        pellic::ImageBuffer benchDesktop = pellic::ImageBuffer::Create(1920, 1080);
+        ASSERT_TRUE(!benchDesktop.Empty());
+        for (int y = 0; y < 1080; ++y) {
+            uint8_t* row = benchDesktop.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(benchDesktop.Stride());
+            const uint8_t g = static_cast<uint8_t>((y * 140) / 1080);
+            for (int x = 0; x < 1920; ++x) {
+                row[static_cast<size_t>(x) * 4 + 0] = static_cast<uint8_t>((x * 180) / 1920);
+                row[static_cast<size_t>(x) * 4 + 1] = g;
+                row[static_cast<size_t>(x) * 4 + 2] = 44;
+                row[static_cast<size_t>(x) * 4 + 3] = 255;
+            }
+        }
+
+        pellic::CaptureOverlay overlay;
+        bool finished = false;
+        const RECT benchVirtual{0, 0, 1920, 1080};
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, benchDesktop, benchVirtual, {}, [&](pellic::CaptureResult) {
+            finished = true;
+        }));
+        HWND hwnd = overlay.Handle();
+        ASSERT_TRUE(hwnd != nullptr && ::IsWindow(hwnd));
+
+        ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(200, 150));
+        ::SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(240, 190));
+        ::SendMessageW(hwnd, WM_TIMER, 1, 0);
+
+        LARGE_INTEGER freq{}, t0{}, t1{};
+        ::QueryPerformanceFrequency(&freq);
+        ::QueryPerformanceCounter(&t0);
+
+        constexpr int kBenchFrames = 120;
+        for (int i = 0; i < kBenchFrames; ++i) {
+            const int x = 250 + ((i * 11) % 1400);
+            const int y = 200 + ((i * 7) % 750);
+            ::SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x, y));
+            ::SendMessageW(hwnd, WM_TIMER, 1, 0);
+        }
+
+        ::QueryPerformanceCounter(&t1);
+        const double totalMs =
+            static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+        const double avgMs = totalMs / static_cast<double>(kBenchFrames);
+        const double fps = (avgMs > 0.0) ? (1000.0 / avgMs) : 0.0;
+        std::printf(
+            "  [Bench] CaptureOverlay 1920x1080 drag (%d frames): total=%.2f ms, avg=%.3f ms (%.1f FPS)\n",
+            kBenchFrames,
+            totalMs,
+            avgMs,
+            fps);
+        ASSERT_TRUE(avgMs < 3.33);
+
+        ::SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        PumpMessages(30);
+        ASSERT_TRUE(finished);
+        ASSERT_TRUE(!overlay.IsActive());
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+    }
+}
+
+void TestGalleryWindowLiveE2E(
+    HINSTANCE hInst,
+    const std::vector<std::wstring>& seededPaths,
+    const std::filesystem::path& screenshotsDir) {
+    std::printf("Running TestGalleryWindowLiveE2E...\n");
+    ASSERT_EQ(seededPaths.size(), size_t{6});
+
+    pellic::GalleryWindow gallery;
+    bool requestCaptureFired = false;
+    bool openEditorFired = false;
+    bool openSettingsFired = false;
+    std::wstring openedPath;
+    bool hiddenFired = false;
+
+    pellic::GalleryCallbacks cb;
+    cb.onRequestCapture = [&]() {
+        requestCaptureFired = true;
+    };
+    cb.onOpenEditor = [&](const std::wstring& path) {
+        openEditorFired = true;
+        openedPath = path;
+    };
+    cb.onOpenSettings = [&]() {
+        openSettingsFired = true;
+    };
+    cb.onHidden = [&]() {
+        hiddenFired = true;
+    };
+
+    ASSERT_TRUE(gallery.Show(hInst, nullptr, cb, false));
+    ASSERT_TRUE(gallery.IsVisible());
+    HWND hwnd = gallery.Handle();
+    ASSERT_TRUE(hwnd != nullptr && ::IsWindow(hwnd));
+    PumpMessages(60);
+
+    // Verify docked within primary monitor's work area
+    HMONITOR primaryMon = ::MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO primaryMi{};
+    primaryMi.cbSize = sizeof(primaryMi);
+    ASSERT_TRUE(::GetMonitorInfoW(primaryMon, &primaryMi) != FALSE);
+    RECT galleryWinRc{};
+    ASSERT_TRUE(::GetWindowRect(hwnd, &galleryWinRc) != FALSE);
+    ASSERT_TRUE(galleryWinRc.left >= primaryMi.rcWork.left && galleryWinRc.right <= primaryMi.rcWork.right);
+    ASSERT_TRUE(galleryWinRc.top >= primaryMi.rcWork.top && galleryWinRc.bottom <= primaryMi.rcWork.bottom);
+
+    RECT clientRc{};
+    ASSERT_TRUE(::GetClientRect(hwnd, &clientRc) != FALSE);
+    const int clientW = static_cast<int>(clientRc.right - clientRc.left);
+    const float dpi = pellic::GetWindowDpiScale(hwnd);
+
+    const int headerH = pellic::ScaleDip(44, dpi);
+    const int padLeft = pellic::ScaleDip(12, dpi);
+    const int padRight = pellic::ScaleDip(14, dpi);
+    const int padTop = pellic::ScaleDip(12, dpi);
+    const int gap = pellic::ScaleDip(10, dpi);
+    const int availW = (std::max)(0, clientW - padLeft - padRight);
+    const int cardW = (std::max)(40, (availW - gap * 2) / 3);
+    const int cardH = pellic::ScaleDip(129, dpi);
+
+    // Oldest-to-newest: #0 is top-left, #5 is row 1 col 2 (bottom-right)
+    const int c0x = padLeft + cardW / 2;
+    const int c0y = headerH + padTop + cardH / 2;
+    const int c5x = padLeft + 2 * (cardW + gap) + cardW / 2;
+    const int c5y = headerH + padTop + cardH + gap + cardH / 2;
+
+    // Click card #0 (oldest), then Ctrl + Click card #5 (newest)
+    ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(c0x, c0y));
+    ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(c0x, c0y));
+    PumpMessages(20);
+
+    ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON | MK_CONTROL, MAKELPARAM(c5x, c5y));
+    ::SendMessageW(hwnd, WM_LBUTTONUP, MK_CONTROL, MAKELPARAM(c5x, c5y));
+    PumpMessages(30);
+
+    const auto selected = gallery.SelectedPaths();
+    ASSERT_EQ(selected.size(), size_t{2});
+    if (selected.size() == 2) {
+        ASSERT_EQ(selected[0], seededPaths[0]);
+        ASSERT_EQ(selected[1], seededPaths[5]);
+    }
+
+    const std::wstring galleryPng = (screenshotsDir / L"gallery.png").wstring();
+    ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, galleryPng));
+    ASSERT_TRUE(std::filesystem::exists(galleryPng));
+
+    // Double click card #0 -> onOpenEditor fired with oldest path
+    ::SendMessageW(hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(c0x, c0y));
+    PumpMessages(20);
+    ASSERT_TRUE(openEditorFired);
+    ASSERT_EQ(openedPath, seededPaths[0]);
+
+    // Explicit regression test for top-right header buttons:
+    // 0: Capture, 1: OpenFolder, 2: Settings, 3: Pin, 4: Close
+    const int btnW = pellic::ScaleDip(30, dpi);
+    const int btnH = pellic::ScaleDip(28, dpi);
+    const int btnGap = pellic::ScaleDip(4, dpi);
+    const int rightPad = pellic::ScaleDip(10, dpi);
+    const int btnCy = (headerH - btnH) / 2 + btnH / 2;
+    auto headerBtnCenterX = [&](int idx) {
+        const int reverseIdx = (5 - 1) - idx;
+        const int right = clientW - rightPad - reverseIdx * (btnW + btnGap);
+        return right - btnW / 2;
+    };
+    auto clickHeaderBtn = [&](int idx) {
+        const int bx = headerBtnCenterX(idx);
+        ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(bx, btnCy));
+        ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(bx, btnCy));
+        PumpMessages(20);
+    };
+
+    // Pin toggle false -> true -> false
+    ASSERT_TRUE(!gallery.IsPinned());
+    clickHeaderBtn(3);
+    ASSERT_TRUE(gallery.IsPinned());
+    clickHeaderBtn(3);
+    ASSERT_TRUE(!gallery.IsPinned());
+
+    // Settings gear button
+    clickHeaderBtn(2);
+    ASSERT_TRUE(openSettingsFired);
+
+    // Capture button
+    clickHeaderBtn(0);
+    ASSERT_TRUE(requestCaptureFired);
+
+    // Close button
+    clickHeaderBtn(4);
+    ASSERT_TRUE(hiddenFired);
+    ASSERT_TRUE(!gallery.IsVisible());
+    ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+
+    // Auto-hide disabled when duration is 0
+    hiddenFired = false;
+    gallery.SetAutoHideDurationMs(0);
+    ASSERT_TRUE(gallery.Show(hInst, nullptr, cb, true));
+    ASSERT_TRUE(gallery.IsVisible());
+    PumpMessages(300);
+    ASSERT_TRUE(!hiddenFired);
+    ASSERT_TRUE(gallery.IsVisible());
+    gallery.HideAndRelease();
+    PumpMessages(20);
+    ASSERT_TRUE(hiddenFired);
+
+    // Auto-hide timer verification (250ms, pump up to 1.5s)
+    hiddenFired = false;
+    gallery.SetAutoHideDurationMs(250);
+    ASSERT_TRUE(gallery.Show(hInst, nullptr, cb, true));
+    ASSERT_TRUE(gallery.IsVisible());
+
+    const ULONGLONG startTick = ::GetTickCount64();
+    bool sentLeaveHint = false;
+    while (!hiddenFired && (::GetTickCount64() - startTick) < 1500) {
+        PumpMessages(25);
+        if (!hiddenFired && !sentLeaveHint && (::GetTickCount64() - startTick) > 450) {
+            HWND curHwnd = gallery.Handle();
+            POINT pt{};
+            RECT wr{};
+            if (curHwnd && ::GetCursorPos(&pt) && ::GetWindowRect(curHwnd, &wr) && ::PtInRect(&wr, pt)) {
+                ::SendMessageW(curHwnd, WM_MOUSELEAVE, 0, 0);
+                sentLeaveHint = true;
+            }
+        }
+    }
+
+    ASSERT_TRUE(hiddenFired);
+    ASSERT_TRUE(!gallery.IsVisible());
+    ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+}
+
+double QueryMillisNow() {
+    static LARGE_INTEGER freq{};
+    if (freq.QuadPart == 0) {
+        ::QueryPerformanceFrequency(&freq);
+    }
+    LARGE_INTEGER now{};
+    ::QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+}
+
+void ClearDirectoryFiles(const std::filesystem::path& dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file()) {
+            std::error_code removeEc;
+            std::filesystem::remove(entry.path(), removeEc);
+        }
+    }
+}
+
+size_t CountThumbCacheFiles(const std::filesystem::path& dir) {
+    size_t count = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file() && entry.path().extension() == L".bin") {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// 3840x2160 captures: large enough that a full-resolution GDI+ decode costs ~100 ms each.
+std::vector<std::wstring> SeedLargeJpegs(const std::filesystem::path& dir, int count) {
+    std::filesystem::create_directories(dir);
+    ClearDirectoryFiles(dir);
+    const std::filesystem::path patternDir = dir / L"patterns";
+    ClearDirectoryFiles(patternDir);
+
+    const int imgW = 3840;
+    const int imgH = 2160;
+    std::vector<std::filesystem::path> patterns;
+    for (int variant = 0; variant < 3; ++variant) {
+        const std::filesystem::path path = patternDir / (L"pattern_" + std::to_wstring(variant) + L".jpg");
+        auto img = pellic::ImageBuffer::Create(imgW, imgH);
+        if (img.Empty()) {
+            continue;
+        }
+        for (int y = 0; y < imgH; ++y) {
+            uint8_t* row = img.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(img.Stride());
+            const int band = (y * 3) / imgH;
+            for (int x = 0; x < imgW; ++x) {
+                const bool bright = (((x / 240) + (y / 240)) % 2) == 0;
+                uint8_t b = bright ? 238 : 30;
+                uint8_t g = bright ? 224 : 38;
+                uint8_t r = bright ? 206 : 52;
+                if (band == 1) {
+                    r = 244;
+                    g = 122;
+                    b = 58;
+                } else if (band == 2) {
+                    r = 64;
+                    g = 198;
+                    b = 242;
+                }
+                row[static_cast<size_t>(x) * 4 + 0] = b;
+                row[static_cast<size_t>(x) * 4 + 1] = g;
+                row[static_cast<size_t>(x) * 4 + 2] = r;
+                row[static_cast<size_t>(x) * 4 + 3] = 0xFF;
+            }
+        }
+        img.SaveAsJpeg(path.wstring(), 92);
+        patterns.push_back(path);
+    }
+
+    std::vector<std::wstring> paths;
+    for (int i = 0; i < count; ++i) {
+        wchar_t name[64]{};
+        std::swprintf(name, std::size(name), L"Pellic_20260401_10%04d.jpg", i);
+        const std::filesystem::path target = dir / name;
+        std::error_code ec;
+        if (!patterns.empty()) {
+            std::filesystem::copy_file(
+                patterns[static_cast<size_t>(i) % patterns.size()],
+                target,
+                std::filesystem::copy_options::overwrite_existing,
+                ec);
+        }
+        std::error_code timeEc;
+        std::filesystem::last_write_time(
+            target,
+            std::filesystem::file_time_type(std::filesystem::file_time_type::duration(
+                133200000000000000ll + static_cast<int64_t>(i) * 10000000000ll)),
+            timeEc);
+        paths.push_back(target.wstring());
+    }
+    return paths;
+}
+
+pellic::ImageBuffer CaptureWindowPixels(HWND hwnd) {
+    if (!hwnd || !::IsWindow(hwnd)) {
+        return {};
+    }
+    RECT rc{};
+    if (!::GetWindowRect(hwnd, &rc)) {
+        return {};
+    }
+    const int w = static_cast<int>(rc.right - rc.left);
+    const int h = static_cast<int>(rc.bottom - rc.top);
+    if (w <= 0 || h <= 0) {
+        return {};
+    }
+
+    pellic::ImageBuffer buf = pellic::ImageBuffer::Create(w, h);
+    if (buf.Empty()) {
+        return {};
+    }
+
+    HDC screenDC = ::GetDC(nullptr);
+    pellic::UniqueHDC memDC(::CreateCompatibleDC(screenDC ? screenDC : nullptr));
+    if (screenDC) {
+        ::ReleaseDC(nullptr, screenDC);
+    }
+    if (!memDC) {
+        return {};
+    }
+
+    HGDIOBJ oldBmp = ::SelectObject(memDC.get(), buf.Bitmap());
+    const size_t totalBytes = static_cast<size_t>(buf.Stride()) * static_cast<size_t>(h);
+    std::memset(buf.Pixels(), 0, totalBytes);
+    if (!::PrintWindow(hwnd, memDC.get(), PW_RENDERFULLCONTENT)) {
+        std::memset(buf.Pixels(), 0, totalBytes);
+        ::SendMessageW(
+            hwnd,
+            WM_PRINT,
+            reinterpret_cast<WPARAM>(memDC.get()),
+            PRF_CLIENT | PRF_NONCLIENT | PRF_CHILDREN | PRF_ERASEBKGND);
+    }
+    ::GdiFlush();
+    ::SelectObject(memDC.get(), oldBmp);
+    return buf;
+}
+
+bool RectHasBrightPixel(const pellic::ImageBuffer& buf, const RECT& rc, int threshold) {
+    if (buf.Empty()) {
+        return false;
+    }
+    const int x0 = (std::max)(0, static_cast<int>(rc.left));
+    const int y0 = (std::max)(0, static_cast<int>(rc.top));
+    const int x1 = (std::min)(buf.Width(), static_cast<int>(rc.right));
+    const int y1 = (std::min)(buf.Height(), static_cast<int>(rc.bottom));
+    for (int y = y0; y < y1; ++y) {
+        const uint8_t* row = buf.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(buf.Stride());
+        for (int x = x0; x < x1; ++x) {
+            const uint8_t b = row[static_cast<size_t>(x) * 4 + 0];
+            const uint8_t g = row[static_cast<size_t>(x) * 4 + 1];
+            const uint8_t r = row[static_cast<size_t>(x) * 4 + 2];
+            if (b >= threshold || g >= threshold || r >= threshold) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Thumbnail well of the oldest card (top-left), in client coordinates.
+bool GetFirstCardWellRect(HWND hwnd, RECT& outRect) {
+    if (!hwnd || !::IsWindow(hwnd)) {
+        return false;
+    }
+    RECT clientRc{};
+    if (!::GetClientRect(hwnd, &clientRc)) {
+        return false;
+    }
+    const int clientW = static_cast<int>(clientRc.right - clientRc.left);
+    const float dpi = pellic::GetWindowDpiScale(hwnd);
+    const int headerH = pellic::ScaleDip(44, dpi);
+    const int padLeft = pellic::ScaleDip(12, dpi);
+    const int padRight = pellic::ScaleDip(14, dpi);
+    const int padTop = pellic::ScaleDip(12, dpi);
+    const int gap = pellic::ScaleDip(10, dpi);
+    const int inset = pellic::ScaleDip(5, dpi);
+    const int wellH = pellic::ScaleDip(98, dpi);
+    const int availW = (std::max)(0, clientW - padLeft - padRight);
+    const int cardW = (std::max)(40, (availW - gap * 2) / 3);
+
+    outRect.left = padLeft + inset;
+    outRect.top = headerH + padTop + inset;
+    outRect.right = padLeft + cardW - inset;
+    outRect.bottom = outRect.top + wellH;
+    return outRect.right > outRect.left && outRect.bottom > outRect.top;
+}
+
+struct GalleryShowTiming {
+    bool shown = false;
+    double firstFrameMs = 0.0;
+    double allThumbnailsMs = 0.0;
+    size_t pendingAfterShow = 0;
+};
+
+GalleryShowTiming ShowGalleryMeasured(
+    pellic::GalleryWindow& gallery,
+    HINSTANCE hInst,
+    const pellic::GalleryCallbacks& cb,
+    DWORD timeoutMs) {
+    GalleryShowTiming timing;
+    const double start = QueryMillisNow();
+    timing.shown = gallery.Show(hInst, nullptr, cb, false);
+    timing.firstFrameMs = QueryMillisNow() - start;
+    timing.pendingAfterShow = gallery.PendingThumbnailCount();
+
+    const double deadline = start + static_cast<double>(timeoutMs);
+    while (timing.shown && gallery.PendingThumbnailCount() > 0 && QueryMillisNow() < deadline) {
+        PumpMessages(5);
+    }
+    timing.allThumbnailsMs = QueryMillisNow() - start;
+    return timing;
+}
+
+double MedianOf3(double a, double b, double c) {
+    double values[3] = {a, b, c};
+    std::sort(values, values + 3);
+    return values[1];
+}
+
+void TestGalleryThumbnailLoadTiming(HINSTANCE hInst, const std::filesystem::path& baseTmpDir) {
+    std::printf("Running TestGalleryThumbnailLoadTiming...\n");
+
+    const std::filesystem::path shotsDir = baseTmpDir / L"large_shots";
+    const std::filesystem::path thumbsDir = baseTmpDir / L"large_thumbs";
+    const std::vector<std::wstring> seeded = SeedLargeJpegs(shotsDir, 15);
+    ASSERT_EQ(seeded.size(), size_t{15});
+
+    pellic::SetStorageDirOverrideForTest(shotsDir.wstring());
+    pellic::SetThumbnailCacheDirOverrideForTest(thumbsDir.wstring());
+    ClearDirectoryFiles(thumbsDir);
+    ASSERT_EQ(CountThumbCacheFiles(thumbsDir), size_t{0});
+
+    pellic::GalleryWindow gallery;
+    pellic::GalleryCallbacks cb;
+    RECT wellRc{};
+
+    // Cold: empty disk cache each time, so every visible card needs a real decode.
+    // Three runs because a single sample is easily disturbed by unrelated machine activity.
+    std::vector<GalleryShowTiming> coldRuns;
+    for (int run = 0; run < 3; ++run) {
+        ClearDirectoryFiles(thumbsDir);
+        const GalleryShowTiming timing = ShowGalleryMeasured(gallery, hInst, cb, 20000);
+        coldRuns.push_back(timing);
+        ASSERT_TRUE(timing.shown);
+        ASSERT_TRUE(timing.pendingAfterShow > 0);
+        ASSERT_TRUE(CountThumbCacheFiles(thumbsDir) > 0);
+
+        if (run == 0) {
+            ASSERT_TRUE(GetFirstCardWellRect(gallery.Handle(), wellRc));
+            const pellic::ImageBuffer frame = CaptureWindowPixels(gallery.Handle());
+            ASSERT_TRUE(!frame.Empty());
+            ASSERT_TRUE(RectHasBrightPixel(frame, wellRc, 150));
+        }
+
+        gallery.HideAndRelease();
+        PumpMessages(20);
+        ASSERT_TRUE(!gallery.IsVisible());
+        ASSERT_EQ(gallery.PendingThumbnailCount(), size_t{0});
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+    }
+
+    const double coldFirstFrame = MedianOf3(
+        coldRuns[0].firstFrameMs, coldRuns[1].firstFrameMs, coldRuns[2].firstFrameMs);
+    const double coldAllThumbs = MedianOf3(
+        coldRuns[0].allThumbnailsMs, coldRuns[1].allThumbnailsMs, coldRuns[2].allThumbnailsMs);
+
+    // Warm: same sources with a populated disk cache; nothing may be decoded or rewritten.
+    const size_t cachedFiles = CountThumbCacheFiles(thumbsDir);
+    std::vector<GalleryShowTiming> warmRuns;
+    for (int run = 0; run < 3; ++run) {
+        const GalleryShowTiming timing = ShowGalleryMeasured(gallery, hInst, cb, 20000);
+        warmRuns.push_back(timing);
+        ASSERT_TRUE(timing.shown);
+        ASSERT_TRUE(timing.pendingAfterShow > 0);
+
+        if (run == 2) {
+            const pellic::ImageBuffer frame = CaptureWindowPixels(gallery.Handle());
+            ASSERT_TRUE(!frame.Empty());
+            ASSERT_TRUE(RectHasBrightPixel(frame, wellRc, 150));
+        }
+
+        gallery.HideAndRelease();
+        PumpMessages(20);
+        ASSERT_EQ(gallery.PendingThumbnailCount(), size_t{0});
+        ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+    }
+
+    const double warmFirstFrame = MedianOf3(
+        warmRuns[0].firstFrameMs, warmRuns[1].firstFrameMs, warmRuns[2].firstFrameMs);
+    const double warmAllThumbs = MedianOf3(
+        warmRuns[0].allThumbnailsMs, warmRuns[1].allThumbnailsMs, warmRuns[2].allThumbnailsMs);
+
+    ASSERT_EQ(CountThumbCacheFiles(thumbsDir), cachedFiles);
+
+    std::printf(
+        "  cold: first frame %.1f ms (runs %.1f/%.1f/%.1f), all visible thumbnails %.1f ms (runs %.1f/%.1f/%.1f)\n",
+        coldFirstFrame,
+        coldRuns[0].firstFrameMs,
+        coldRuns[1].firstFrameMs,
+        coldRuns[2].firstFrameMs,
+        coldAllThumbs,
+        coldRuns[0].allThumbnailsMs,
+        coldRuns[1].allThumbnailsMs,
+        coldRuns[2].allThumbnailsMs);
+    std::printf(
+        "  warm: first frame %.1f ms (runs %.1f/%.1f/%.1f), all visible thumbnails %.1f ms (runs %.1f/%.1f/%.1f, %zu cached files)\n",
+        warmFirstFrame,
+        warmRuns[0].firstFrameMs,
+        warmRuns[1].firstFrameMs,
+        warmRuns[2].firstFrameMs,
+        warmAllThumbs,
+        warmRuns[0].allThumbnailsMs,
+        warmRuns[1].allThumbnailsMs,
+        warmRuns[2].allThumbnailsMs,
+        cachedFiles);
+
+    // The frame must be complete immediately: painting never waits on decoding.
+    ASSERT_TRUE(coldFirstFrame < 250.0);
+    ASSERT_TRUE(warmFirstFrame < 250.0);
+    ASSERT_TRUE(coldAllThumbs < 15000.0);
+    ASSERT_TRUE(warmAllThumbs < 1500.0);
+    // warm vs cold ordering is load-sensitive; the cache-file-count check proves warm runs skip decoding.
+
+    pellic::SetStorageDirOverrideForTest(baseTmpDir.wstring());
+    pellic::SetThumbnailCacheDirOverrideForTest(L"");
+}
+
+void TestEditorWindowLiveE2E(
+    HINSTANCE hInst,
+    const std::vector<std::wstring>& seededPaths,
+    const std::filesystem::path& screenshotsDir) {
+    std::printf("Running TestEditorWindowLiveE2E...\n");
+    const std::wstring targetPath = seededPaths[0];
+
+    std::vector<uint8_t> beforeBytes;
+    ASSERT_TRUE(ReadAllFileBytes(targetPath, beforeBytes));
+
+    pellic::EditorWindow editor;
+    bool overwriteSavedFired = false;
+    std::wstring overwritePath;
+    bool overwriteIsCopy = true;
+    bool copySavedFired = false;
+    std::wstring copyPath;
+    bool copyIsCopy = false;
+    bool closedFired = false;
+
+    pellic::EditorCallbacks cb;
+    cb.onSaved = [&](const std::wstring& savedPath, bool isCopy) {
+        if (isCopy) {
+            copySavedFired = true;
+            copyPath = savedPath;
+            copyIsCopy = true;
+        } else {
+            overwriteSavedFired = true;
+            overwritePath = savedPath;
+            overwriteIsCopy = false;
+        }
+    };
+    cb.onClosed = [&]() {
+        closedFired = true;
+    };
+
+    ASSERT_TRUE(editor.Open(hInst, nullptr, targetPath, cb));
+    ASSERT_TRUE(editor.IsOpen());
+    HWND hwnd = editor.Handle();
+    ASSERT_TRUE(hwnd != nullptr && ::IsWindow(hwnd));
+    PumpMessages(60);
+
+    RECT clientRc{};
+    ASSERT_TRUE(::GetClientRect(hwnd, &clientRc) != FALSE);
+    const int clientW = static_cast<int>(clientRc.right - clientRc.left);
+    const int clientH = static_cast<int>(clientRc.bottom - clientRc.top);
+    const float dpi = pellic::GetWindowDpiScale(hwnd);
+
+    const int tbH = pellic::ScaleDip(52, dpi);
+    const int pad = pellic::ScaleDip(20, dpi);
+    const int availW = (std::max)(1, clientW - pad * 2);
+    const int availH = (std::max)(1, (clientH - tbH) - pad * 2);
+    const float zoom = std::clamp(
+        (std::min)(static_cast<float>(availW) / 640.0f, static_cast<float>(availH) / 400.0f),
+        0.05f,
+        1.0f);
+    const float dispW = 640.0f * zoom;
+    const float dispH = 400.0f * zoom;
+    const float imgLeft = static_cast<float>(clientW) * 0.5f - dispW * 0.5f;
+    const float imgTop = static_cast<float>(tbH + clientH) * 0.5f - dispH * 0.5f;
+
+    auto imgToClient = [&](int ix, int iy) -> POINT {
+        return POINT{
+            static_cast<LONG>(std::lround(imgLeft + static_cast<float>(ix) * zoom)),
+            static_cast<LONG>(std::lround(imgTop + static_cast<float>(iy) * zoom))};
+    };
+
+    auto dragOnCanvas = [&](POINT a, POINT b) {
+        ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(a.x, a.y));
+        ::SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(b.x, b.y));
+        ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(b.x, b.y));
+        PumpMessages(20);
+    };
+
+    auto getWindowTitle = [&]() -> std::wstring {
+        wchar_t buf[256]{};
+        ::GetWindowTextW(hwnd, buf, static_cast<int>(std::size(buf)));
+        return buf;
+    };
+
+    // 0. Default mode is Preview/Pan: left-drag does NOT add any annotation
+    dragOnCanvas(imgToClient(100, 100), imgToClient(250, 200));
+    ASSERT_TRUE(getWindowTitle().find(L'\u2022') == std::wstring::npos);
+
+    // Wheel zoom in + left-drag pan -> capture editor_preview.png
+    POINT wheelScreen{clientW / 2, tbH + (clientH - tbH) / 2};
+    ::ClientToScreen(hwnd, &wheelScreen);
+    ::SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA * 4), MAKELPARAM(wheelScreen.x, wheelScreen.y));
+    ::SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA * 4), MAKELPARAM(wheelScreen.x, wheelScreen.y));
+    PumpMessages(20);
+
+    dragOnCanvas(
+        POINT{clientW / 2 + 80, tbH + (clientH - tbH) / 2 + 60},
+        POINT{clientW / 2 - 40, tbH + (clientH - tbH) / 2 - 30});
+    ASSERT_TRUE(getWindowTitle().find(L'\u2022') == std::wstring::npos);
+
+    const std::wstring previewPng = (screenshotsDir / L"editor_preview.png").wstring();
+    ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, previewPng));
+    ASSERT_TRUE(std::filesystem::exists(previewPng));
+
+    // Reset fit zoom ('0') before drawing annotations
+    ::SendMessageW(hwnd, WM_KEYDOWN, '0', 0);
+    PumpMessages(20);
+
+    // 1. Switch to Rectangle ('R') and draw filled red rectangle
+    ::SendMessageW(hwnd, WM_KEYDOWN, 'R', 0);
+    PumpMessages(10);
+    dragOnCanvas(imgToClient(48, 44), imgToClient(228, 162));
+    ASSERT_TRUE(getWindowTitle().find(L'\u2022') != std::wstring::npos);
+
+    // 2. Switch to Mosaic ('M') and drag a mosaic region
+    ::SendMessageW(hwnd, WM_KEYDOWN, 'M', 0);
+    PumpMessages(10);
+    dragOnCanvas(imgToClient(255, 72), imgToClient(475, 218));
+
+    // 3. Switch to Ellipse ('E') and drag a circle
+    ::SendMessageW(hwnd, WM_KEYDOWN, 'E', 0);
+    PumpMessages(10);
+    dragOnCanvas(imgToClient(380, 225), imgToClient(565, 370));
+
+    PumpMessages(30);
+    const std::wstring editorPng = (screenshotsDir / L"editor.png").wstring();
+    ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, editorPng));
+    ASSERT_TRUE(std::filesystem::exists(editorPng));
+
+    // 4. Overwrite Save via Ctrl+S
+    {
+        BYTE origKeys[256]{};
+        ::GetKeyboardState(origKeys);
+        BYTE modKeys[256]{};
+        std::memcpy(modKeys, origKeys, sizeof(modKeys));
+        modKeys[VK_CONTROL] = 0x80;
+        modKeys[VK_SHIFT] = 0x00;
+        ::SetKeyboardState(modKeys);
+        ::SendMessageW(hwnd, WM_KEYDOWN, 'S', 0);
+        ::SetKeyboardState(origKeys);
+        PumpMessages(30);
+    }
+
+    ASSERT_TRUE(overwriteSavedFired);
+    ASSERT_EQ(overwritePath, targetPath);
+    ASSERT_TRUE(!overwriteIsCopy);
+
+    std::vector<uint8_t> afterBytes;
+    ASSERT_TRUE(ReadAllFileBytes(targetPath, afterBytes));
+    ASSERT_TRUE(afterBytes.size() > 1000);
+    ASSERT_EQ(afterBytes[0], uint8_t{0xFF});
+    ASSERT_EQ(afterBytes[1], uint8_t{0xD8});
+    ASSERT_TRUE(afterBytes != beforeBytes);
+
+    // 5. Save Copy via Ctrl+Shift+S
+    {
+        BYTE origKeys[256]{};
+        ::GetKeyboardState(origKeys);
+        BYTE modKeys[256]{};
+        std::memcpy(modKeys, origKeys, sizeof(modKeys));
+        modKeys[VK_CONTROL] = 0x80;
+        modKeys[VK_SHIFT] = 0x80;
+        ::SetKeyboardState(modKeys);
+        ::SendMessageW(hwnd, WM_KEYDOWN, 'S', 0);
+        ::SetKeyboardState(origKeys);
+        PumpMessages(30);
+    }
+
+    ASSERT_TRUE(copySavedFired);
+    ASSERT_TRUE(copyIsCopy);
+    ASSERT_NE(copyPath, targetPath);
+    ASSERT_TRUE(std::filesystem::exists(copyPath));
+
+    std::vector<uint8_t> copyBytes;
+    ASSERT_TRUE(ReadAllFileBytes(copyPath, copyBytes));
+    ASSERT_TRUE(copyBytes.size() > 1000);
+    ASSERT_EQ(copyBytes[0], uint8_t{0xFF});
+    ASSERT_EQ(copyBytes[1], uint8_t{0xD8});
+
+    // 6. CloseAndRelease
+    editor.CloseAndRelease();
+    PumpMessages(30);
+    ASSERT_TRUE(closedFired);
+    ASSERT_TRUE(!editor.IsOpen());
+    ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+}
+
+void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& screenshotsDir) {
+    std::printf("Running TestSettingsWindowLiveE2E...\n");
+    pellic::SettingsWindow settingsWnd;
+    int changedCount = 0;
+    pellic::AppSettings lastSettings{};
+    bool closedFired = false;
+
+    pellic::SettingsCallbacks cb;
+    cb.onSettingsChanged = [&](const pellic::AppSettings& updated) {
+        ++changedCount;
+        lastSettings = updated;
+    };
+    cb.onClosed = [&]() {
+        closedFired = true;
+    };
+
+    const pellic::AppSettings initial{false, 7000u, false};
+    ASSERT_TRUE(settingsWnd.Open(hInst, nullptr, initial, false, cb));
+    ASSERT_TRUE(settingsWnd.IsOpen());
+    HWND hwnd = settingsWnd.Handle();
+    ASSERT_TRUE(hwnd != nullptr && ::IsWindow(hwnd));
+    PumpMessages(60);
+
+    const std::wstring settingsPng = (screenshotsDir / L"settings.png").wstring();
+    ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, settingsPng));
+    ASSERT_TRUE(std::filesystem::exists(settingsPng));
+
+    RECT clientRc{};
+    ASSERT_TRUE(::GetClientRect(hwnd, &clientRc) != FALSE);
+    const int clientW = static_cast<int>(clientRc.right - clientRc.left);
+    const float dpi = pellic::GetWindowDpiScale(hwnd);
+
+    const int padX = pellic::ScaleDip(16, dpi);
+    const int padTop = pellic::ScaleDip(18, dpi);
+    const int cardH = pellic::ScaleDip(76, dpi);
+    const int cardGap = pellic::ScaleDip(12, dpi);
+    const int cardPadX = pellic::ScaleDip(16, dpi);
+
+    const int inset = pellic::ScaleDip(3, dpi);
+    const int segW = pellic::ScaleDip(42, dpi);
+    const int segGap = pellic::ScaleDip(2, dpi);
+    const int trackW = inset * 2 + 4 * segW + 3 * segGap;
+    const int trackLeft = (clientW - padX) - cardPadX - trackW;
+    const int row1Cy = padTop + 1 * (cardH + cardGap) + cardH / 2;
+
+    auto clickAt = [&](int x, int y) {
+        ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+        ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+        PumpMessages(20);
+    };
+
+    // Click "5秒" segment (index 0)
+    clickAt(trackLeft + inset + segW / 2, row1Cy);
+    ASSERT_EQ(changedCount, 1);
+    ASSERT_EQ(lastSettings.galleryAutoHideMs, 5000u);
+
+    // Click "オフ" segment (index 3)
+    clickAt(trackLeft + inset + 3 * (segW + segGap) + segW / 2, row1Cy);
+    ASSERT_EQ(changedCount, 2);
+    ASSERT_EQ(lastSettings.galleryAutoHideMs, 0u);
+
+    // Click startup toggle on row 2
+    const int toggleW = pellic::ScaleDip(44, dpi);
+    const int toggleX = (clientW - padX) - cardPadX - toggleW / 2;
+    const int row2Cy = padTop + 2 * (cardH + cardGap) + cardH / 2;
+    clickAt(toggleX, row2Cy);
+    ASSERT_EQ(changedCount, 3);
+    ASSERT_TRUE(lastSettings.launchAtStartup);
+
+    settingsWnd.CloseAndRelease();
+    PumpMessages(20);
+    ASSERT_TRUE(closedFired);
+    ASSERT_TRUE(!settingsWnd.IsOpen());
+    ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
+}
+
+}  // namespace
+
+int main() {
+    ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    const HRESULT oleHr = ::OleInitialize(nullptr);
+
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_WIN95_CLASSES;
+    ::InitCommonControlsEx(&icc);
+
+    const HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+    const std::filesystem::path screenshotsDir = ParseScreenshotsDir();
+    const std::filesystem::path tmpDir = GetExeDir() / L"ui_test_tmp";
+    pellic::SetStorageDirOverrideForTest(tmpDir.wstring());
+
+    const std::vector<std::wstring> seededPaths = SeedTestJpegs(tmpDir);
+
+    TestCaptureOverlayLiveE2E(hInst, screenshotsDir);
+    TestGalleryWindowLiveE2E(hInst, seededPaths, screenshotsDir);
+    TestEditorWindowLiveE2E(hInst, seededPaths, screenshotsDir);
+    TestSettingsWindowLiveE2E(hInst, screenshotsDir);
+    TestGalleryThumbnailLoadTiming(hInst, tmpDir);
+
+    pellic::SetStorageDirOverrideForTest(L"");
+    if (oleHr == S_OK || oleHr == S_FALSE) {
+        ::OleUninitialize();
+    }
+
+    std::printf(
+        "\nUI E2E summary: %d checks, %d failed\n",
+        g_totalChecks,
+        g_failedChecks);
+    return g_failedChecks == 0 ? 0 : 1;
+}
