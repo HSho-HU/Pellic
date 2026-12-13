@@ -751,6 +751,8 @@ bool CaptureOverlay::Start(
     chain_.clear();
     chainHasDisplay_ = false;
     levelsUp_ = 0;
+    defaultLevelsUp_ = 0;
+    stickyTarget_ = StickySizeTarget{};  // cleared when the overlay starts
     probeRequested_ = false;
     dragRect_ = {};
     prevSelLocal_ = {};
@@ -936,6 +938,11 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 if (delta != 0) {
                     const RECT prevHover = hoverRect_;
                     levelsUp_ = StepLevelsUp(levelsUp_, static_cast<int>(chain_.size()), delta > 0 ? 1 : -1);
+                    // Remember the wheel-chosen size (cleared when wheeling back to the
+                    // default level at the cursor), so later hover points keep a similar
+                    // size without more wheel input.
+                    UpdateStickyTargetAfterWheel(chain_, cursorScreenPt_, chainHasDisplay_,
+                                                 ChainMinSizePx(), levelsUp_, stickyTarget_);
                     RefreshHoverFromChain();
                     if (!::EqualRect(&prevHover, &hoverRect_)) {
                         RequestFrameUpdate();
@@ -1628,6 +1635,7 @@ void CaptureOverlay::CleanupResources() noexcept {
     chain_.clear();
     chain_.shrink_to_fit();
     chainHasDisplay_ = false;
+    stickyTarget_ = StickySizeTarget{};
     chainHwnd_ = nullptr;
     notifyHwnd_ = nullptr;
     gdiplusScope_.reset();
@@ -1648,16 +1656,20 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                 if (chainHwnd_ != snap->hwnd) {
                     chainHwnd_ = snap->hwnd;
                     chain_ = WithDisplayLevel(
-                        std::vector<RECT>{clamped}, GetMonitorRectAtPoint(screenPt), virtualRect_);
+                        ElementChain{ElementLevel{clamped, ElementKind::Window, true}},
+                        GetMonitorRectAtPoint(screenPt), virtualRect_);
                     chainHasDisplay_ = chain_.size() > 1;
                     levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx());
                     defaultLevelsUp_ = levelsUp_;
+                    ApplyStickySelection(screenPt);  // the target also applies across windows
                     probeRequested_ = false;
                 } else {
                     // Same window: the display level follows the monitor under the cursor
                     // (a window can span displays) before the wheel level is reconsidered.
                     RebuildChainDisplayLevel(screenPt);
-                    if (chain_.size() > 1) {
+                    if (stickyTarget_.active) {
+                        ApplyStickySelection(screenPt);
+                    } else if (chain_.size() > 1) {
                         // Until the new answer arrives keep the known chain; if the rectangle
                         // the wheel settled on no longer holds the cursor, fall back to the
                         // default for this point (innermost large region containing it, else
@@ -1684,21 +1696,28 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
             // through the probe path above and gets the same display level in ApplyElementResult.
             const int windowIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
             const bool sameWindow = chainHwnd_ == snap->hwnd && !chain_.empty() &&
-                                    ::EqualRect(&chain_[static_cast<size_t>(windowIdx)], &clamped) != FALSE;
+                                    ::EqualRect(&chain_[static_cast<size_t>(windowIdx)].rect, &clamped) != FALSE;
             if (!sameWindow) {
                 chainHwnd_ = snap->hwnd;
                 chain_ = WithDisplayLevel(
-                    std::vector<RECT>{clamped}, GetMonitorRectAtPoint(screenPt), virtualRect_);
+                    ElementChain{ElementLevel{clamped, ElementKind::Window, true}},
+                    GetMonitorRectAtPoint(screenPt), virtualRect_);
                 chainHasDisplay_ = chain_.size() > 1;
                 levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx());
                 defaultLevelsUp_ = levelsUp_;
+                ApplyStickySelection(screenPt);  // the target also applies across windows
             } else {
                 // Same window: keep the wheel level while its rectangle still holds the
-                // cursor (the display level follows the monitor, as on the probe path).
+                // cursor (the display level follows the monitor, as on the probe path),
+                // unless a sticky size target picks the closest level here.
                 RebuildChainDisplayLevel(screenPt);
-                const RECT selected = RectForLevelsUp(chain_, levelsUp_);
-                if (!::PtInRect(&selected, screenPt)) {
-                    levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx());
+                if (stickyTarget_.active) {
+                    ApplyStickySelection(screenPt);
+                } else {
+                    const RECT selected = RectForLevelsUp(chain_, levelsUp_);
+                    if (!::PtInRect(&selected, screenPt)) {
+                        levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx());
+                    }
                 }
             }
             RefreshHoverFromChain();
@@ -1719,12 +1738,19 @@ void CaptureOverlay::RefreshHoverFromChain() {
     }
 }
 
+void CaptureOverlay::ApplyStickySelection(POINT screenPt) {
+    if (!stickyTarget_.active || chain_.empty()) {
+        return;
+    }
+    levelsUp_ = ResolveLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx(), stickyTarget_);
+}
+
 int CaptureOverlay::ChainMinSizePx() const noexcept {
     if (chain_.empty()) {
         return kMinElementSizeDip;
     }
     const size_t windowIdx = (chainHasDisplay_ && chain_.size() > 1) ? size_t{1} : size_t{0};
-    return MinElementSizePx(MonitorDpiAt(chain_[windowIdx]));
+    return MinElementSizePx(MonitorDpiAt(chain_[windowIdx].rect));
 }
 
 void CaptureOverlay::ApplyElementResult() {
@@ -1734,20 +1760,20 @@ void CaptureOverlay::ApplyElementResult() {
     }
     // The window rectangle this result belongs to sits below the display level when present.
     const int windowIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
-    const RECT windowRect = chain_[static_cast<size_t>(windowIdx)];
-    const RECT displayRect = chainHasDisplay_ ? chain_.front() : GetMonitorRectAtPoint(cursorScreenPt_);
+    const RECT windowRect = chain_[static_cast<size_t>(windowIdx)].rect;
+    const RECT displayRect = chainHasDisplay_ ? chain_.front().rect : GetMonitorRectAtPoint(cursorScreenPt_);
     const int minSize = MinElementSizePx(MonitorDpiAt(windowRect));
-    std::vector<RECT> nextWindow = BuildElementChain(windowRect, res.elements, virtualRect_, minSize);
+    ElementChain nextWindow = BuildElementChainLevels(windowRect, res.elements, virtualRect_, minSize);
     if (nextWindow.empty()) {
         return;
     }
     // The display level goes back on top (also for Win32-fallback results, which arrive here).
-    std::vector<RECT> next = WithDisplayLevel(nextWindow, displayRect, virtualRect_);
+    ElementChain next = WithDisplayLevel(nextWindow, displayRect, virtualRect_);
     const bool nextHasDisplay = next.size() > nextWindow.size();
     // Stale answer for another part of the window: every raw rect of the answer contains the
     // query point, so a still-current answer covers the cursor with its innermost kept region,
     // or the cursor sits outside all kept regions (tabs/toolbar) within slack of the query.
-    const RECT& leaf = next.back();
+    const RECT& leaf = next.back().rect;
     const bool covers = ::PtInRect(&leaf, cursorScreenPt_) != FALSE;
     const bool closeEnough = std::abs(cursorScreenPt_.x - res.point.x) <= kProbeStaleSlackPx &&
                       std::abs(cursorScreenPt_.y - res.point.y) <= kProbeStaleSlackPx;
@@ -1755,16 +1781,20 @@ void CaptureOverlay::ApplyElementResult() {
         return;
     }
     // Default = innermost large region containing the cursor (over the page: the content area;
-    // over the tabs/toolbar or a small region only: the whole window). Small levels below the
-    // large ones are wheel-down only. The display level is never the default.
+    // over the tabs/toolbar or a small region only: the whole window). Small levels and
+    // individual controls below the large ones are wheel-down only. The display level is
+    // never the default. With a sticky wheel size, the level closest to the target wins.
     const int newDefault = DefaultLevelsUp(next, cursorScreenPt_, nextHasDisplay, minSize);
     bool sameChain = next.size() == chain_.size() && nextHasDisplay == chainHasDisplay_;
     for (size_t i = 0; sameChain && i < next.size(); ++i) {
-        sameChain = ::EqualRect(&next[i], &chain_[i]) != FALSE;
+        sameChain = next[i].kind == chain_[i].kind &&
+                    ::EqualRect(&next[i].rect, &chain_[i].rect) != FALSE;
     }
     chain_ = std::move(next);
     chainHasDisplay_ = nextHasDisplay;
-    if (!sameChain || newDefault != defaultLevelsUp_) {
+    if (stickyTarget_.active) {
+        ApplyStickySelection(cursorScreenPt_);
+    } else if (!sameChain || newDefault != defaultLevelsUp_) {
         levelsUp_ = newDefault;
     }
     defaultLevelsUp_ = newDefault;
@@ -1779,9 +1809,9 @@ void CaptureOverlay::RebuildChainDisplayLevel(POINT screenPt) {
     const bool hadDisplay = chainHasDisplay_ && chain_.size() > 1;
     const bool selectedWasDisplay =
         hadDisplay && levelsUp_ >= static_cast<int>(chain_.size()) - 1;
-    std::vector<RECT> windowChain(
+    ElementChain windowChain(
         chain_.begin() + static_cast<std::ptrdiff_t>(hadDisplay ? 1 : 0), chain_.end());
-    std::vector<RECT> next =
+    ElementChain next =
         WithDisplayLevel(windowChain, GetMonitorRectAtPoint(screenPt), virtualRect_);
     const bool nextHasDisplay = next.size() > windowChain.size();
     chain_ = std::move(next);
@@ -1791,7 +1821,7 @@ void CaptureOverlay::RebuildChainDisplayLevel(POINT screenPt) {
     } else {
         int found = -1;
         for (int i = 0; i < static_cast<int>(chain_.size()); ++i) {
-            if (::EqualRect(&chain_[static_cast<size_t>(i)], &selected) != FALSE) {
+            if (::EqualRect(&chain_[static_cast<size_t>(i)].rect, &selected) != FALSE) {
                 found = i;
                 break;
             }

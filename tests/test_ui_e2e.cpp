@@ -662,10 +662,24 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(waitHover(onPane, paneRect, 6000));
 
     // Over the small button inside the pane the innermost kept region (the pane) is highlighted,
-    // not the button and not the whole window.
+    // not the button and not the whole window: controls are wheel-down only, never the default.
     ASSERT_TRUE(waitHover(onPaneButton, paneRect, 6000));
     PumpMessages(300);  // let the probe answer settle; the default must stay the pane
     moveTo(onPaneButton);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
+    // Wheel-down reaches the button itself; wheel-up returns to the pane (the default
+    // level at this point, which also clears any sticky wheel size).
+    bool reachedPaneButton = false;
+    for (int i = 0; i < 120 && !reachedPaneButton; ++i) {
+        moveTo(onPaneButton);
+        wheel(onPaneButton, -1);
+        reachedPaneButton = NearRect(overlay.HoverRect(), paneButtonRect);
+        if (!reachedPaneButton) {
+            PumpMessages(50);
+        }
+    }
+    ASSERT_TRUE(reachedPaneButton);
+    wheel(onPaneButton, 1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
 
     // Over the small region pane inside the large pane the default stays the large pane (the
@@ -690,14 +704,33 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(reachedSmall);
     wheel(onSmallPane, -3);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), smallPaneRect));
-    wheel(onSmallPane, 1);
+    // Sticky wheel size: the wheel chose a 100x40 rect (the small pane), and the button
+    // in the pane is the same size. Sliding onto it (no wheel) snaps to the button;
+    // crossing the pane shows the pane (the closest available size) on the way.
+    ASSERT_TRUE(waitHover(onPaneButton, paneButtonRect, 6000));
+    // Wheel-up from the button lands on the pane, the default at this point, which
+    // clears the sticky target.
+    wheel(onPaneButton, 1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
 
-    // Over the small button outside any large region the whole window is highlighted.
+    // Over the small button outside any large region the whole window is highlighted,
+    // even though the button is a wheel-down level in its chain.
     moveTo(onButton);
     ASSERT_TRUE(waitHover(onButton, winRect, 6000));
     PumpMessages(300);  // let the probe answer settle; the default must stay the window
     moveTo(onButton);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
+    bool reachedButton = false;
+    for (int i = 0; i < 120 && !reachedButton; ++i) {
+        moveTo(onButton);
+        wheel(onButton, -1);
+        reachedButton = NearRect(overlay.HoverRect(), buttonRect);
+        if (!reachedButton) {
+            PumpMessages(50);
+        }
+    }
+    ASSERT_TRUE(reachedButton);
+    wheel(onButton, 1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
 
     // On the large pane: wheel up walks out pane -> window -> whole display, wheel down

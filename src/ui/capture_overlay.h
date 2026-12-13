@@ -62,6 +62,9 @@ private:
     void UpdateHoverAt(POINT screenPt);
     void ApplyElementResult();
     void RefreshHoverFromChain();
+    // When a sticky wheel-size target is active, selects the chain level at screenPt
+    // whose size is closest (log scale) to the target; otherwise leaves levelsUp_ alone.
+    void ApplyStickySelection(POINT screenPt);
     // Replaces the chain's display level with the monitor rect at screenPt (the cursor can
     // cross to another display over a spanning window), keeping the wheel-selected rectangle.
     void RebuildChainDisplayLevel(POINT screenPt);
@@ -110,16 +113,20 @@ private:
 
     // Element snapping: chain_ nests [display ->] window -> smallest element under the cursor.
     // The display level (chain_[0] when chainHasDisplay_) is the outermost wheel step above
-    // the window; it is never the default highlight.
+    // the window; it is never the default highlight. Each level carries its kind and whether
+    // it may be the default (large region elements and the window only; controls never).
     bool elementSnap_ = true;
     ElementProbe probe_;
     HWND chainHwnd_ = nullptr;
-    std::vector<RECT> chain_;
+    ElementChain chain_;
     bool chainHasDisplay_ = false;
     POINT lastRequestPt_{};   // where the last probe request was issued
     bool probeRequested_ = false;
     int levelsUp_ = 0;        // 0 = smallest kept element, larger = parent (wheel)
     int defaultLevelsUp_ = 0; // level chosen by the last probe answer (window for a small leaf)
+    // Sticky wheel size: set by wheeling away from the default level, cleared at Start
+    // and when a wheel step lands back on the default level (see element_snap.h).
+    StickySizeTarget stickyTarget_;
 
     bool active_ = false;
     bool finishing_ = false;
