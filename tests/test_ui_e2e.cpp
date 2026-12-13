@@ -1634,6 +1634,182 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
 }
 
+// Drives the real Pellic.exe coordinator (test IPC + window messages sent to its overlay): start the
+// region capture, snap and click, then expect the gallery to show the new capture. The process must
+// survive the whole flow (regression: first screenshot of a fresh process crashed in
+// GalleryWindow::Show). Only window messages are used, so no input desktop is required.
+struct CoordinatorFlowStep {
+    DWORD pid;
+    HWND found;
+};
+
+HWND FindProcessWindow(const wchar_t* className, DWORD pid) {
+    CoordinatorFlowStep step{pid, nullptr};
+    // Top-level windows of the class; EnumWindows is enough (the coordinator is a hidden top-level).
+    struct Ctx {
+        const wchar_t* cls;
+        CoordinatorFlowStep* step;
+    } ctx{className, &step};
+    ::EnumWindows(
+        [](HWND wnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            wchar_t cls[96]{};
+            ::GetClassNameW(wnd, cls, static_cast<int>(std::size(cls)));
+            if (::wcscmp(cls, c->cls) != 0) {
+                return TRUE;
+            }
+            DWORD wpid = 0;
+            ::GetWindowThreadProcessId(wnd, &wpid);
+            if (wpid == c->step->pid) {
+                c->step->found = wnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    return step.found;
+}
+
+HWND WaitProcessWindow(const wchar_t* className, DWORD pid, HANDLE process, int timeoutMs) {
+    const ULONGLONG end = ::GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+    while (::GetTickCount64() < end) {
+        if (HWND wnd = FindProcessWindow(className, pid)) {
+            return wnd;
+        }
+        if (::WaitForSingleObject(process, 25) == WAIT_OBJECT_0) {
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+void TestCoordinatorCaptureFlowE2E(const std::filesystem::path& baseTmpDir) {
+    std::printf("Running TestCoordinatorCaptureFlowE2E...\n");
+    constexpr UINT kStartCapture = WM_APP + 1;
+    constexpr UINT kExit = WM_APP + 5;
+    constexpr UINT kHideGallery = WM_APP + 3;
+
+    const std::filesystem::path exe = GetExeDir() / L"Pellic.exe";
+    ASSERT_TRUE(std::filesystem::exists(exe));
+    const std::filesystem::path dir = baseTmpDir / L"coordinator_flow";
+    std::error_code ec;
+    std::filesystem::create_directories(dir / L"pics", ec);
+    const std::wstring settings = (dir / L"settings.ini").wstring();
+    const std::wstring storage = (dir / L"pics").wstring();
+
+    // The child inherits this: without an input desktop the screen read fails, so it gets a gray frame.
+    ::SetEnvironmentVariableW(L"PELLIC_TEST_BLANK_SCREEN", L"1");
+
+    // A real top-level window with a pane and a button: the overlay snaps to it, so the element probe
+    // helper process (UI Automation) is started and answers, as on a real desktop.
+    const HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"Pellic_CoordinatorFlowTest";
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    ::RegisterClassW(&wc);
+    HWND target = ::CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"flow test", WS_POPUP | WS_VISIBLE, 100, 60, 800,
+                                    560, nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(target != nullptr);
+    HWND pane = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 100, 100, 600, 360, target,
+                                  reinterpret_cast<HMENU>(2), hInst, nullptr);
+    ::CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 20, 20, 100, 40, target,
+                      reinterpret_cast<HMENU>(1), hInst, nullptr);
+    PumpMessages(50);
+    RECT paneRect{};
+    ::GetWindowRect(pane, &paneRect);
+    const POINT inPane{paneRect.left + 300, paneRect.top + 180};
+
+    for (int round = 0; round < 3; ++round) {
+        std::wstring cmd = L"\"" + exe.wstring() + L"\" --enable-test-ipc --allow-multi-instance --no-auto-elevate" +
+                           L" --storage-dir=\"" + storage + L"\" --settings-path=\"" + settings + L"\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        ASSERT_TRUE(::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi) != FALSE);
+        ::CloseHandle(pi.hThread);
+
+        HWND coord = WaitProcessWindow(L"Pellic_Coordinator_Wnd", pi.dwProcessId, pi.hProcess, 8000);
+        if (coord == nullptr) {
+            ::TerminateProcess(pi.hProcess, 1);
+            ::CloseHandle(pi.hProcess);
+        }
+        ASSERT_TRUE(coord != nullptr);
+
+        ::PostMessageW(coord, kStartCapture, 0, 0);
+        HWND overlay = WaitProcessWindow(L"Pellic_CaptureOverlay_Wnd", pi.dwProcessId, pi.hProcess, 8000);
+        bool ok = overlay != nullptr;
+        bool survived = false;
+        bool galleryShown = false;
+        if (ok) {
+            RECT vr{};
+            ::GetWindowRect(overlay, &vr);
+            const int w = vr.right - vr.left;
+            const int h = vr.bottom - vr.top;
+            // Hover (starts the element probe helper), let an answer arrive, then click or drag.
+            (void)w;
+            (void)h;
+            const int ox = inPane.x - vr.left;
+            const int oy = inPane.y - vr.top;
+            for (int i = 0; i < 12; ++i) {
+                ::SendMessageTimeoutW(overlay, WM_MOUSEMOVE, 0, MAKELPARAM(ox + i * 3, oy + i * 2), SMTO_ABORTIFHUNG, 2000, nullptr);
+                PumpMessages(80);  // the window must answer the helper's UI Automation queries
+            }
+            if (round == 1) {
+                const LPARAM a = MAKELPARAM(ox - 200, oy - 100);
+                const LPARAM b = MAKELPARAM(ox + 100, oy + 80);
+                ::SendMessageW(overlay, WM_LBUTTONDOWN, MK_LBUTTON, a);
+                ::SendMessageW(overlay, WM_MOUSEMOVE, MK_LBUTTON, b);
+                ::SendMessageW(overlay, WM_LBUTTONUP, 0, b);
+            } else {
+                const LPARAM p = MAKELPARAM(ox, oy);
+                ::SendMessageW(overlay, WM_LBUTTONDOWN, MK_LBUTTON, p);
+                ::SendMessageW(overlay, WM_LBUTTONUP, 0, p);
+            }
+            // The capture is saved, then the gallery window (class from gallery_window.cpp) shows.
+            const ULONGLONG end = ::GetTickCount64() + 8000;
+            while (::GetTickCount64() < end) {
+                if (::WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+                    break;
+                }
+                survived = true;
+                if (FindProcessWindow(L"Pellic_Gallery_Wnd", pi.dwProcessId) != nullptr) {
+                    galleryShown = true;
+                    break;
+                }
+            }
+            if (::WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+                survived = false;
+            }
+            if (survived) {
+                // Hide, then take a second capture in the same process.
+                ::SendMessageTimeoutW(coord, kHideGallery, 0, 0, SMTO_ABORTIFHUNG, 3000, nullptr);
+            }
+        }
+        DWORD code = STILL_ACTIVE;
+        ::GetExitCodeProcess(pi.hProcess, &code);
+        if (::WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) {
+            ::PostMessageW(coord, kExit, 0, 0);
+            if (::WaitForSingleObject(pi.hProcess, 4000) != WAIT_OBJECT_0) {
+                ::TerminateProcess(pi.hProcess, 1);
+                ::WaitForSingleObject(pi.hProcess, 2000);
+            }
+        }
+        ::CloseHandle(pi.hProcess);
+        std::printf("  round %d: overlay=%d survived=%d gallery=%d exit=0x%08lX\n", round, ok, survived, galleryShown, code);
+        if (!(ok && survived && galleryShown)) {
+            ::DestroyWindow(target);
+            ::UnregisterClassW(wc.lpszClassName, hInst);
+        }
+        ASSERT_TRUE(ok);
+        ASSERT_TRUE(survived);
+        ASSERT_TRUE(galleryShown);
+    }
+    ::DestroyWindow(target);
+    ::UnregisterClassW(wc.lpszClassName, hInst);
+}
+
 }  // namespace
 
 int main() {
@@ -1661,6 +1837,7 @@ int main() {
     TestSettingsWindowLiveE2E(hInst, screenshotsDir);
     TestGalleryThumbnailLoadTiming(hInst, tmpDir);
     TestGalleryHideWithPosterInFlight(hInst, tmpDir);
+    TestCoordinatorCaptureFlowE2E(tmpDir);
 
     pellic::SetStorageDirOverrideForTest(L"");
     if (oleHr == S_OK || oleHr == S_FALSE) {

@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -146,5 +147,8 @@ private:
     EditorWindow editor_;
     SettingsWindow settingsWindow_;
 };
+
+// sizeof(PellicApp) as app.cpp sees it; main.cpp compares it with its own view.
+std::size_t PellicAppObjectSize() noexcept;
 
 }  // namespace pellic

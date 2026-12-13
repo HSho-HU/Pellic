@@ -25,6 +25,9 @@ public:
 
     static ImageBuffer Create(int width, int height);
     static ImageBuffer CaptureVirtualScreen(RECT& outVirtualRect);
+    // Tests on a session without an input desktop (BitBlt of the screen fails): when enabled, a
+    // failed screen read yields an opaque mid-gray buffer instead of an empty one.
+    static void SetBlankScreenFallbackForTest(bool enabled) noexcept;
     static ImageBuffer LoadFromFile(const std::wstring& path);
     static ImageBuffer LoadThumbnail(const std::wstring& path, int maxWidth, int maxHeight);
 

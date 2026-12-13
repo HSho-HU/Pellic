@@ -1737,4 +1737,8 @@ POINT CaptureOverlay::ClampScreenPoint(POINT pt) const noexcept {
         std::clamp(pt.y, virtualRect_.top, virtualRect_.bottom)};
 }
 
+std::size_t CaptureOverlayObjectSize() noexcept {
+    return sizeof(CaptureOverlay);
+}
+
 }  // namespace pellic

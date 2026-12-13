@@ -58,14 +58,32 @@ TrayClickState& GetTrayClickState() noexcept {
 
 PellicApp* PellicApp::s_instance_ = nullptr;
 
+std::size_t PellicAppObjectSize() noexcept {
+    return sizeof(PellicApp);
+}
+
 PellicApp::~PellicApp() {
     ShutdownResources();
 }
 
 int PellicApp::Run(HINSTANCE hInstance, const AppOptions& options) {
+    // Objects built against different header versions disagree about where members live and corrupt
+    // each other's memory; stop before any of it runs.
+    if (sizeof(CaptureOverlay) != CaptureOverlayObjectSize()) {
+        ::MessageBoxW(nullptr, L"Pellic was linked from object files of different versions. Rebuild from a clean build directory.",
+                      L"Pellic", MB_OK | MB_ICONERROR);
+        return 3;
+    }
     hInst_ = hInstance ? hInstance : ::GetModuleHandleW(nullptr);
     options_ = options;
     shuttingDown_ = false;
+
+    if (options_.enableTestIpc) {
+        wchar_t blank[4]{};
+        if (::GetEnvironmentVariableW(L"PELLIC_TEST_BLANK_SCREEN", blank, 4) == 1 && blank[0] == L'1') {
+            ImageBuffer::SetBlankScreenFallbackForTest(true);
+        }
+    }
 
     if (!options_.storageDir.empty()) {
         SetStorageDirOverrideForTest(options_.storageDir);

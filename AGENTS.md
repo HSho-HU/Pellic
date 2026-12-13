@@ -20,6 +20,8 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+Every object is made to depend on every header (`OBJECT_DEPENDS` in `CMakeLists.txt`, checked by the `pellic_build_deps` test) because Ninja's `/showIncludes` header tracking breaks when CMake stored a wrongly decoded prefix; stale objects then disagree about class layouts and corrupt memory (the first-screenshot crash). Release builds also write `build\Pellic.pdb` (never packaged) to map WER fault offsets. After pulling on a machine that built with an older tree, delete the build directory once.
+
 ## Architecture Reference
 
 See `docs/architecture.md` for module boundaries, shared headers, and memory lifecycle rules.

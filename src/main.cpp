@@ -145,6 +145,11 @@ int WINAPI wWinMain(
     }
 
     const pellic::AppOptions options = ParseCommandLineOptions();
+    if (sizeof(pellic::PellicApp) != pellic::PellicAppObjectSize()) {
+        ::MessageBoxW(nullptr, L"Pellic was linked from object files of different versions. Rebuild from a clean build directory.",
+                      L"Pellic", MB_OK | MB_ICONERROR);
+        return 3;
+    }
     pellic::PellicApp app;
     return app.Run(hInstance, options);
 }

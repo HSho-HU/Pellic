@@ -30,6 +30,7 @@
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
 #include "core/window_snap.h"
+#include "ui/capture_overlay.h"
 #include "ui/editor_window.h"
 #include "ui/ole_drag_drop.h"
 #include "ui/theme.h"
@@ -93,6 +94,13 @@ void GetPixelBGRA(const pellic::ImageBuffer& buf, int x, int y, uint8_t& b, uint
     g = p[1];
     r = p[2];
     a = p[3];
+}
+
+// The overlay is a member of PellicApp; a translation unit built against a stale header would place
+// (and write) its members elsewhere than capture_overlay.cpp does.
+void TestClassLayoutAgreesAcrossTranslationUnits() {
+    std::printf("Running TestClassLayoutAgreesAcrossTranslationUnits...\n");
+    ASSERT_EQ(sizeof(pellic::CaptureOverlay), pellic::CaptureOverlayObjectSize());
 }
 
 void TestWinUtilsAndTheme() {
@@ -2122,6 +2130,7 @@ void TestElementSnapLogic() {
 }
 
 int main() {
+    TestClassLayoutAgreesAcrossTranslationUnits();
     TestWinUtilsAndTheme();
     TestGdiplusScopeAndMemoryTrim();
     TestImageBufferOperations();
