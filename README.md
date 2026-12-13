@@ -1,6 +1,6 @@
 # Pellic
 
-A lightweight screenshot tool for Windows: press `PrintScreen`, drag, and the capture is saved, copied and waiting in a small gallery you can drag from. It sits in the tray using under 10 MB of RAM.
+A lightweight screenshot and screen-recording tool for Windows: press `PrintScreen`, drag, and the capture is saved, copied and waiting in a small gallery you can drag from. `Alt`+`PrintScreen` records the screen to MP4 or GIF. It sits in the tray using under 10 MB of RAM.
 
 <p align="center">
   <img src="docs/screenshots/capture-overlay.png" alt="Capture overlay with a drag selection" width="720">
@@ -15,6 +15,9 @@ All screenshots are generated from synthetic test content (see [Screenshots](#sc
 ## Features
 
 - **Frozen capture.** `PrintScreen` freezes the whole desktop, so animations and pop-ups cannot move under the cursor. Hover to snap to a window, or drag a free rectangle with a live size label and a magnifier. Selection tracks the mouse at up to 300 fps.
+- **Instant display capture.** `Ctrl`+`PrintScreen` captures the active display and `Ctrl`+`Shift`+`PrintScreen` captures all displays, with no overlay, saved and copied like any other capture.
+- **Screen recording.** `Alt`+`PrintScreen` opens the same selection overlay, then a dashed frame with eight handles that you can still move and resize. A dark control bar (outside the region when there is room) offers a record button, the elapsed time, output size (source / 1080p / 720p / 480p), 15 / 30 / 60 fps, the video encoder (every hardware H.264 / HEVC encoder by name, or software), the format (MP4 H.264, MP4 HEVC when available, GIF), system audio and microphone with a device menu. Press the same shortcut or the stop button to finish. The frame and bar never appear in the video. Recordings go to `Videos\Pellic`; `Ctrl`+`Alt`+`PrintScreen` and `Ctrl`+`Alt`+`Shift`+`PrintScreen` record the active display or all displays. Recording runs in a separate short-lived process, so the tray stays small.
+- **Configurable shortcuts.** All six capture and recording shortcuts can be changed in the settings window; duplicates are refused and each has a reset button.
 - **Saved and copied.** Every capture is written as a JPG to `Pictures\Pellic` and copied to the clipboard.
 - **Gallery.** A dark gallery docks to the bottom-right of the primary display after each capture. Select several images (`Ctrl` / `Shift`) and drag them straight into a browser, chat app, Explorer or Office. It hides itself after a configurable delay.
 - **Quick editor.** Open any capture to crop, draw rectangles and ellipses (filled or outline), or hide details with mosaic. Overwrite the original or save a copy. Undo / redo, zoom and pan are built in.
@@ -42,11 +45,26 @@ Pellic lives in the tray. Left-click the tray icon to show or hide the gallery; 
 
 | Input | Action |
 | --- | --- |
-| `PrintScreen` | Start a capture (unmodified key only) |
+| `PrintScreen` | Start a capture |
+| `Ctrl`+`PrintScreen` | Capture the active display instantly |
+| `Ctrl`+`Shift`+`PrintScreen` | Capture all displays instantly |
 | Click | Capture the highlighted window |
 | Drag | Capture a rectangle |
 | `Enter` / `Space` | Capture the monitor under the cursor |
 | `Esc` / right-click | Cancel |
+
+### Recording
+
+| Input | Action |
+| --- | --- |
+| `Alt`+`PrintScreen` | Select a region, then set up and record it |
+| `Ctrl`+`Alt`+`PrintScreen` | Record the active display |
+| `Ctrl`+`Alt`+`Shift`+`PrintScreen` | Record all displays |
+| Drag the dashed border / handles | Move / resize the region before recording starts |
+| Record button, or the same shortcut again | Start / stop |
+| `Esc` | Cancel before recording starts |
+
+The shortcuts above are the defaults. Change them in the settings window.
 
 ### Gallery
 
@@ -55,8 +73,8 @@ Pellic lives in the tray. Left-click the tray icon to show or hide the gallery; 
 | Click, `Ctrl`+click, `Shift`+click | Select one / toggle / range |
 | `Ctrl`+`A` | Select all |
 | Drag | Drop the selected files into another app |
-| Double-click, `Enter` | Open in the editor |
-| `Ctrl`+`C` | Copy the selected image |
+| Double-click, `Enter` | Open in the editor (videos and GIFs open in the default player) |
+| `Ctrl`+`C` | Copy the selected image (videos are copied as files) |
 | `Delete` | Move the selection to the Recycle Bin |
 | `Esc` | Close the gallery |
 
@@ -79,6 +97,7 @@ Pellic lives in the tray. Left-click the tray icon to show or hide the gallery; 
 | What | Standard install | Portable mode |
 | --- | --- | --- |
 | Captures | `Pictures\Pellic` | `Pictures\Pellic` |
+| Recordings | `Videos\Pellic` | `Videos\Pellic` |
 | Settings (`settings.ini`) | `%LOCALAPPDATA%\Pellic` | `data\` next to `Pellic.exe` |
 | Thumbnail cache | `%LOCALAPPDATA%\Pellic\thumbs` | `data\thumbs` |
 
@@ -86,7 +105,7 @@ The uninstaller never deletes captures or settings.
 
 ### Portable mode
 
-If a file named `portable` (no extension) exists next to `Pellic.exe`, Pellic keeps its settings and thumbnail cache in a `data` folder beside the executable. The portable zip ships with this file. Delete it to switch back to the standard profile. Captures still go to `Pictures\Pellic`. "Start with Windows" still works and points at the current location of the executable.
+If a file named `portable` (no extension) exists next to `Pellic.exe`, Pellic keeps its settings and thumbnail cache in a `data` folder beside the executable. The portable zip ships with this file. Delete it to switch back to the standard profile. Captures still go to `Pictures\Pellic` and recordings to `Videos\Pellic`. "Start with Windows" still works and points at the current location of the executable.
 
 ## Build from source
 
@@ -116,4 +135,5 @@ Pellic は Windows 向けの軽量なスクリーンショットツールです�
 
 - ダウンロード: [Releases](../../releases) からインストーラー（管理者権限不要）またはポータブル版 zip を入手します。
 - ポータブル版: `Pellic.exe` と同じフォルダに拡張子なしの `portable` ファイルがあると、設定とサムネイルキャッシュを同じ場所の `data` フォルダに保存します。キャプチャは常に `Pictures\Pellic` です。
+- 録画: `Alt`+`PrintScreen` で範囲を選び、操作バーから解像度・fps・エンコーダー・形式（MP4 / GIF）・音声を選んで録画します。保存先は `Videos\Pellic` です。`Ctrl`+`PrintScreen` / `Ctrl`+`Shift`+`PrintScreen` はアクティブなディスプレイ / すべてのディスプレイを即時キャプチャします。ショートカットは設定画面で変更できます。
 - ビルド方法・ショートカット・データの保存先は上の英語セクションを参照してください。

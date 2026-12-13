@@ -7,6 +7,8 @@
 - **Key Non-Functional Constraint**: Average idle resident RAM usage must stay **under 10 MB** (both Private Working Set and Working Set). Never load Direct3D/GPU driver UMDs or retain large bitmaps / UI windows while idle in the tray.
 - **UI Policy**: Clean, dark modern Windows 11 styling. Avoid unnecessary secondary labels, taglines, or permanent explanatory text; let layout, spacing, clear icons, and concise action labels communicate.
 
+- **Recording** runs only in the short-lived `Pellic.exe --record-session=...` child (`src/recorder/`, library `pellic_recorder`, delay-loaded Media Foundation / D3D11 / DXGI). Never call recorder code from the tray, and never let the tray load `mfplat`, `d3d*`, `dxgi` or GPU drivers; `tests/bench_memory.ps1` audits this. Hotkeys are configurable (`src/core/hotkeys.*`, settings.ini `hotkey_*`); recordings go to `Videos\Pellic`. `tests/test_record.cpp` records for real and skips with `PELLIC_CI=1` or without an input desktop (`PELLIC_FORCE_REC_TESTS=1` forces it).
+
 ## Build & Test Commands
 
 Run inside a VS 2022 Developer Command Prompt / `vcvars64.bat` environment:

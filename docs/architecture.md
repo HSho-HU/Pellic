@@ -179,6 +179,15 @@ The coordinator window registers a unique window class `Pellic_Coordinator_Wnd` 
 - `WM_APP + 3`: Hide gallery window
 - `WM_APP + 4`: Trigger instant test capture of a specified rect (used only when launched with `--enable-test-ipc` for automated E2E / RAM verification)
 - `WM_APP + 5`: Exit cleanly
+- `WM_APP + 11`: Start a recording of a region at the virtual-screen origin (`wParam` = auto-stop ms, `lParam` = width | height << 16); test IPC only
+
+### Hotkeys and the recorder process
+
+- `src/core/hotkeys.*` owns the hotkey model (`Hotkey{vk, mods}`, six `HotkeyAction`s, parsing/formatting, duplicate detection). The tray's single `WH_KEYBOARD_LL` hook matches the configured combinations exactly, swallows the key and its key-up, and masks Alt/Win menu activation. While the settings window is recording a key, the hook forwards it as `WM_APP + 40`.
+- Recording never runs in the tray. The tray picks the region (same overlay), then starts `Pellic.exe --record-session=<token>` (`src/core/record_args.*`: `key=value` pairs, percent-encoded). One session at a time; the tray waits on the process handle (`WM_APP + 32` on exit) and shows the gallery with the new file. The child reports the saved path with `WM_COPYDATA`. A second record hotkey posts the registered message `Pellic_RecordToggle` to the child's bar window (`Pellic_RecordBar_Wnd`): stop while recording, bring forward before. The child does not take the single-instance lock.
+- `src/recorder/` (static library `pellic_recorder`, used only by the child processes): `desktop_capture` (DXGI Desktop Duplication per output, composited, GDI fallback, cursor drawn), `mf_writer` (Media Foundation sink writer, hardware MFT with D3D11 manager, software fallback), `gif_writer` (WIC), `audio_capture` (WASAPI loopback / microphone, mixed to AAC 48 kHz stereo), `recorder_engine` (constant-frame-rate pacing), `session_ui` (dashed frame, control bar, both `WDA_EXCLUDEFROMCAPTURE`, never activated). Media Foundation and Direct3D/DXGI are linked with `/DELAYLOAD`, so `Pellic.exe` itself never maps them; `tests/bench_memory.ps1` checks the tray's loaded modules after a recording.
+- `Pellic.exe --video-thumb=<token>` writes a poster JPEG of an MP4 for the gallery (the tray must not load Media Foundation). GIFs are decoded with WIC directly.
+- `src/core/bar_placement.*` is the pure control-bar placement rule (below, above, right, left, then inside the region); `src/core/monitor_select.*` picks the active monitor.
 
 ## 6. Legacy Name Migration (`src/core/migration.*`)
 
