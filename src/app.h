@@ -2,11 +2,14 @@
 
 #include <windows.h>
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "core/hotkeys.h"
 #include "core/image_buffer.h"
+#include "core/record_args.h"
 #include "core/settings.h"
 #include "ui/capture_overlay.h"
 #include "ui/editor_window.h"
@@ -24,6 +27,14 @@ struct AppOptions {
     bool replaceExisting = false;
     bool noAutoElevate = false;
     std::optional<UINT> autoHideMs;
+};
+
+// Handed to the thread-pool wait that reports the recorder child's exit back to the tray.
+struct RecordWaitContext {
+    HWND hwnd = nullptr;
+    DWORD pid = 0;
+    HANDLE process = nullptr;
+    UINT message = 0;
 };
 
 class PellicApp {
@@ -47,7 +58,13 @@ private:
     static constexpr UINT kMsgTestCancelCapture = WM_APP + 8;
     static constexpr UINT kMsgTestOpenSettings = WM_APP + 9;
     static constexpr UINT kMsgTestCloseSettings = WM_APP + 10;
+    static constexpr UINT kMsgTestStartRecording = WM_APP + 11;
     static constexpr UINT kMsgTrayCallback = WM_APP + 20;
+    static constexpr UINT kMsgHotkey = WM_APP + 30;
+    static constexpr UINT kMsgRecordExited = WM_APP + 32;
+
+    // What a pending (gallery-hide delayed) or running capture does once it can start.
+    enum class CaptureKind { RegionScreenshot, ActiveDisplay, AllDisplays, RegionRecording };
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
@@ -61,9 +78,22 @@ private:
     void InstallKeyboardHook();
     void UninstallKeyboardHook() noexcept;
 
-    void StartCapture();
+    void OnHotkey(HotkeyAction action);
+    void StartCapture(CaptureKind kind = CaptureKind::RegionScreenshot);
+    void RunPendingCapture();
     void ExecuteCaptureSnapshot();
+    void ExecuteInstantCapture(CaptureKind kind);
     void OnCaptureFinished(CaptureResult result);
+    void FinishScreenshot(ImageBuffer& image);
+    bool IsBusyCapturing() const noexcept;
+
+    void StartRecordingFlow(HotkeyAction action);
+    bool LaunchRecordSession(const RECT& rect, RecordPreset preset, bool autoStart = false, uint32_t autoStopMs = 0);
+    void NotifyRecordSessionToggle();
+    void OnRecordSessionExited(DWORD pid, DWORD exitCode);
+    void ClearRecordWait() noexcept;
+    bool HasRecordSession() const noexcept { return recordProcess_ != nullptr; }
+    void ApplyHotkeySettings();
     LRESULT HandleTestCapture(WPARAM wParam, LPARAM lParam);
     void OpenSettings();
 
@@ -89,8 +119,20 @@ private:
 
     bool trayIconAdded_ = false;
     bool trayMenuOpen_ = false;
-    bool swallowedPrintScreen_ = false;
+    uint32_t swallowedVk_ = 0;
     bool pendingCapture_ = false;
+    CaptureKind pendingKind_ = CaptureKind::RegionScreenshot;
+    CaptureKind overlayKind_ = CaptureKind::RegionScreenshot;
+    RECT pendingTargetRect_{};          // active-display rect chosen when the shortcut was pressed
+    HotkeySet hotkeys_ = HotkeySet::Defaults();
+    HWND keyCaptureHwnd_ = nullptr;     // settings window while it records a new shortcut
+
+    HANDLE recordProcess_ = nullptr;    // the running recorder child (one session at a time)
+    HANDLE recordWait_ = nullptr;       // thread-pool wait on recordProcess_
+    DWORD recordPid_ = 0;
+    UINT recordToggleMsg_ = 0;
+    std::unique_ptr<RecordWaitContext> recordWaitCtx_;
+    std::wstring recordResultPath_;     // path reported by the child via WM_COPYDATA
     bool shuttingDown_ = false;
 
     ImageBuffer frozenScreen_;

@@ -8,6 +8,7 @@
 
 #include "core/memory_trim.h"
 #include "core/migration.h"
+#include "core/monitor_select.h"
 #include "core/storage.h"
 #include "core/window_snap.h"
 #include "resource.h"
@@ -32,6 +33,7 @@ constexpr UINT kCmdOpenGallery = 1002;
 constexpr UINT kCmdOpenFolder = 1003;
 constexpr UINT kCmdSettings = 1004;
 constexpr UINT kCmdExit = 1005;
+constexpr UINT kCmdRecord = 1006;
 
 constexpr int kDefaultTestCaptureWidth = 320;
 constexpr int kDefaultTestCaptureHeight = 240;
@@ -74,6 +76,7 @@ int PellicApp::Run(HINSTANCE hInstance, const AppOptions& options) {
     MigrateLegacyProfileAtStartup();
 
     settings_ = LoadSettings();
+    ApplyHotkeySettings();
     if (options_.autoHideMs.has_value()) {
         gallery_.SetAutoHideDurationMs(*options_.autoHideMs);
     } else {
@@ -169,31 +172,77 @@ LRESULT CALLBACK PellicApp::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     return ::DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+namespace {
+
+bool IsModifierVk(DWORD vk) noexcept {
+    switch (vk) {
+    case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+    case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+    case VK_MENU: case VK_LMENU: case VK_RMENU:
+    case VK_LWIN: case VK_RWIN:
+        return true;
+    default:
+        return false;
+    }
+}
+
+uint32_t CurrentModifiers() noexcept {
+    uint32_t mods = 0;
+    if (::GetAsyncKeyState(VK_CONTROL) & 0x8000) mods |= kModCtrl;
+    if (::GetAsyncKeyState(VK_MENU) & 0x8000) mods |= kModAlt;
+    if (::GetAsyncKeyState(VK_SHIFT) & 0x8000) mods |= kModShift;
+    if ((::GetAsyncKeyState(VK_LWIN) & 0x8000) || (::GetAsyncKeyState(VK_RWIN) & 0x8000)) mods |= kModWin;
+    return mods;
+}
+
+// Alt or Win released without any other key reaching the system would open the menu bar or the
+// Start menu. A swallowed shortcut hides its key from the system, so a harmless unassigned key
+// stroke stands in for it.
+void MaskMenuActivation(uint32_t mods) noexcept {
+    if ((mods & (kModAlt | kModWin)) == 0) {
+        return;
+    }
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = 0xE8;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = 0xE8;
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    ::SendInput(2, inputs, sizeof(INPUT));
+}
+
+}  // namespace
+
 LRESULT CALLBACK PellicApp::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     PellicApp* self = s_instance_;
-    if (nCode == HC_ACTION && self != nullptr && lParam != 0) {
+    if (nCode == HC_ACTION && self != nullptr && lParam != 0 && self->hwnd_ != nullptr && !self->shuttingDown_) {
         const auto* kbd = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-        if (kbd->vkCode == VK_SNAPSHOT) {
-            if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
-                const bool ctrlDown = (::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-                const bool altDown = (::GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-                const bool shiftDown = (::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                const bool lwinDown = (::GetAsyncKeyState(VK_LWIN) & 0x8000) != 0;
-                const bool rwinDown = (::GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
-                if (!ctrlDown && !altDown && !shiftDown && !lwinDown && !rwinDown) {
-                    self->swallowedPrintScreen_ = true;
-                    if (self->hwnd_ && !self->shuttingDown_ &&
-                        !self->captureOverlay_.IsActive() && !self->pendingCapture_) {
-                        ::PostMessageW(self->hwnd_, kMsgStartCapture, 0, 0);
-                    }
-                    return 1;
+        const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+        const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+        const DWORD vk = kbd->vkCode;
+
+        if (isDown && !IsModifierVk(vk)) {
+            const uint32_t mods = CurrentModifiers();
+            if (self->keyCaptureHwnd_ != nullptr) {
+                // The settings window is recording a new shortcut: it gets every non-modifier key.
+                if (self->swallowedVk_ != vk) {
+                    self->swallowedVk_ = vk;
+                    ::PostMessageW(self->keyCaptureHwnd_, kMsgSettingsKeyCapture, vk, mods);
                 }
-            } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
-                if (self->swallowedPrintScreen_) {
-                    self->swallowedPrintScreen_ = false;
-                    return 1;
-                }
+                return 1;
             }
+            const Hotkey pressed{vk, mods};
+            if (const auto action = self->hotkeys_.Find(pressed)) {
+                if (self->swallowedVk_ != vk) {  // auto-repeat of a held shortcut is swallowed silently
+                    self->swallowedVk_ = vk;
+                    MaskMenuActivation(mods);
+                    ::PostMessageW(self->hwnd_, kMsgHotkey, static_cast<WPARAM>(*action), 0);
+                }
+                return 1;
+            }
+        } else if (isUp && self->swallowedVk_ != 0 && self->swallowedVk_ == vk) {
+            self->swallowedVk_ = 0;
+            return 1;
         }
     }
     return ::CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -265,6 +314,45 @@ LRESULT PellicApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case kMsgStartCapture:
         StartCapture();
         return 0;
+
+    case kMsgHotkey:
+        if (!shuttingDown_ && wParam < static_cast<WPARAM>(kHotkeyActionCount)) {
+            OnHotkey(HotkeyActionAt(static_cast<int>(wParam)));
+        }
+        return 0;
+
+    case kMsgRecordExited:
+        OnRecordSessionExited(static_cast<DWORD>(wParam), static_cast<DWORD>(lParam));
+        return 0;
+
+    case WM_COPYDATA: {
+        // The recorder child reports the saved file (UTF-16 path) just before it exits.
+        const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
+        if (cds != nullptr && cds->dwData == 0x50454C31 /* 'PEL1' */ && cds->lpData != nullptr &&
+            cds->cbData >= sizeof(wchar_t) && cds->cbData <= 32768 * sizeof(wchar_t)) {
+            const auto* chars = static_cast<const wchar_t*>(cds->lpData);
+            recordResultPath_.assign(chars, cds->cbData / sizeof(wchar_t));
+            while (!recordResultPath_.empty() && recordResultPath_.back() == L'\0') {
+                recordResultPath_.pop_back();
+            }
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    case kMsgTestStartRecording: {
+        if (!options_.enableTestIpc || IsBusyCapturing() || HasRecordSession()) {
+            return 0;
+        }
+        RECT virtualRect{};
+        virtualRect.left = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
+        virtualRect.top = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int w = (std::min)(static_cast<int>(lParam & 0xFFFF) == 0 ? 320 : static_cast<int>(lParam & 0xFFFF), ::GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        const int h = (std::min)(static_cast<int>((lParam >> 16) & 0xFFFF) == 0 ? 240 : static_cast<int>((lParam >> 16) & 0xFFFF), ::GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        virtualRect.right = virtualRect.left + w;
+        virtualRect.bottom = virtualRect.top + h;
+        return LaunchRecordSession(virtualRect, RecordPreset::Region, true, static_cast<uint32_t>(wParam)) ? 1 : 0;
+    }
 
     case kMsgShowGallery:
         if (!captureOverlay_.IsActive() && !pendingCapture_) {
@@ -341,7 +429,7 @@ LRESULT PellicApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             ::KillTimer(hwnd_, kTimerCaptureAfterGalleryHide);
             pendingCapture_ = false;
             if (!shuttingDown_ && !captureOverlay_.IsActive()) {
-                ExecuteCaptureSnapshot();
+                RunPendingCapture();
             }
             return 0;
         }
@@ -361,6 +449,7 @@ LRESULT PellicApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         pendingCapture_ = false;
         UninstallKeyboardHook();
         RemoveTrayIcon();
+        ClearRecordWait();
         captureOverlay_.Cancel();
         gallery_.HideAndRelease();
         editor_.CloseAndRelease();
@@ -496,7 +585,12 @@ void PellicApp::ShowTrayContextMenu() {
     const bool busyCapturing = captureOverlay_.IsActive() || pendingCapture_;
     const UINT actionFlags = MF_STRING | (busyCapturing ? MF_GRAYED : 0u);
 
-    ::AppendMenuW(menu.get(), actionFlags, kCmdCapture, L"\u753b\u9762\u3092\u30ad\u30e3\u30d7\u30c1\u30e3 (PrintScreen)");
+    const std::wstring captureLabel =
+        L"\u753b\u9762\u3092\u30ad\u30e3\u30d7\u30c1\u30e3 (" + FormatHotkeyWide(hotkeys_[HotkeyAction::CaptureRegion]) + L")";
+    const std::wstring recordLabel =
+        L"\u753b\u9762\u3092\u9332\u753b (" + FormatHotkeyWide(hotkeys_[HotkeyAction::RecordRegion]) + L")";
+    ::AppendMenuW(menu.get(), actionFlags, kCmdCapture, captureLabel.c_str());
+    ::AppendMenuW(menu.get(), MF_STRING | ((busyCapturing && !HasRecordSession()) ? MF_GRAYED : 0u), kCmdRecord, recordLabel.c_str());
     ::AppendMenuW(menu.get(), actionFlags, kCmdOpenGallery, L"\u30ae\u30e3\u30e9\u30ea\u30fc\u3092\u958b\u304f");
     ::AppendMenuW(menu.get(), MF_STRING, kCmdOpenFolder, L"\u4fdd\u5b58\u30d5\u30a9\u30eb\u30c0\u3092\u958b\u304f");
     ::AppendMenuW(menu.get(), MF_STRING, kCmdSettings, L"\u8a2d\u5b9a...");
@@ -522,6 +616,9 @@ void PellicApp::ShowTrayContextMenu() {
     switch (cmd) {
     case kCmdCapture:
         ::PostMessageW(hwnd_, kMsgStartCapture, 0, 0);
+        break;
+    case kCmdRecord:
+        StartRecordingFlow(HotkeyAction::RecordRegion);
         break;
     case kCmdOpenGallery:
         if (!captureOverlay_.IsActive() && !pendingCapture_) {
@@ -551,7 +648,7 @@ void PellicApp::InstallKeyboardHook() {
         return;
     }
     s_instance_ = this;
-    swallowedPrintScreen_ = false;
+    swallowedVk_ = 0;
     keyboardHook_ = ::SetWindowsHookExW(WH_KEYBOARD_LL, &PellicApp::LowLevelKeyboardProc, hInst_, 0);
 }
 
@@ -560,18 +657,105 @@ void PellicApp::UninstallKeyboardHook() noexcept {
         ::UnhookWindowsHookEx(keyboardHook_);
         keyboardHook_ = nullptr;
     }
-    swallowedPrintScreen_ = false;
+    swallowedVk_ = 0;
     if (s_instance_ == this) {
         s_instance_ = nullptr;
     }
 }
 
-void PellicApp::StartCapture() {
-    if (shuttingDown_ || !hwnd_ || captureOverlay_.IsActive() || pendingCapture_) {
+namespace {
+
+bool IsShellDesktopWindow(HWND hwnd) noexcept {
+    wchar_t cls[64]{};
+    ::GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+    return ::wcscmp(cls, L"Progman") == 0 || ::wcscmp(cls, L"WorkerW") == 0 ||
+           ::wcscmp(cls, L"Shell_TrayWnd") == 0 || ::wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+}
+
+// Rectangle of the monitor holding the foreground window (never one of our own windows or the
+// desktop shell), else the monitor under the cursor.
+RECT ComputeActiveMonitorRect() {
+    const std::vector<RECT> monitors = EnumerateMonitorRects();
+
+    RECT fgRect{};
+    const RECT* fgPtr = nullptr;
+    HWND fg = ::GetForegroundWindow();
+    if (fg != nullptr && ::IsWindowVisible(fg) && !::IsIconic(fg) && !IsShellDesktopWindow(fg)) {
+        DWORD pid = 0;
+        ::GetWindowThreadProcessId(fg, &pid);
+        if (pid != ::GetCurrentProcessId()) {
+            if (SUCCEEDED(::DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &fgRect, sizeof(fgRect))) ||
+                ::GetWindowRect(fg, &fgRect)) {
+                fgPtr = &fgRect;
+            }
+        }
+    }
+
+    POINT cursor{};
+    ::GetCursorPos(&cursor);
+    const int idx = SelectActiveMonitorIndex(monitors, fgPtr, cursor);
+    if (idx >= 0) {
+        return monitors[static_cast<size_t>(idx)];
+    }
+    return RECT{
+        ::GetSystemMetrics(SM_XVIRTUALSCREEN),
+        ::GetSystemMetrics(SM_YVIRTUALSCREEN),
+        ::GetSystemMetrics(SM_XVIRTUALSCREEN) + ::GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        ::GetSystemMetrics(SM_YVIRTUALSCREEN) + ::GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+}
+
+RECT VirtualDesktopRect() noexcept {
+    return RECT{
+        ::GetSystemMetrics(SM_XVIRTUALSCREEN),
+        ::GetSystemMetrics(SM_YVIRTUALSCREEN),
+        ::GetSystemMetrics(SM_XVIRTUALSCREEN) + ::GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        ::GetSystemMetrics(SM_YVIRTUALSCREEN) + ::GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+}
+
+}  // namespace
+
+bool PellicApp::IsBusyCapturing() const noexcept {
+    return captureOverlay_.IsActive() || pendingCapture_;
+}
+
+void PellicApp::OnHotkey(HotkeyAction action) {
+    if (shuttingDown_ || !hwnd_ || keyCaptureHwnd_ != nullptr) {
+        return;
+    }
+    if (IsRecordAction(action)) {
+        StartRecordingFlow(action);
+        return;
+    }
+    if (HasRecordSession()) {
+        return;  // a screenshot taken now would end up in the video
+    }
+    switch (action) {
+    case HotkeyAction::CaptureRegion:
+        StartCapture(CaptureKind::RegionScreenshot);
+        break;
+    case HotkeyAction::CaptureActiveDisplay:
+        StartCapture(CaptureKind::ActiveDisplay);
+        break;
+    case HotkeyAction::CaptureAllDisplays:
+        StartCapture(CaptureKind::AllDisplays);
+        break;
+    default:
+        break;
+    }
+}
+
+void PellicApp::StartCapture(CaptureKind kind) {
+    if (shuttingDown_ || !hwnd_ || IsBusyCapturing()) {
         return;
     }
 
     ::KillTimer(hwnd_, kTimerIdleTrimFollowup);
+
+    pendingKind_ = kind;
+    if (kind == CaptureKind::ActiveDisplay) {
+        // Decided now, while the foreground window is still the one the user was working in.
+        pendingTargetRect_ = ComputeActiveMonitorRect();
+    }
 
     if (gallery_.IsVisible()) {
         gallery_.HideAndRelease();
@@ -581,7 +765,51 @@ void PellicApp::StartCapture() {
         return;
     }
 
-    ExecuteCaptureSnapshot();
+    RunPendingCapture();
+}
+
+void PellicApp::RunPendingCapture() {
+    switch (pendingKind_) {
+    case CaptureKind::ActiveDisplay:
+    case CaptureKind::AllDisplays:
+        ExecuteInstantCapture(pendingKind_);
+        break;
+    case CaptureKind::RegionScreenshot:
+    case CaptureKind::RegionRecording:
+        overlayKind_ = pendingKind_;
+        ExecuteCaptureSnapshot();
+        break;
+    }
+}
+
+void PellicApp::ExecuteInstantCapture(CaptureKind kind) {
+    if (shuttingDown_ || !hwnd_) {
+        return;
+    }
+
+    RECT virtualRect{};
+    ImageBuffer screen = ImageBuffer::CaptureVirtualScreen(virtualRect);
+    if (screen.Empty()) {
+        MaybeTrimIdleMemory();
+        return;
+    }
+
+    ImageBuffer shot;
+    if (kind == CaptureKind::ActiveDisplay) {
+        RECT local = pendingTargetRect_;
+        ::OffsetRect(&local, -virtualRect.left, -virtualRect.top);
+        shot = screen.Crop(local);
+    } else {
+        // Every monitor, stitched so mixed resolutions leave no black bands.
+        shot = screen.CropAndStitchMonitors(virtualRect, virtualRect, EnumerateMonitorRects());
+    }
+    screen.Reset();
+
+    if (shot.Empty()) {
+        MaybeTrimIdleMemory();
+        return;
+    }
+    FinishScreenshot(shot);
 }
 
 void PellicApp::ExecuteCaptureSnapshot() {
@@ -596,18 +824,7 @@ void PellicApp::ExecuteCaptureSnapshot() {
         return;
     }
     frozenVirtualRect_ = virtualRect;
-    frozenMonitorRects_.clear();
-    ::EnumDisplayMonitors(
-        nullptr,
-        nullptr,
-        [](HMONITOR, HDC, LPRECT lprcMonitor, LPARAM dwData) -> BOOL {
-            if (lprcMonitor) {
-                auto* rects = reinterpret_cast<std::vector<RECT>*>(dwData);
-                rects->push_back(*lprcMonitor);
-            }
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&frozenMonitorRects_));
+    frozenMonitorRects_ = EnumerateMonitorRects();
 
     std::vector<WindowSnapRect> windows = CaptureVisibleWindowRects(hwnd_);
     const bool started = captureOverlay_.Start(
@@ -633,6 +850,9 @@ void PellicApp::OnCaptureFinished(CaptureResult result) {
     std::vector<RECT> localMonitors = std::move(frozenMonitorRects_);
     frozenMonitorRects_.clear();
 
+    const CaptureKind kind = overlayKind_;
+    overlayKind_ = CaptureKind::RegionScreenshot;
+
     if (shuttingDown_) {
         localFrozen.Reset();
         return;
@@ -641,6 +861,16 @@ void PellicApp::OnCaptureFinished(CaptureResult result) {
     if (!result.accepted) {
         localFrozen.Reset();
         MaybeTrimIdleMemory();
+        return;
+    }
+
+    if (kind == CaptureKind::RegionRecording) {
+        // The selection becomes the recorder's region; no image is saved.
+        localFrozen.Reset();
+        localMonitors.clear();
+        if (!LaunchRecordSession(result.screenRect, RecordPreset::Region)) {
+            MaybeTrimIdleMemory();
+        }
         return;
     }
 
@@ -655,17 +885,187 @@ void PellicApp::OnCaptureFinished(CaptureResult result) {
         MaybeTrimIdleMemory();
         return;
     }
+    FinishScreenshot(cropped);
+}
 
+void PellicApp::FinishScreenshot(ImageBuffer& image) {
     const std::wstring savedPath = GenerateNewCapturePath();
-    const bool saved = !savedPath.empty() && cropped.SaveAsJpeg(savedPath, 92);
-    cropped.CopyToClipboard(hwnd_);
-    cropped.Reset();
+    const bool saved = !savedPath.empty() && image.SaveAsJpeg(savedPath, 92);
+    image.CopyToClipboard(hwnd_);
+    image.Reset();
 
     if (saved) {
         gallery_.Show(hInst_, hwnd_, MakeGalleryCallbacks(), true, savedPath);
     } else {
         MaybeTrimIdleMemory();
     }
+}
+
+// ---- Recording: the tray only selects the region and launches/observes the recorder child ----
+
+void PellicApp::StartRecordingFlow(HotkeyAction action) {
+    if (HasRecordSession()) {
+        NotifyRecordSessionToggle();
+        return;
+    }
+    if (IsBusyCapturing()) {
+        return;
+    }
+    ::KillTimer(hwnd_, kTimerIdleTrimFollowup);
+
+    switch (action) {
+    case HotkeyAction::RecordRegion:
+        StartCapture(CaptureKind::RegionRecording);
+        break;
+    case HotkeyAction::RecordActiveDisplay: {
+        const RECT target = ComputeActiveMonitorRect();
+        if (gallery_.IsVisible()) {
+            gallery_.HideAndRelease();
+        }
+        if (!LaunchRecordSession(target, RecordPreset::ActiveDisplay)) {
+            MaybeTrimIdleMemory();
+        }
+        break;
+    }
+    case HotkeyAction::RecordAllDisplays:
+        if (gallery_.IsVisible()) {
+            gallery_.HideAndRelease();
+        }
+        if (!LaunchRecordSession(VirtualDesktopRect(), RecordPreset::AllDisplays)) {
+            MaybeTrimIdleMemory();
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+namespace {
+
+void CALLBACK RecordProcessExitedCallback(PVOID context, BOOLEAN /*timedOut*/) {
+    auto* ctx = static_cast<RecordWaitContext*>(context);
+    DWORD code = 1;
+    ::GetExitCodeProcess(ctx->process, &code);
+    ::PostMessageW(ctx->hwnd, ctx->message, static_cast<WPARAM>(ctx->pid), static_cast<LPARAM>(code));
+}
+
+}  // namespace
+
+bool PellicApp::LaunchRecordSession(const RECT& rect, RecordPreset preset, bool autoStart, uint32_t autoStopMs) {
+    if (shuttingDown_ || !hwnd_ || HasRecordSession()) {
+        return false;
+    }
+    const std::wstring exePath = GetCurrentExecutablePath();
+    if (exePath.empty()) {
+        return false;
+    }
+
+    RecordSessionArgs args;
+    args.rect = rect;
+    args.preset = preset;
+    args.ownerHwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd_));
+    args.storageDir = options_.storageDir;
+    args.settingsPath = options_.settingsPath;
+    args.autoStart = autoStart;
+    args.autoStopMs = autoStopMs;
+
+    std::wstring cmdLine = L"\"" + exePath + L"\" \"" + kRecordSessionSwitch + SerializeRecordArgs(args) + L"\"";
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!::CreateProcessW(exePath.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    ::CloseHandle(pi.hThread);
+
+    recordProcess_ = pi.hProcess;
+    recordPid_ = pi.dwProcessId;
+    recordResultPath_.clear();
+    recordWaitCtx_ = std::make_unique<RecordWaitContext>();
+    recordWaitCtx_->hwnd = hwnd_;
+    recordWaitCtx_->pid = pi.dwProcessId;
+    recordWaitCtx_->process = pi.hProcess;
+    recordWaitCtx_->message = kMsgRecordExited;
+    if (!::RegisterWaitForSingleObject(
+            &recordWait_,
+            recordProcess_,
+            &RecordProcessExitedCallback,
+            recordWaitCtx_.get(),
+            INFINITE,
+            WT_EXECUTEONLYONCE)) {
+        recordWait_ = nullptr;
+        ::CloseHandle(recordProcess_);
+        recordProcess_ = nullptr;
+        recordPid_ = 0;
+        recordWaitCtx_.reset();
+        return false;
+    }
+    return true;
+}
+
+void PellicApp::NotifyRecordSessionToggle() {
+    if (recordToggleMsg_ == 0) {
+        recordToggleMsg_ = ::RegisterWindowMessageW(kRecordToggleMessageName);
+    }
+    struct Find {
+        DWORD pid;
+        HWND hwnd;
+    } find{recordPid_, nullptr};
+    ::EnumWindows(
+        [](HWND wnd, LPARAM lp) -> BOOL {
+            auto* f = reinterpret_cast<Find*>(lp);
+            DWORD pid = 0;
+            ::GetWindowThreadProcessId(wnd, &pid);
+            if (pid != f->pid) {
+                return TRUE;
+            }
+            wchar_t cls[64]{};
+            ::GetClassNameW(wnd, cls, static_cast<int>(std::size(cls)));
+            if (::wcscmp(cls, kRecordBarClassName) == 0) {
+                f->hwnd = wnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&find));
+    if (find.hwnd != nullptr) {
+        ::PostMessageW(find.hwnd, recordToggleMsg_, 0, 0);
+    }
+}
+
+void PellicApp::ClearRecordWait() noexcept {
+    if (recordWait_ != nullptr) {
+        // Blocks until a running callback has returned, so the context can be freed safely.
+        ::UnregisterWaitEx(recordWait_, INVALID_HANDLE_VALUE);
+        recordWait_ = nullptr;
+    }
+    recordWaitCtx_.reset();
+}
+
+void PellicApp::OnRecordSessionExited(DWORD pid, DWORD exitCode) {
+    if (pid != recordPid_ || recordProcess_ == nullptr) {
+        return;
+    }
+    ClearRecordWait();
+    ::CloseHandle(recordProcess_);
+    recordProcess_ = nullptr;
+    recordPid_ = 0;
+
+    const std::wstring savedPath = std::move(recordResultPath_);
+    recordResultPath_.clear();
+    if (shuttingDown_) {
+        return;
+    }
+    if (exitCode == 0) {
+        gallery_.Show(hInst_, hwnd_, MakeGalleryCallbacks(), true, savedPath);
+    } else {
+        MaybeTrimIdleMemory();
+    }
+}
+
+void PellicApp::ApplyHotkeySettings() {
+    hotkeys_ = SanitizeHotkeySet(settings_.hotkeys);
 }
 
 LRESULT PellicApp::HandleTestCapture(WPARAM wParam, LPARAM lParam) {
@@ -768,9 +1168,17 @@ EditorCallbacks PellicApp::MakeEditorCallbacks() {
 
 SettingsCallbacks PellicApp::MakeSettingsCallbacks() {
     SettingsCallbacks cb;
+    cb.onKeyCaptureChanged = [this](HWND captureHwnd) {
+        keyCaptureHwnd_ = captureHwnd;
+        swallowedVk_ = 0;
+    };
     cb.onSettingsChanged = [this](const AppSettings& updated) {
+        // The recorder child saves its own bar choices; keep whatever is on disk for those.
+        const AppSettings onDisk = LoadSettings();
         settings_ = updated;
+        settings_.record = onDisk.record;
         SaveSettings(settings_);
+        ApplyHotkeySettings();
         gallery_.SetAutoHideDurationMs(updated.galleryAutoHideMs);
         SyncStartupRegistration(updated.launchAtStartup, IsProcessElevated());
     };

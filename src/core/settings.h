@@ -5,12 +5,17 @@
 #include <cstdint>
 #include <string>
 
+#include "core/hotkeys.h"
+#include "core/record_options.h"
+
 namespace pellic {
 
 struct AppSettings {
     bool captureElevatedApps = false;  // Run elevated so PrintScreen WH_KEYBOARD_LL works over admin windows (UIPI)
     uint32_t galleryAutoHideMs = 7000; // 0 = disabled (stay open until closed), otherwise e.g. 5000 / 7000 / 10000
     bool launchAtStartup = false;
+    HotkeySet hotkeys = HotkeySet::Defaults();  // global shortcuts (settings window)
+    RecordOptions record;                       // last choices made in the recording bar
 };
 
 void SetSettingsPathOverrideForTest(const std::wstring& filePath);

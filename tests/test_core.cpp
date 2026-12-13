@@ -11,11 +11,16 @@
 #include <vector>
 
 #include "ci_env.h"
+#include "core/bar_placement.h"
 #include "core/gdiplus_scope.h"
+#include "core/hotkeys.h"
 #include "core/image_buffer.h"
 #include "core/memory_trim.h"
 #include "core/migration.h"
+#include "core/monitor_select.h"
 #include "core/portable.h"
+#include "core/record_args.h"
+#include "core/record_options.h"
 #include "core/settings.h"
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
@@ -1234,6 +1239,401 @@ void TestSettingsPersistence() {
     pellic::SetSettingsPathOverrideForTest(L"");
 }
 
+void TestHotkeyModel() {
+    std::printf("Running TestHotkeyModel...\n");
+    using pellic::Hotkey;
+    using pellic::HotkeyAction;
+    using pellic::HotkeySet;
+
+    // Defaults: every action has a distinct valid combination.
+    const HotkeySet defaults = HotkeySet::Defaults();
+    ASSERT_TRUE(!defaults.HasDuplicates());
+    ASSERT_EQ(defaults[HotkeyAction::CaptureRegion], (Hotkey{VK_SNAPSHOT, 0}));
+    ASSERT_EQ(defaults[HotkeyAction::CaptureActiveDisplay], (Hotkey{VK_SNAPSHOT, pellic::kModCtrl}));
+    ASSERT_EQ(defaults[HotkeyAction::CaptureAllDisplays], (Hotkey{VK_SNAPSHOT, pellic::kModCtrl | pellic::kModShift}));
+    ASSERT_EQ(defaults[HotkeyAction::RecordRegion], (Hotkey{VK_SNAPSHOT, pellic::kModAlt}));
+    ASSERT_EQ(defaults[HotkeyAction::RecordActiveDisplay], (Hotkey{VK_SNAPSHOT, pellic::kModCtrl | pellic::kModAlt}));
+    ASSERT_EQ(
+        defaults[HotkeyAction::RecordAllDisplays],
+        (Hotkey{VK_SNAPSHOT, pellic::kModCtrl | pellic::kModAlt | pellic::kModShift}));
+    for (int i = 0; i < pellic::kHotkeyActionCount; ++i) {
+        ASSERT_TRUE(pellic::IsValidHotkey(defaults.keys[static_cast<size_t>(i)]));
+    }
+
+    // Formatting and parsing round-trip, parsing is case/space tolerant.
+    ASSERT_EQ(pellic::FormatHotkey(Hotkey{VK_SNAPSHOT, pellic::kModCtrl | pellic::kModAlt | pellic::kModShift}),
+              std::string("Ctrl+Alt+Shift+PrtScr"));
+    ASSERT_EQ(pellic::FormatHotkey(Hotkey{'S', pellic::kModCtrl | pellic::kModWin}), std::string("Ctrl+Win+S"));
+    ASSERT_EQ(pellic::FormatHotkey(Hotkey{VK_F5, 0}), std::string("F5"));
+    ASSERT_EQ(pellic::FormatHotkey(Hotkey{0xE9, pellic::kModAlt}), std::string("Alt+0xe9"));
+    for (int i = 0; i < pellic::kHotkeyActionCount; ++i) {
+        const Hotkey hk = defaults.keys[static_cast<size_t>(i)];
+        const auto parsed = pellic::ParseHotkey(pellic::FormatHotkey(hk));
+        ASSERT_TRUE(parsed.has_value());
+        ASSERT_TRUE(parsed.has_value() && *parsed == hk);
+    }
+    const auto loose = pellic::ParseHotkey("  shift + CTRL+ prtscr ");
+    ASSERT_TRUE(loose.has_value() && *loose == (Hotkey{VK_SNAPSHOT, pellic::kModCtrl | pellic::kModShift}));
+    const auto hex = pellic::ParseHotkey("Alt+0xE9");
+    ASSERT_TRUE(hex.has_value() && *hex == (Hotkey{0xE9, pellic::kModAlt}));
+    const auto numpad = pellic::ParseHotkey("Ctrl+Num5");
+    ASSERT_TRUE(numpad.has_value() && numpad->vk == VK_NUMPAD5);
+    ASSERT_TRUE(!pellic::ParseHotkey("").has_value());
+    ASSERT_TRUE(!pellic::ParseHotkey("Ctrl+").has_value());
+    ASSERT_TRUE(!pellic::ParseHotkey("Ctrl+Alt").has_value());
+    ASSERT_TRUE(!pellic::ParseHotkey("Ctrl+A+B").has_value());
+    ASSERT_TRUE(!pellic::ParseHotkey("Ctrl+Bogus").has_value());
+    ASSERT_TRUE(!pellic::ParseHotkey("Ctrl+0x0").has_value());
+
+    // Validity: modifiers alone, Esc and bare printable keys are refused.
+    ASSERT_TRUE(!pellic::IsValidHotkey(Hotkey{0, pellic::kModCtrl}));
+    ASSERT_TRUE(!pellic::IsValidHotkey(Hotkey{VK_CONTROL, pellic::kModAlt}));
+    ASSERT_TRUE(!pellic::IsValidHotkey(Hotkey{VK_LWIN, 0}));
+    ASSERT_TRUE(!pellic::IsValidHotkey(Hotkey{VK_ESCAPE, pellic::kModCtrl}));
+    ASSERT_TRUE(!pellic::IsValidHotkey(Hotkey{'A', 0}));
+    ASSERT_TRUE(!pellic::IsValidHotkey(Hotkey{'A', pellic::kModShift}));
+    ASSERT_TRUE(!pellic::IsValidHotkey(Hotkey{VK_RETURN, 0}));
+    ASSERT_TRUE(pellic::IsValidHotkey(Hotkey{'A', pellic::kModCtrl | pellic::kModShift}));
+    ASSERT_TRUE(pellic::IsValidHotkey(Hotkey{VK_F9, 0}));
+    ASSERT_TRUE(pellic::IsValidHotkey(Hotkey{VK_SNAPSHOT, pellic::kModWin}));
+    ASSERT_TRUE(!pellic::IsValidHotkey(Hotkey{VK_SNAPSHOT, 0x10}));
+
+    // Assignment refuses duplicates and invalid keys and leaves the set untouched.
+    HotkeySet set = HotkeySet::Defaults();
+    HotkeyAction conflict = HotkeyAction::CaptureRegion;
+    ASSERT_EQ(pellic::TryAssignHotkey(set, HotkeyAction::CaptureRegion, Hotkey{VK_SNAPSHOT, pellic::kModCtrl}, &conflict),
+              pellic::HotkeyAssignResult::Duplicate);
+    ASSERT_TRUE(conflict == HotkeyAction::CaptureActiveDisplay);
+    ASSERT_EQ(set[HotkeyAction::CaptureRegion], (Hotkey{VK_SNAPSHOT, 0}));
+    ASSERT_EQ(pellic::TryAssignHotkey(set, HotkeyAction::CaptureRegion, Hotkey{'A', 0}),
+              pellic::HotkeyAssignResult::Invalid);
+    ASSERT_EQ(pellic::TryAssignHotkey(set, HotkeyAction::CaptureRegion, Hotkey{VK_F8, 0}),
+              pellic::HotkeyAssignResult::Ok);
+    ASSERT_EQ(set[HotkeyAction::CaptureRegion], (Hotkey{VK_F8, 0}));
+    // Assigning the same combination again to the same action is fine.
+    ASSERT_EQ(pellic::TryAssignHotkey(set, HotkeyAction::CaptureRegion, Hotkey{VK_F8, 0}),
+              pellic::HotkeyAssignResult::Ok);
+    // The freed default can now be taken by another action.
+    ASSERT_EQ(pellic::TryAssignHotkey(set, HotkeyAction::RecordRegion, Hotkey{VK_SNAPSHOT, 0}),
+              pellic::HotkeyAssignResult::Ok);
+    ASSERT_TRUE(!set.HasDuplicates());
+    ASSERT_TRUE(set.Find(Hotkey{VK_SNAPSHOT, 0}).has_value() &&
+                *set.Find(Hotkey{VK_SNAPSHOT, 0}) == HotkeyAction::RecordRegion);
+    ASSERT_TRUE(!set.Find(Hotkey{VK_SNAPSHOT, pellic::kModWin}).has_value());
+
+    // Sanitizing a hand-edited set: invalid and repeated entries are repaired.
+    HotkeySet broken = HotkeySet::Defaults();
+    broken[HotkeyAction::CaptureActiveDisplay] = Hotkey{'A', 0};                 // invalid -> default
+    broken[HotkeyAction::RecordRegion] = broken[HotkeyAction::CaptureRegion];    // duplicate -> default
+    const HotkeySet fixed = pellic::SanitizeHotkeySet(broken);
+    ASSERT_TRUE(!fixed.HasDuplicates());
+    ASSERT_EQ(fixed[HotkeyAction::CaptureActiveDisplay], pellic::DefaultHotkey(HotkeyAction::CaptureActiveDisplay));
+    ASSERT_EQ(fixed[HotkeyAction::RecordRegion], pellic::DefaultHotkey(HotkeyAction::RecordRegion));
+    // A collision that cannot be repaired locally returns to the defaults.
+    HotkeySet stuck = HotkeySet::Defaults();
+    stuck[HotkeyAction::CaptureRegion] = pellic::DefaultHotkey(HotkeyAction::CaptureActiveDisplay);
+    ASSERT_TRUE(!pellic::SanitizeHotkeySet(stuck).HasDuplicates());
+}
+
+void TestRecordSettingsAndHotkeysPersistence() {
+    std::printf("Running TestRecordSettingsAndHotkeysPersistence...\n");
+    const std::filesystem::path settingsPath = GetBuildTestTmpDir() / L"settings_record.ini";
+    std::error_code ec;
+    std::filesystem::remove(settingsPath, ec);
+    pellic::SetSettingsPathOverrideForTest(settingsPath.wstring());
+
+    // Defaults when the file does not exist.
+    const pellic::AppSettings defaults = pellic::LoadSettings();
+    ASSERT_TRUE(defaults.hotkeys == pellic::HotkeySet::Defaults());
+    ASSERT_TRUE(defaults.record.resolution == pellic::ResolutionPreset::Source);
+    ASSERT_EQ(defaults.record.fps, 30);
+    ASSERT_TRUE(defaults.record.format == pellic::RecordFormat::Mp4H264);
+    ASSERT_TRUE(defaults.record.systemAudio);
+    ASSERT_TRUE(!defaults.record.microphone);
+
+    pellic::AppSettings custom;
+    custom.hotkeys[pellic::HotkeyAction::CaptureRegion] = pellic::Hotkey{VK_F8, 0};
+    custom.hotkeys[pellic::HotkeyAction::RecordAllDisplays] = pellic::Hotkey{'R', pellic::kModCtrl | pellic::kModWin};
+    custom.record.resolution = pellic::ResolutionPreset::P720;
+    custom.record.fps = 60;
+    custom.record.encoder = L"Intel\u00AE Quick Sync Video H.264 Encoder MFT";
+    custom.record.format = pellic::RecordFormat::Gif;
+    custom.record.systemAudio = false;
+    custom.record.microphone = true;
+    custom.record.micDeviceId = L"{0.0.1.00000000}.{abcd-1234}";
+    ASSERT_TRUE(pellic::SaveSettings(custom));
+
+    const pellic::AppSettings loaded = pellic::LoadSettings();
+    ASSERT_TRUE(loaded.hotkeys == custom.hotkeys);
+    ASSERT_TRUE(loaded.record == custom.record);
+
+    // An ini edited by hand into a conflicting or invalid state is repaired on load.
+    {
+        std::ofstream out(settingsPath, std::ios::binary | std::ios::trunc);
+        out << "hotkey_capture_region=Ctrl+PrtScr\r\n"
+               "hotkey_capture_active_display=Ctrl+PrtScr\r\n"
+               "hotkey_record_region=A\r\n"
+               "rec_fps=44\r\n"
+               "rec_resolution=bogus\r\n"
+               "rec_format=gif\r\n";
+    }
+    const pellic::AppSettings repaired = pellic::LoadSettings();
+    ASSERT_TRUE(!repaired.hotkeys.HasDuplicates());
+    ASSERT_EQ(repaired.hotkeys[pellic::HotkeyAction::RecordRegion], pellic::DefaultHotkey(pellic::HotkeyAction::RecordRegion));
+    ASSERT_EQ(repaired.record.fps, 30);  // 44 snaps to 30
+    ASSERT_TRUE(repaired.record.resolution == pellic::ResolutionPreset::Source);
+    ASSERT_TRUE(repaired.record.format == pellic::RecordFormat::Gif);
+
+    pellic::SetSettingsPathOverrideForTest(L"");
+}
+
+void TestActiveMonitorSelection() {
+    std::printf("Running TestActiveMonitorSelection...\n");
+    // Primary 1920x1080 at the origin, a second 2560x1440 to its right and a portrait one on the left.
+    const std::vector<RECT> monitors = {
+        RECT{0, 0, 1920, 1080},
+        RECT{1920, 0, 4480, 1440},
+        RECT{-1080, -200, 0, 1720},
+    };
+    const POINT cursorOnSecond{3000, 500};
+
+    // The monitor with the largest overlap wins, whatever the cursor says.
+    const RECT inFirst{100, 100, 900, 700};
+    ASSERT_EQ(pellic::SelectActiveMonitorIndex(monitors, &inFirst, cursorOnSecond), 0);
+    const RECT onSecond{2000, 100, 3000, 700};
+    ASSERT_EQ(pellic::SelectActiveMonitorIndex(monitors, &onSecond, POINT{50, 50}), 1);
+    const RECT straddling{1500, 100, 2300, 700};  // 420px on the first, 380px on the second
+    ASSERT_EQ(pellic::SelectActiveMonitorIndex(monitors, &straddling, cursorOnSecond), 0);
+    const RECT straddlingMoreRight{1800, 100, 3400, 700};
+    ASSERT_EQ(pellic::SelectActiveMonitorIndex(monitors, &straddlingMoreRight, POINT{10, 10}), 1);
+    // An exact tie goes to the monitor holding the cursor.
+    const RECT tie{1820, 100, 2020, 700};
+    ASSERT_EQ(pellic::SelectActiveMonitorIndex(monitors, &tie, cursorOnSecond), 1);
+    ASSERT_EQ(pellic::SelectActiveMonitorIndex(monitors, &tie, POINT{100, 100}), 0);
+
+    // No usable foreground window: the cursor's monitor.
+    ASSERT_EQ(pellic::SelectActiveMonitorIndex(monitors, nullptr, cursorOnSecond), 1);
+    ASSERT_EQ(pellic::SelectActiveMonitorIndex(monitors, nullptr, POINT{-500, 400}), 2);
+    const RECT empty{10, 10, 10, 10};
+    ASSERT_EQ(pellic::SelectActiveMonitorIndex(monitors, &empty, POINT{5000, 100}), 1);   // nearest monitor
+    const RECT offscreen{9000, 9000, 9100, 9100};
+    ASSERT_EQ(pellic::SelectActiveMonitorIndex(monitors, &offscreen, POINT{50, 50}), 0);
+    ASSERT_EQ(pellic::SelectActiveMonitorIndex({}, nullptr, POINT{0, 0}), -1);
+
+    ASSERT_EQ(pellic::PickMonitorByLargestOverlap(RECT{1900, 0, 2000, 50}, monitors), 1);
+    ASSERT_EQ(pellic::PickMonitorByLargestOverlap(RECT{9000, 0, 9010, 10}, monitors), -1);
+
+    // The live enumeration agrees with the system.
+    std::vector<RECT> work;
+    const std::vector<RECT> live = pellic::EnumerateMonitorRects(&work);
+    ASSERT_TRUE(!live.empty());
+    ASSERT_EQ(live.size(), work.size());
+}
+
+void TestControlBarPlacement() {
+    std::printf("Running TestControlBarPlacement...\n");
+    using pellic::BarSide;
+    const RECT work{0, 0, 1920, 1040};  // 1080p monitor with the taskbar excluded
+    const SIZE bar{560, 56};
+    constexpr int kGap = 12;
+    constexpr int kMargin = 16;
+
+    auto inside = [](const RECT& rc, const RECT& outer) {
+        return rc.left >= outer.left && rc.top >= outer.top && rc.right <= outer.right && rc.bottom <= outer.bottom;
+    };
+    auto disjoint = [](const RECT& a, const RECT& b) {
+        RECT x{};
+        return ::IntersectRect(&x, &a, &b) == FALSE;
+    };
+
+    // Plenty of room: below the region, centered on it.
+    const RECT mid{500, 200, 1100, 600};
+    auto p = pellic::PlaceControlBar(mid, work, bar, kGap, kMargin);
+    ASSERT_TRUE(p.side == BarSide::Below);
+    ASSERT_EQ(p.rect.top, mid.bottom + kGap);
+    ASSERT_EQ(p.rect.right - p.rect.left, bar.cx);
+    ASSERT_EQ(p.rect.left + bar.cx / 2, (mid.left + mid.right) / 2);
+    ASSERT_TRUE(inside(p.rect, work) && disjoint(p.rect, mid));
+
+    // Not enough room below: above.
+    const RECT low{500, 700, 1100, 1030};
+    p = pellic::PlaceControlBar(low, work, bar, kGap, kMargin);
+    ASSERT_TRUE(p.side == BarSide::Above);
+    ASSERT_EQ(p.rect.bottom, low.top - kGap);
+    ASSERT_TRUE(inside(p.rect, work) && disjoint(p.rect, low));
+
+    // Region near the left edge: the centered bar is clamped to the work area.
+    const RECT leftEdge{0, 200, 120, 400};
+    p = pellic::PlaceControlBar(leftEdge, work, bar, kGap, kMargin);
+    ASSERT_TRUE(p.side == BarSide::Below);
+    ASSERT_EQ(p.rect.left, 0);
+    ASSERT_TRUE(inside(p.rect, work));
+
+    // A tall full-width band leaves no room above or below: the bar goes to the side that is free.
+    const RECT tall{0, 0, 1000, 1040};
+    p = pellic::PlaceControlBar(tall, work, bar, kGap, kMargin);
+    ASSERT_TRUE(p.side == BarSide::Right);
+    ASSERT_EQ(p.rect.left, tall.right + kGap);
+    ASSERT_TRUE(inside(p.rect, work) && disjoint(p.rect, tall));
+    const RECT tallRight{920, 0, 1920, 1040};
+    p = pellic::PlaceControlBar(tallRight, work, bar, kGap, kMargin);
+    ASSERT_TRUE(p.side == BarSide::Left);
+    ASSERT_EQ(p.rect.right, tallRight.left - kGap);
+    ASSERT_TRUE(inside(p.rect, work) && disjoint(p.rect, tallRight));
+
+    // The whole monitor selected: nothing outside, so the bar sits inside near the bottom edge.
+    const RECT whole{0, 0, 1920, 1080};
+    p = pellic::PlaceControlBar(whole, work, bar, kGap, kMargin);
+    ASSERT_TRUE(p.side == BarSide::Inside);
+    ASSERT_TRUE(inside(p.rect, work));
+    ASSERT_EQ(p.rect.bottom, work.bottom - kMargin);
+    ASSERT_EQ(p.rect.left + bar.cx / 2, 960);
+
+    // A virtual desktop spanning two monitors: the bar belongs to one monitor's work area.
+    const RECT secondWork{1920, 0, 4480, 1400};
+    const RECT desktop{0, 0, 4480, 1440};
+    p = pellic::PlaceControlBar(desktop, secondWork, bar, kGap, kMargin);
+    ASSERT_TRUE(p.side == BarSide::Inside);
+    ASSERT_TRUE(inside(p.rect, secondWork));
+
+    // A region on the second monitor: placed relative to that work area.
+    const RECT onSecond{2500, 300, 3200, 800};
+    p = pellic::PlaceControlBar(onSecond, secondWork, bar, kGap, kMargin);
+    ASSERT_TRUE(p.side == BarSide::Below);
+    ASSERT_TRUE(inside(p.rect, secondWork) && disjoint(p.rect, onSecond));
+
+    // A tiny work area that cannot hold the bar anywhere still yields a rect inside it where possible.
+    const RECT tiny{0, 0, 500, 300};
+    p = pellic::PlaceControlBar(RECT{50, 50, 450, 250}, tiny, bar, kGap, kMargin);
+    ASSERT_TRUE(p.side == BarSide::Inside);
+    ASSERT_EQ(p.rect.left, 0);
+}
+
+void TestRecordOptionsAndArgs() {
+    std::printf("Running TestRecordOptionsAndArgs...\n");
+    using pellic::RecordFormat;
+    using pellic::ResolutionPreset;
+
+    // Output sizing: aspect kept, never upscaled, even dimensions.
+    auto size = [](int w, int h, ResolutionPreset r, RecordFormat f) { return pellic::ComputeOutputSize(w, h, r, f); };
+    ASSERT_TRUE(size(1920, 1080, ResolutionPreset::Source, RecordFormat::Mp4H264) == std::make_pair(1920, 1080));
+    ASSERT_TRUE(size(1921, 1081, ResolutionPreset::Source, RecordFormat::Mp4H264) == std::make_pair(1920, 1080));
+    ASSERT_TRUE(size(2560, 1440, ResolutionPreset::P1080, RecordFormat::Mp4H264) == std::make_pair(1920, 1080));
+    ASSERT_TRUE(size(2560, 1440, ResolutionPreset::P720, RecordFormat::Mp4H264) == std::make_pair(1280, 720));
+    ASSERT_TRUE(size(2560, 1440, ResolutionPreset::P480, RecordFormat::Mp4H264) == std::make_pair(852, 480));
+    ASSERT_TRUE(size(1280, 720, ResolutionPreset::P1080, RecordFormat::Mp4H264) == std::make_pair(1280, 720));  // no upscale
+    ASSERT_TRUE(size(1000, 1000, ResolutionPreset::P720, RecordFormat::Mp4H264) == std::make_pair(720, 720));
+    ASSERT_TRUE(size(3840, 2160, ResolutionPreset::Source, RecordFormat::Mp4H264) == std::make_pair(3840, 2160));
+    ASSERT_TRUE(size(7680, 2160, ResolutionPreset::Source, RecordFormat::Mp4H264) == std::make_pair(4096, 1152));  // H.264 limit
+    ASSERT_TRUE(size(7680, 2160, ResolutionPreset::Source, RecordFormat::Mp4Hevc) == std::make_pair(7680, 2160));
+    ASSERT_TRUE(size(2560, 1440, ResolutionPreset::Source, RecordFormat::Gif) == std::make_pair(1280, 720));     // GIF cap
+    ASSERT_TRUE(size(640, 480, ResolutionPreset::P1080, RecordFormat::Gif) == std::make_pair(640, 480));
+    ASSERT_TRUE(size(1, 1, ResolutionPreset::Source, RecordFormat::Mp4H264) == std::make_pair(2, 2));
+    {
+        const auto odd = size(333, 211, ResolutionPreset::Source, RecordFormat::Mp4H264);
+        ASSERT_TRUE(odd.first % 2 == 0 && odd.second % 2 == 0 && odd.first == 332 && odd.second == 210);
+    }
+    ASSERT_EQ(pellic::NormalizeRecordFps(10), 15);
+    ASSERT_EQ(pellic::NormalizeRecordFps(30), 30);
+    ASSERT_EQ(pellic::NormalizeRecordFps(59), 60);
+    ASSERT_EQ(pellic::EffectiveRecordFps(RecordFormat::Gif, 60), 15);
+    ASSERT_EQ(pellic::EffectiveRecordFps(RecordFormat::Mp4H264, 60), 60);
+
+    ResolutionPreset preset{};
+    ASSERT_TRUE(pellic::ParseResolutionPreset(pellic::ResolutionPresetIniValue(ResolutionPreset::P480), preset) &&
+                preset == ResolutionPreset::P480);
+    RecordFormat fmt{};
+    ASSERT_TRUE(pellic::ParseRecordFormat(pellic::RecordFormatIniValue(RecordFormat::Mp4Hevc), fmt) &&
+                fmt == RecordFormat::Mp4Hevc);
+    ASSERT_TRUE(!pellic::ParseRecordFormat("avi", fmt));
+
+    // Session arguments survive the command line unchanged, including awkward paths.
+    pellic::RecordSessionArgs args;
+    args.rect = RECT{-1920, 40, -100, 1000};
+    args.preset = pellic::RecordPreset::AllDisplays;
+    args.ownerHwnd = 0x1234ABCDull;
+    args.storageDir = L"C:\\Temp\\Pellic Test;dir|with=odd%chars\\\u30c6\u30b9\u30c8";
+    args.settingsPath = L"D:\\a b\\settings.ini";
+    args.autoStart = true;
+    args.autoStopMs = 3000;
+    const std::wstring token = pellic::SerializeRecordArgs(args);
+    for (const wchar_t c : token) {
+        ASSERT_TRUE(c > L' ' && c < 0x7F && c != L'"');
+    }
+    const auto parsed = pellic::ParseRecordArgs(token);
+    ASSERT_TRUE(parsed.has_value());
+    if (parsed) {
+        ASSERT_TRUE(::EqualRect(&parsed->rect, &args.rect) != FALSE);
+        ASSERT_TRUE(parsed->preset == args.preset);
+        ASSERT_EQ(parsed->ownerHwnd, args.ownerHwnd);
+        ASSERT_EQ(parsed->storageDir, args.storageDir);
+        ASSERT_EQ(parsed->settingsPath, args.settingsPath);
+        ASSERT_TRUE(parsed->autoStart);
+        ASSERT_EQ(parsed->autoStopMs, 3000u);
+    }
+    // Defaults stay out of the token and round-trip as defaults.
+    pellic::RecordSessionArgs minimal;
+    minimal.rect = RECT{0, 0, 640, 360};
+    const auto minimalParsed = pellic::ParseRecordArgs(pellic::SerializeRecordArgs(minimal));
+    ASSERT_TRUE(minimalParsed.has_value() && minimalParsed->storageDir.empty() && !minimalParsed->autoStart &&
+                minimalParsed->preset == pellic::RecordPreset::Region && minimalParsed->autoStopMs == 0u);
+    // Malformed tokens are rejected.
+    ASSERT_TRUE(!pellic::ParseRecordArgs(L"").has_value());
+    ASSERT_TRUE(!pellic::ParseRecordArgs(L"p=1").has_value());                    // no rect
+    ASSERT_TRUE(!pellic::ParseRecordArgs(L"r=0,0,10").has_value());               // short rect
+    ASSERT_TRUE(!pellic::ParseRecordArgs(L"r=0,0,0,0").has_value());              // empty rect
+    ASSERT_TRUE(!pellic::ParseRecordArgs(L"r=0,0,10,10|p=7").has_value());        // bad preset
+    ASSERT_TRUE(!pellic::ParseRecordArgs(L"r=0,0,10,10|s=%4").has_value());       // truncated escape
+    ASSERT_TRUE(!pellic::ParseRecordArgs(L"r=a,b,c,d").has_value());
+
+    std::wstring v;
+    std::wstring o;
+    int w = 0;
+    int h = 0;
+    const std::wstring thumbToken = pellic::SerializeVideoThumbArgs(L"C:\\V ideos\\a b.mp4", L"C:\\t\\x.png", 320, 180);
+    ASSERT_TRUE(pellic::ParseVideoThumbArgs(thumbToken, v, o, w, h));
+    ASSERT_EQ(v, std::wstring(L"C:\\V ideos\\a b.mp4"));
+    ASSERT_EQ(o, std::wstring(L"C:\\t\\x.png"));
+    ASSERT_TRUE(w == 320 && h == 180);
+    ASSERT_TRUE(!pellic::ParseVideoThumbArgs(L"v=abc", v, o, w, h));
+}
+
+void TestVideoStorage() {
+    std::printf("Running TestVideoStorage...\n");
+    namespace fs = std::filesystem;
+    const fs::path dir = GetBuildTestTmpDir() / L"video_store";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    pellic::SetStorageDirOverrideForTest(dir.wstring());
+
+    // With an override, recordings share the override folder with the captures.
+    ASSERT_EQ(pellic::GetVideosPellicDir(), dir.wstring());
+    const std::wstring mp4 = pellic::GenerateNewVideoPath(L".mp4");
+    ASSERT_TRUE(mp4.rfind(dir.wstring(), 0) == 0);
+    ASSERT_TRUE(mp4.size() > 4 && mp4.substr(mp4.size() - 4) == L".mp4");
+    ASSERT_TRUE(pellic::IsVideoPath(mp4));
+    ASSERT_TRUE(!pellic::IsVideoPath(L"C:\\x\\a.jpg"));
+    ASSERT_TRUE(pellic::IsVideoPath(L"C:\\x\\A.GIF"));
+
+    { std::ofstream(mp4, std::ios::binary) << "x"; }
+    const std::wstring second = pellic::GenerateNewVideoPath(L".mp4");
+    ASSERT_NE(second, mp4);  // collision-safe suffix
+    { std::ofstream(dir / L"Pellic_20260101_000000.jpg", std::ios::binary) << "x"; }
+    { std::ofstream(dir / L"Pellic_20260101_000001.gif", std::ios::binary) << "x"; }
+    { std::ofstream(dir / L"notes.txt", std::ios::binary) << "x"; }
+
+    int videos = 0;
+    int images = 0;
+    for (const auto& item : pellic::ListCaptures()) {
+        (item.isVideo ? videos : images)++;
+    }
+    ASSERT_EQ(videos, 2);
+    ASSERT_EQ(images, 1);
+
+    pellic::SetStorageDirOverrideForTest(L"");
+}
+
 void TestMultiMonitorCropAndStitch() {
     std::printf("Running TestMultiMonitorCropAndStitch...\n");
     // Scaled 1/4 representation of bottom-aligned WQHD + 4K + 4K monitors:
@@ -1413,6 +1813,12 @@ int main() {
     TestSettingsPersistence();
     TestMultiMonitorCropAndStitch();
     TestPortableMode();
+    TestHotkeyModel();
+    TestRecordSettingsAndHotkeysPersistence();
+    TestActiveMonitorSelection();
+    TestControlBarPlacement();
+    TestRecordOptionsAndArgs();
+    TestVideoStorage();
 
     std::printf("\nSummary: %d checks, %d failed\n", g_totalChecks, g_failedChecks);
     return (g_failedChecks == 0) ? 0 : 1;

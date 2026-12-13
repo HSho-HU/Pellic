@@ -42,6 +42,17 @@ bool HasSupportedImageExtension(const wchar_t* fileName) {
            ::_wcsicmp(dot, L".png") == 0;
 }
 
+bool HasSupportedVideoExtension(const wchar_t* fileName) {
+    if (!fileName) {
+        return false;
+    }
+    const wchar_t* dot = ::wcsrchr(fileName, L'.');
+    if (!dot) {
+        return false;
+    }
+    return ::_wcsicmp(dot, L".mp4") == 0 || ::_wcsicmp(dot, L".gif") == 0;
+}
+
 bool FileExists(const std::wstring& path) {
     const DWORD attrs = ::GetFileAttributesW(path.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
@@ -104,6 +115,69 @@ std::wstring GetPicturesPellicDir() {
     return pellicDir;
 }
 
+std::wstring GetVideosPellicDir() {
+    {
+        std::lock_guard<std::mutex> lock(g_storageOverrideMutex);
+        if (!g_storageDirOverride.empty()) {
+            EnsureDirectoryRecursive(g_storageDirOverride);
+            return g_storageDirOverride;
+        }
+    }
+
+    PWSTR videosPath = nullptr;
+    const HRESULT hr = ::SHGetKnownFolderPath(FOLDERID_Videos, KF_FLAG_CREATE, nullptr, &videosPath);
+    std::wstring baseDir;
+    if (SUCCEEDED(hr) && videosPath != nullptr) {
+        baseDir = videosPath;
+    }
+    if (videosPath != nullptr) {
+        ::CoTaskMemFree(videosPath);
+    }
+
+    if (baseDir.empty()) {
+        wchar_t userProfile[MAX_PATH]{};
+        if (::GetEnvironmentVariableW(L"USERPROFILE", userProfile, static_cast<DWORD>(std::size(userProfile))) > 0) {
+            baseDir = JoinPath(userProfile, L"Videos");
+        }
+    }
+
+    std::wstring pellicDir = JoinPath(baseDir, PicturesFolderName());
+    EnsureDirectoryRecursive(pellicDir);
+    return pellicDir;
+}
+
+bool IsVideoPath(const std::wstring& path) {
+    return HasSupportedVideoExtension(path.c_str());
+}
+
+std::wstring GenerateNewVideoPath(const std::wstring& extension) {
+    const std::wstring dir = GetVideosPellicDir();
+
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
+
+    wchar_t timestamp[32]{};
+    std::swprintf(
+        timestamp,
+        std::size(timestamp),
+        L"Pellic_%04u%02u%02u_%02u%02u%02u",
+        static_cast<unsigned>(st.wYear),
+        static_cast<unsigned>(st.wMonth),
+        static_cast<unsigned>(st.wDay),
+        static_cast<unsigned>(st.wHour),
+        static_cast<unsigned>(st.wMinute),
+        static_cast<unsigned>(st.wSecond));
+
+    const std::wstring stem = timestamp;
+    std::wstring candidate = JoinPath(dir, stem + extension);
+    for (int i = 1; FileExists(candidate) && i <= 999; ++i) {
+        wchar_t seq[16]{};
+        std::swprintf(seq, std::size(seq), L"_%02d", i);
+        candidate = JoinPath(dir, stem + seq + extension);
+    }
+    return candidate;
+}
+
 std::wstring GenerateNewCapturePath(const std::wstring& suffix) {
     const std::wstring dir = GetPicturesPellicDir();
 
@@ -140,31 +214,36 @@ std::wstring GenerateNewCapturePath(const std::wstring& suffix) {
     return candidate;
 }
 
-std::vector<CaptureItem> ListCaptures() {
-    std::vector<CaptureItem> items;
-    const std::wstring dir = GetPicturesPellicDir();
+namespace {
+
+// Appends the supported files of one folder. Videos are only taken from the videos folder and
+// images from the pictures folder, except when both are the same (storage override).
+void AppendFolderItems(const std::wstring& dir, bool includeImages, bool includeVideos, std::vector<CaptureItem>& items) {
     if (dir.empty()) {
-        return items;
+        return;
     }
 
     const std::wstring pattern = JoinPath(dir, L"*");
     WIN32_FIND_DATAW ffd{};
     HANDLE hFind = ::FindFirstFileW(pattern.c_str(), &ffd);
     if (hFind == INVALID_HANDLE_VALUE) {
-        return items;
+        return;
     }
 
     do {
         if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
             continue;
         }
-        if (!HasSupportedImageExtension(ffd.cFileName)) {
+        const bool isImage = includeImages && HasSupportedImageExtension(ffd.cFileName);
+        const bool isVideo = includeVideos && HasSupportedVideoExtension(ffd.cFileName);
+        if (!isImage && !isVideo) {
             continue;
         }
 
         CaptureItem item;
         item.fileName = ffd.cFileName;
         item.path = JoinPath(dir, item.fileName);
+        item.isVideo = isVideo;
         item.modifiedTime =
             (static_cast<uint64_t>(ffd.ftLastWriteTime.dwHighDateTime) << 32) |
             static_cast<uint64_t>(ffd.ftLastWriteTime.dwLowDateTime);
@@ -175,6 +254,24 @@ std::vector<CaptureItem> ListCaptures() {
     } while (::FindNextFileW(hFind, &ffd));
 
     ::FindClose(hFind);
+}
+
+}  // namespace
+
+std::vector<CaptureItem> ListCaptures() {
+    std::vector<CaptureItem> items;
+    const std::wstring pictures = GetPicturesPellicDir();
+    const std::wstring videos = GetVideosPellicDir();
+    if (pictures.empty() && videos.empty()) {
+        return items;
+    }
+
+    if (::_wcsicmp(pictures.c_str(), videos.c_str()) == 0) {
+        AppendFolderItems(pictures, true, true, items);
+    } else {
+        AppendFolderItems(pictures, true, false, items);
+        AppendFolderItems(videos, false, true, items);
+    }
 
     std::sort(items.begin(), items.end(), [](const CaptureItem& a, const CaptureItem& b) {
         if (a.modifiedTime != b.modifiedTime) {

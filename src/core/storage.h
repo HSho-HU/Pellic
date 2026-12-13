@@ -11,6 +11,7 @@ struct CaptureItem {
     std::wstring fileName;
     uint64_t modifiedTime = 0;
     uint64_t fileSize = 0;
+    bool isVideo = false;  // .mp4 / .gif recordings from Videos\Pellic
 };
 
 void SetStorageDirOverrideForTest(const std::wstring& dir);
@@ -20,9 +21,16 @@ bool IsStorageDirOverridden();
 // Name of the capture folder inside Pictures (also used by the legacy-name migration).
 const wchar_t* PicturesFolderName();
 std::wstring GetPicturesPellicDir();
+// Recordings go to Videos\Pellic; an active storage-dir override keeps them in the override
+// directory (next to the captures) so tests never touch the real Videos folder.
+std::wstring GetVideosPellicDir();
+// Pellic_YYYYMMDD_HHMMSS<ext> in the videos folder, collision-safe (`_01`, `_02`, ...).
+std::wstring GenerateNewVideoPath(const std::wstring& extension);
+bool IsVideoPath(const std::wstring& path);
 std::wstring GenerateNewCapturePath(const std::wstring& suffix = L"");
-// Every supported image in the capture folder is listed, which keeps captures saved under the
-// previous product name visible in the gallery after the migration.
+// Every supported image in the capture folder plus every recording (.mp4, .gif) in the videos
+// folder is listed, newest first. Listing every image keeps captures saved under the previous
+// product name visible in the gallery after the migration.
 std::vector<CaptureItem> ListCaptures();
 bool MoveFilesToRecycleBin(const std::vector<std::wstring>& paths);
 void OpenFolderInExplorer(const std::wstring& dir, const std::wstring& selectFile = L"");

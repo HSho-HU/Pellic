@@ -1,11 +1,13 @@
 #include "core/settings.h"
 
 #include "core/portable.h"
+#include "util/win_utils.h"
 
 #include <knownfolders.h>
 #include <shellapi.h>
 #include <shlobj.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cstring>
 #include <iterator>
@@ -457,6 +459,7 @@ AppSettings LoadSettings() {
         view.remove_prefix(3);
     }
 
+    HotkeySet loadedHotkeys = HotkeySet::Defaults();
     while (!view.empty()) {
         const size_t nl = view.find('\n');
         std::string_view line = (nl == std::string_view::npos) ? view : view.substr(0, nl);
@@ -491,9 +494,40 @@ AppSettings LoadSettings() {
             if (const auto parsed = ParseBoolValue(val)) {
                 settings.launchAtStartup = *parsed;
             }
+        } else if (key == "rec_resolution") {
+            ParseResolutionPreset(val, settings.record.resolution);
+        } else if (key == "rec_fps") {
+            if (const auto parsed = ParseUint32Value(val)) {
+                settings.record.fps = NormalizeRecordFps(static_cast<int>((std::min)(*parsed, 1000u)));
+            }
+        } else if (key == "rec_encoder") {
+            settings.record.encoder = Utf8ToWide(val);
+        } else if (key == "rec_format") {
+            ParseRecordFormat(val, settings.record.format);
+        } else if (key == "rec_system_audio") {
+            if (const auto parsed = ParseBoolValue(val)) {
+                settings.record.systemAudio = *parsed;
+            }
+        } else if (key == "rec_microphone") {
+            if (const auto parsed = ParseBoolValue(val)) {
+                settings.record.microphone = *parsed;
+            }
+        } else if (key == "rec_mic_device") {
+            settings.record.micDeviceId = Utf8ToWide(val);
+        } else {
+            for (int i = 0; i < kHotkeyActionCount; ++i) {
+                const HotkeyAction action = HotkeyActionAt(i);
+                if (key == HotkeyIniKey(action)) {
+                    if (const auto parsed = ParseHotkey(val)) {
+                        loadedHotkeys[action] = *parsed;
+                    }
+                    break;
+                }
+            }
         }
     }
 
+    settings.hotkeys = SanitizeHotkeySet(loadedHotkeys);
     return settings;
 }
 
@@ -517,6 +551,29 @@ bool SaveSettings(const AppSettings& settings) {
     payload += "\r\n";
     payload += "launch_at_startup=";
     payload += settings.launchAtStartup ? "1\r\n" : "0\r\n";
+    const HotkeySet hotkeys = SanitizeHotkeySet(settings.hotkeys);
+    for (int i = 0; i < kHotkeyActionCount; ++i) {
+        const HotkeyAction action = HotkeyActionAt(i);
+        payload += HotkeyIniKey(action);
+        payload += "=";
+        payload += FormatHotkey(hotkeys[action]);
+        payload += "\r\n";
+    }
+    payload += "rec_resolution=";
+    payload += ResolutionPresetIniValue(settings.record.resolution);
+    payload += "\r\nrec_fps=";
+    payload += std::to_string(NormalizeRecordFps(settings.record.fps));
+    payload += "\r\nrec_encoder=";
+    payload += WideToUtf8(settings.record.encoder);
+    payload += "\r\nrec_format=";
+    payload += RecordFormatIniValue(settings.record.format);
+    payload += "\r\nrec_system_audio=";
+    payload += settings.record.systemAudio ? "1" : "0";
+    payload += "\r\nrec_microphone=";
+    payload += settings.record.microphone ? "1" : "0";
+    payload += "\r\nrec_mic_device=";
+    payload += WideToUtf8(settings.record.micDeviceId);
+    payload += "\r\n";
 
     const std::wstring tmpPath = path + L".tmp";
     {

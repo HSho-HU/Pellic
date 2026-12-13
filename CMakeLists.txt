@@ -22,11 +22,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(pellic_core STATIC
+    src/core/bar_placement.cpp
     src/core/gdiplus_scope.cpp
+    src/core/hotkeys.cpp
     src/core/memory_trim.cpp
     src/core/migration.cpp
+    src/core/monitor_select.cpp
     src/core/portable.cpp
     src/core/image_buffer.cpp
+    src/core/record_args.cpp
+    src/core/record_options.cpp
     src/core/settings.cpp
     src/core/storage.cpp
     src/core/thumbnail_cache.cpp

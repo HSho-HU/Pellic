@@ -7,11 +7,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <string>
 #include <optional>
 #include <utility>
 
 #include "core/gdiplus_scope.h"
+#include "core/hotkeys.h"
 #include "core/image_buffer.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
@@ -24,8 +27,7 @@ constexpr wchar_t kSettingsWindowClass[] = L"Pellic_Settings_Wnd";
 constexpr wchar_t kSettingsWindowTitle[] = L"Pellic 設定";
 constexpr DWORD kWindowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 
-constexpr int kClientWidthDip = 440;
-constexpr int kClientHeightDip = 290;
+constexpr int kClientWidthDip = 500;
 
 constexpr int kOuterPadXDip = 16;
 constexpr int kOuterPadTopDip = 18;
@@ -41,6 +43,33 @@ constexpr int kToggleKnobInsetDip = 3;
 constexpr int kPillWidthDip = 52;
 constexpr int kPillHeightDip = 22;
 constexpr int kPillGapDip = 10;
+
+// Shortcut block: one card under the three setting rows, one compact row per action.
+constexpr int kHotkeyRowDip = 34;
+constexpr int kHotkeyCardPadDip = 6;
+constexpr int kHotkeyFieldWidthDip = 150;
+constexpr int kHotkeyFieldHeightDip = 24;
+constexpr int kHotkeyResetSizeDip = 24;
+constexpr int kHotkeyResetGapDip = 6;
+constexpr int kOuterPadBottomDip = 18;
+constexpr int kSettingRowCount = 3;
+constexpr int kHotkeyCardHeightDip = kHotkeyActionCount * kHotkeyRowDip + 2 * kHotkeyCardPadDip;
+constexpr int kClientHeightDip =
+    kOuterPadTopDip + kSettingRowCount * (kCardHeightDip + kCardGapDip) + kHotkeyCardHeightDip + kOuterPadBottomDip;
+
+constexpr UINT_PTR kTimerFeedbackExpire = 1;
+constexpr UINT_PTR kTimerCaptureTimeout = 2;
+constexpr UINT kFeedbackMs = 1800;
+constexpr UINT kCaptureTimeoutMs = 10000;
+
+constexpr std::array<const wchar_t*, kHotkeyActionCount> kHotkeyLabels = {
+    L"領域を撮影",
+    L"アクティブなディスプレイを撮影",
+    L"すべてのディスプレイを撮影",
+    L"領域を録画",
+    L"アクティブなディスプレイを録画",
+    L"すべてのディスプレイを録画",
+};
 
 constexpr int kSegmentCount = 4;
 constexpr int kSegmentItemWidthDip = 42;
@@ -64,7 +93,41 @@ enum class HitControl {
     AutoHideSeg2,
     AutoHideSeg3,
     StartupToggle,
+    HotkeyField0,
+    HotkeyField1,
+    HotkeyField2,
+    HotkeyField3,
+    HotkeyField4,
+    HotkeyField5,
+    HotkeyReset0,
+    HotkeyReset1,
+    HotkeyReset2,
+    HotkeyReset3,
+    HotkeyReset4,
+    HotkeyReset5,
 };
+
+bool IsHotkeyFieldControl(HitControl ctrl) noexcept {
+    return ctrl >= HitControl::HotkeyField0 && ctrl <= HitControl::HotkeyField5;
+}
+
+bool IsHotkeyResetControl(HitControl ctrl) noexcept {
+    return ctrl >= HitControl::HotkeyReset0 && ctrl <= HitControl::HotkeyReset5;
+}
+
+HitControl HotkeyFieldControl(int index) noexcept {
+    return static_cast<HitControl>(static_cast<int>(HitControl::HotkeyField0) + index);
+}
+
+HitControl HotkeyResetControl(int index) noexcept {
+    return static_cast<HitControl>(static_cast<int>(HitControl::HotkeyReset0) + index);
+}
+
+int HotkeyIndexFromControl(HitControl ctrl) noexcept {
+    return IsHotkeyFieldControl(ctrl)
+        ? static_cast<int>(ctrl) - static_cast<int>(HitControl::HotkeyField0)
+        : static_cast<int>(ctrl) - static_cast<int>(HitControl::HotkeyReset0);
+}
 
 bool IsSegmentControl(HitControl ctrl) noexcept {
     return ctrl >= HitControl::AutoHideSeg0 && ctrl <= HitControl::AutoHideSeg3;
@@ -167,6 +230,10 @@ struct SettingsWindow::Impl {
     HitControl pressedControl = HitControl::None;
     bool trackingMouseLeave = false;
     bool releasing = false;
+
+    int captureIndex = -1;       // shortcut field waiting for a key combination
+    int feedbackIndex = -1;      // field showing a refusal message
+    const wchar_t* feedbackText = nullptr;
 
     int Scale(int dip) const noexcept {
         return ScaleDip(dip, dpiScale);
@@ -303,8 +370,54 @@ struct SettingsWindow::Impl {
         return RECT{left, top, left + segW, top + segH};
     }
 
+    RECT GetHotkeyCardRect() const noexcept {
+        const int padX = Scale(kOuterPadXDip);
+        const int top = Scale(kOuterPadTopDip) + kSettingRowCount * (Scale(kCardHeightDip) + Scale(kCardGapDip));
+        return RECT{padX, top, (std::max)(padX + 1, clientW - padX), top + Scale(kHotkeyCardHeightDip)};
+    }
+
+    RECT GetHotkeyRowRect(int index) const noexcept {
+        const RECT card = GetHotkeyCardRect();
+        const int top = card.top + Scale(kHotkeyCardPadDip) + index * Scale(kHotkeyRowDip);
+        return RECT{card.left, top, card.right, top + Scale(kHotkeyRowDip)};
+    }
+
+    RECT GetHotkeyResetRect(int index) const noexcept {
+        const RECT row = GetHotkeyRowRect(index);
+        const int size = Scale(kHotkeyResetSizeDip);
+        const int right = row.right - Scale(kCardPadXDip) + Scale(4);
+        const int top = row.top + ((row.bottom - row.top) - size) / 2;
+        return RECT{right - size, top, right, top + size};
+    }
+
+    RECT GetHotkeyFieldRect(int index) const noexcept {
+        const RECT row = GetHotkeyRowRect(index);
+        const RECT reset = GetHotkeyResetRect(index);
+        const int w = Scale(kHotkeyFieldWidthDip);
+        const int h = Scale(kHotkeyFieldHeightDip);
+        const int right = reset.left - Scale(kHotkeyResetGapDip);
+        const int top = row.top + ((row.bottom - row.top) - h) / 2;
+        return RECT{right - w, top, right, top + h};
+    }
+
+    bool HotkeyIsDefault(int index) const noexcept {
+        const HotkeyAction action = HotkeyActionAt(index);
+        return settings.hotkeys[action] == DefaultHotkey(action);
+    }
+
     HitControl HitTestControl(int x, int y) const noexcept {
         const POINT pt{x, y};
+
+        for (int i = 0; i < kHotkeyActionCount; ++i) {
+            const RECT field = GetHotkeyFieldRect(i);
+            if (::PtInRect(&field, pt)) {
+                return HotkeyFieldControl(i);
+            }
+            const RECT reset = GetHotkeyResetRect(i);
+            if (!HotkeyIsDefault(i) && ::PtInRect(&reset, pt)) {
+                return HotkeyResetControl(i);
+            }
+        }
 
         const RECT elevToggle = GetToggleRectForRow(0);
         if (::PtInRect(&elevToggle, pt)) {
@@ -326,9 +439,103 @@ struct SettingsWindow::Impl {
         return HitControl::None;
     }
 
+    void NotifySettingsChanged() {
+        auto changedCb = callbacks.onSettingsChanged;
+        if (changedCb) {
+            const AppSettings updated = settings;
+            changedCb(updated);
+        }
+    }
+
+    void BeginKeyCapture(int index) {
+        if (!hwnd) {
+            return;
+        }
+        captureIndex = index;
+        feedbackIndex = -1;
+        feedbackText = nullptr;
+        if (callbacks.onKeyCaptureChanged) {
+            callbacks.onKeyCaptureChanged(hwnd);
+        }
+        ::SetTimer(hwnd, kTimerCaptureTimeout, kCaptureTimeoutMs, nullptr);
+        Invalidate();
+    }
+
+    // Releases the keyboard hook's routing; safe to call when no capture is active.
+    void EndKeyCapture() {
+        if (captureIndex < 0) {
+            return;
+        }
+        captureIndex = -1;
+        if (hwnd) {
+            ::KillTimer(hwnd, kTimerCaptureTimeout);
+        }
+        if (callbacks.onKeyCaptureChanged) {
+            callbacks.onKeyCaptureChanged(nullptr);
+        }
+        Invalidate();
+    }
+
+    void ShowFeedback(int index, const wchar_t* text) {
+        feedbackIndex = index;
+        feedbackText = text;
+        if (hwnd) {
+            ::SetTimer(hwnd, kTimerFeedbackExpire, kFeedbackMs, nullptr);
+        }
+        Invalidate();
+    }
+
+    void ApplyHotkey(int index, const Hotkey& hotkey) {
+        const HotkeyAction action = HotkeyActionAt(index);
+        HotkeyAction conflict{};
+        switch (TryAssignHotkey(settings.hotkeys, action, hotkey, &conflict)) {
+        case HotkeyAssignResult::Ok:
+            feedbackIndex = -1;
+            feedbackText = nullptr;
+            Invalidate();
+            NotifySettingsChanged();
+            break;
+        case HotkeyAssignResult::Duplicate:
+            ShowFeedback(index, L"重複しています");
+            break;
+        case HotkeyAssignResult::Invalid:
+            ShowFeedback(index, L"使用できません");
+            break;
+        }
+    }
+
+    void OnKeyCaptured(uint32_t vk, uint32_t mods) {
+        if (captureIndex < 0) {
+            return;
+        }
+        const int index = captureIndex;
+        EndKeyCapture();
+        if (vk == VK_ESCAPE && mods == 0) {
+            return;  // Esc cancels the capture
+        }
+        ApplyHotkey(index, Hotkey{vk, mods});
+    }
+
     void ActivateControl(HitControl ctrl) {
         const HWND selfHwnd = hwnd;
         if (!selfHwnd || !::IsWindow(selfHwnd)) {
+            return;
+        }
+
+        if (IsHotkeyFieldControl(ctrl)) {
+            const int index = HotkeyIndexFromControl(ctrl);
+            if (captureIndex == index) {
+                EndKeyCapture();
+            } else {
+                EndKeyCapture();
+                BeginKeyCapture(index);
+            }
+            return;
+        }
+        if (IsHotkeyResetControl(ctrl)) {
+            const int index = HotkeyIndexFromControl(ctrl);
+            EndKeyCapture();
+            ApplyHotkey(index, DefaultHotkey(HotkeyActionAt(index)));
             return;
         }
 
@@ -428,6 +635,128 @@ struct SettingsWindow::Impl {
         sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
         sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
         g.DrawString(label, -1, &labelFont, labelRf, &sf, &labelBrush);
+    }
+
+    static void DrawResetGlyph(Gdiplus::Graphics& g, const Gdiplus::RectF& box, const Gdiplus::Color& color, float dpi) {
+        const float inset = box.Width * 0.27f;
+        const Gdiplus::RectF arc(box.X + inset, box.Y + inset, box.Width - 2.0f * inset, box.Height - 2.0f * inset);
+        Gdiplus::Pen pen(color, 1.6f * dpi);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawArc(&pen, arc, -50.0f, 290.0f);
+        // Arrow head at the arc's start (upper right).
+        const float cx = arc.X + arc.Width * 0.5f;
+        const float cy = arc.Y + arc.Height * 0.5f;
+        const float rad = arc.Width * 0.5f;
+        const float a = -50.0f * 3.14159265f / 180.0f;
+        const float px = cx + rad * std::cos(a);
+        const float py = cy + rad * std::sin(a);
+        const float s = 3.2f * dpi;
+        Gdiplus::PointF tri[3] = {
+            Gdiplus::PointF(px + s * 0.9f, py - s * 0.2f),
+            Gdiplus::PointF(px - s * 0.2f, py - s * 1.0f),
+            Gdiplus::PointF(px - s * 0.5f, py + s * 0.9f)};
+        Gdiplus::SolidBrush brush(color);
+        g.FillPolygon(&brush, tri, 3);
+    }
+
+    void DrawHotkeyCard(Gdiplus::Graphics& g, HDC memDC) {
+        const RECT cardRc = GetHotkeyCardRect();
+        const Gdiplus::RectF cardRf = theme::ToGdiplusRectF(cardRc);
+        Gdiplus::GraphicsPath cardPath;
+        theme::AddRoundedRect(cardPath, cardRf, ScaleF(kCardRadiusDip));
+        Gdiplus::SolidBrush cardBrush(theme::ToGdiplusColor(theme::kBgSurface));
+        g.FillPath(&cardBrush, &cardPath);
+        Gdiplus::Pen cardPen(theme::ToGdiplusColor(theme::kBorderSubtle), 1.0f);
+        g.DrawPath(&cardPen, &cardPath);
+
+        Gdiplus::Font labelFont(memDC, fontSegment.get());
+        Gdiplus::Font keyFont(memDC, fontPill.get());
+        Gdiplus::StringFormat labelFmt;
+        labelFmt.SetAlignment(Gdiplus::StringAlignmentNear);
+        labelFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        labelFmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        labelFmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        Gdiplus::StringFormat keyFmt;
+        keyFmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+        keyFmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        keyFmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        for (int i = 0; i < kHotkeyActionCount; ++i) {
+            const RECT rowRc = GetHotkeyRowRect(i);
+            const RECT fieldRc = GetHotkeyFieldRect(i);
+            const RECT resetRc = GetHotkeyResetRect(i);
+            const bool capturing = (captureIndex == i);
+            const bool refused = (feedbackIndex == i && feedbackText != nullptr);
+            const bool hoverField = (hoveredControl == HotkeyFieldControl(i));
+            const bool hoverReset = (hoveredControl == HotkeyResetControl(i));
+
+            if (i > 0 && i != kHotkeyActionCount / 2) {
+                const float y = static_cast<float>(rowRc.top);
+                Gdiplus::Pen sep(theme::ToGdiplusColor(theme::kBorderSubtle, 150), 1.0f);
+                g.DrawLine(&sep, static_cast<float>(cardRc.left) + ScaleF(kCardPadXDip), y,
+                           static_cast<float>(cardRc.right) - ScaleF(kCardPadXDip), y);
+            } else if (i == kHotkeyActionCount / 2) {
+                const float y = static_cast<float>(rowRc.top);
+                Gdiplus::Pen sep(theme::ToGdiplusColor(theme::kBorderSubtle), 1.0f);
+                g.DrawLine(&sep, static_cast<float>(cardRc.left) + ScaleF(kCardPadXDip) * 0.5f, y,
+                           static_cast<float>(cardRc.right) - ScaleF(kCardPadXDip) * 0.5f, y);
+            }
+
+            const float labelLeft = static_cast<float>(cardRc.left) + ScaleF(kCardPadXDip);
+            const Gdiplus::RectF labelRf(
+                labelLeft,
+                static_cast<float>(rowRc.top),
+                static_cast<float>(fieldRc.left) - ScaleF(10) - labelLeft,
+                static_cast<float>(rowRc.bottom - rowRc.top));
+            Gdiplus::SolidBrush labelBrush(theme::ToGdiplusColor(theme::kTextPrimary));
+            g.DrawString(kHotkeyLabels[static_cast<size_t>(i)], -1, &labelFont, labelRf, &labelFmt, &labelBrush);
+
+            // Key field.
+            const Gdiplus::RectF fieldRf = theme::ToGdiplusRectF(fieldRc);
+            Gdiplus::GraphicsPath fieldPath;
+            theme::AddRoundedRect(fieldPath, fieldRf, ScaleF(theme::kRadiusSmall));
+            Gdiplus::SolidBrush fieldBrush(theme::ToGdiplusColor(
+                (hoverField && !capturing) ? theme::kBgSurfaceHover : theme::kBgWindow));
+            g.FillPath(&fieldBrush, &fieldPath);
+            Gdiplus::Color borderColor = theme::ToGdiplusColor(theme::kBorderSubtle);
+            if (capturing) {
+                borderColor = theme::ToGdiplusColor(theme::kAccent);
+            } else if (refused) {
+                borderColor = theme::ToGdiplusColor(theme::kDanger);
+            } else if (hoverField) {
+                borderColor = theme::ToGdiplusColor(theme::RgbHex(0x3D, 0x46, 0x58));
+            }
+            Gdiplus::Pen borderPen(borderColor, capturing || refused ? 1.5f : 1.0f);
+            g.DrawPath(&borderPen, &fieldPath);
+
+            std::wstring text;
+            Gdiplus::Color textColor = theme::ToGdiplusColor(theme::kTextPrimary);
+            if (capturing) {
+                text = L"キーを押してください";
+                textColor = theme::ToGdiplusColor(theme::kAccentHover);
+            } else if (refused) {
+                text = feedbackText;
+                textColor = theme::ToGdiplusColor(theme::kDanger);
+            } else {
+                text = FormatHotkeyWide(settings.hotkeys[HotkeyActionAt(i)]);
+            }
+            Gdiplus::SolidBrush textBrush(textColor);
+            g.DrawString(text.c_str(), -1, &keyFont, fieldRf, &keyFmt, &textBrush);
+
+            // Reset-to-default control (inactive while the default is already in use).
+            const bool resetActive = !HotkeyIsDefault(i);
+            Gdiplus::Color glyph = theme::ToGdiplusColor(theme::kTextSecondary, resetActive ? 255 : 70);
+            if (resetActive && hoverReset) {
+                const Gdiplus::RectF resetRf = theme::ToGdiplusRectF(resetRc);
+                Gdiplus::GraphicsPath hoverPath;
+                theme::AddRoundedRect(hoverPath, resetRf, ScaleF(theme::kRadiusSmall));
+                Gdiplus::SolidBrush hoverBrush(theme::ToGdiplusColor(theme::kBgSurfaceActive));
+                g.FillPath(&hoverBrush, &hoverPath);
+                glyph = theme::ToGdiplusColor(theme::kTextPrimary);
+            }
+            DrawResetGlyph(g, theme::ToGdiplusRectF(resetRc), glyph, dpiScale);
+        }
     }
 
     void RenderToBackBuffer(HDC referenceDC) {
@@ -612,6 +941,8 @@ struct SettingsWindow::Impl {
                     pressToggle,
                     dpiScale);
             }
+
+            DrawHotkeyCard(g, memDC.get());
         }
 
         ::SelectObject(memDC.get(), oldBmp);
@@ -699,11 +1030,39 @@ struct SettingsWindow::Impl {
                 return 0;
             }
 
+            case kMsgSettingsKeyCapture:
+                OnKeyCaptured(static_cast<uint32_t>(wParam), static_cast<uint32_t>(lParam));
+                return 0;
+
+            case WM_TIMER:
+                if (wParam == kTimerFeedbackExpire) {
+                    ::KillTimer(hwnd, kTimerFeedbackExpire);
+                    feedbackIndex = -1;
+                    feedbackText = nullptr;
+                    Invalidate();
+                } else if (wParam == kTimerCaptureTimeout) {
+                    EndKeyCapture();
+                }
+                return 0;
+
+            case WM_ACTIVATE:
+                if (LOWORD(wParam) == WA_INACTIVE) {
+                    EndKeyCapture();  // never leave the keyboard hook routing keys to a window out of focus
+                }
+                break;
+
+            case WM_KILLFOCUS:
+                EndKeyCapture();
+                break;
+
             case WM_LBUTTONDOWN: {
                 ::SetFocus(hwnd);
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
                 const HitControl hit = HitTestControl(x, y);
+                if (captureIndex >= 0 && !(IsHotkeyFieldControl(hit) && HotkeyIndexFromControl(hit) == captureIndex)) {
+                    EndKeyCapture();  // a click anywhere else abandons the capture
+                }
                 if (hit != HitControl::None) {
                     pressedControl = hit;
                     ::SetCapture(hwnd);
@@ -741,6 +1100,10 @@ struct SettingsWindow::Impl {
 
             case WM_KEYDOWN: {
                 if (wParam == VK_ESCAPE) {
+                    if (captureIndex >= 0) {
+                        EndKeyCapture();
+                        return 0;
+                    }
                     if (owner) {
                         owner->CloseAndRelease();
                     }
@@ -770,6 +1133,7 @@ SettingsWindow::~SettingsWindow() {
         return;
     }
     impl_->releasing = true;
+    impl_->EndKeyCapture();
     if (impl_->hwnd && ::IsWindow(impl_->hwnd)) {
         ::DestroyWindow(impl_->hwnd);
         impl_->hwnd = nullptr;
@@ -794,6 +1158,7 @@ bool SettingsWindow::Open(
         impl_->callbacks = callbacks;
         impl_->hoveredControl = HitControl::None;
         impl_->pressedControl = HitControl::None;
+        impl_->EndKeyCapture();
         impl_->Invalidate();
         ::ShowWindow(impl_->hwnd, SW_SHOW);
         ::SetForegroundWindow(impl_->hwnd);
@@ -907,6 +1272,7 @@ void SettingsWindow::CloseAndRelease() {
     impl_->releasing = true;
 
     std::unique_ptr<Impl> doomed = std::move(impl_);
+    doomed->EndKeyCapture();
     auto onClosed = std::move(doomed->callbacks.onClosed);
 
     if (doomed->hwnd && ::IsWindow(doomed->hwnd)) {

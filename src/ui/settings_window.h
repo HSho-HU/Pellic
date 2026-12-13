@@ -9,9 +9,15 @@
 
 namespace pellic {
 
+// Posted by the keyboard hook to the settings window while a shortcut is being recorded:
+// wParam = virtual-key code, lParam = modifier mask (kMod*).
+inline constexpr UINT kMsgSettingsKeyCapture = WM_APP + 40;
+
 struct SettingsCallbacks {
     std::function<void(const AppSettings& updated)> onSettingsChanged;
     std::function<bool(bool targetElevated)> onRequestElevationChange; // returns true if relaunch/switch succeeded
+    // The window that currently records a shortcut (the keyboard hook routes keys to it), or null.
+    std::function<void(HWND captureWindow)> onKeyCaptureChanged;
     std::function<void()> onClosed;
 };
 
