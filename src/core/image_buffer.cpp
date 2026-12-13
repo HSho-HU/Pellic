@@ -648,8 +648,9 @@ bool ImageBuffer::SaveAsPng(const std::wstring& path) const {
         return false;
     }
 
-    // 32bppARGB keeps the alpha channel; PNG is lossless, so pixels round-trip exactly.
-    return SaveEncodedToFile(*this, L"image/png", PixelFormat32bppARGB, nullptr, path);
+    // Screenshots are opaque: 32bppRGB ignores the alpha byte (GDI drawing in the editor can
+    // leave it at 0), so the PNG never comes out transparent. Colour channels are lossless.
+    return SaveEncodedToFile(*this, L"image/png", PixelFormat32bppRGB, nullptr, path);
 }
 
 bool ImageBuffer::SaveAs(const std::wstring& path, ImageFormat format) const {
