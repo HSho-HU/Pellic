@@ -25,6 +25,12 @@ See `docs/architecture.md` for module boundaries, shared headers, and memory lif
 
 - Product data lives in `Pictures\Pellic` and `%LOCALAPPDATA%\Pellic` (settings.ini, thumbs). Portable mode (a `portable` file next to `Pellic.exe`) moves settings.ini and thumbs to `<exe dir>\data`; `src/core/portable.*` owns that rule and tests inject the exe dir. `src/core/migration.*` owns the one-time move from the previous product name; keep legacy names inside that unit and its tests.
 
+## Microsoft Store (MSIX) build
+
+- `scripts/package-msix.ps1` (Windows SDK `makeappx.exe` / `makepri.exe`) builds the unsigned `dist/Pellic-<x.y.z>.0.msix` from `packaging/msix/AppxManifest.xml.in` and `packaging/msix/Assets` (regenerate with `scripts/generate-msix-assets.ps1`). The Store signs it; CI does not build it. Never install, register or sideload the package or create certificates without the user asking.
+- Packaged mode (`IsPackagedApp()` in `src/core/package_identity.*`) turns off portable mode and the legacy-name migration, routes autostart to the manifest StartupTask through the `--startup-task=` helper child (WinRT stays out of the tray: delay-loaded, helper only), and relaunches elevated through the `pellic.exe` app execution alias. Keep new code behind that one call and keep the manifest identity, `TaskId` and alias in step with `kStartupTaskId` / `AppExecutionAliasFileName()` (a test checks it). Details: `docs/architecture.md` section 8.
+- `PRIVACY.md` is the Store privacy policy: update it whenever stored data, folders or network behaviour change.
+
 ## Versioning, Installer & CI
 
 - The version is `project(Pellic VERSION x.y.z)` in `CMakeLists.txt` (single source). `-DPELLIC_BUILD_NUMBER=<n>` adds the fourth component; `resources/app.rc.in` is configured into the build directory.

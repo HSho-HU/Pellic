@@ -35,7 +35,7 @@ Get the latest build from the [Releases](../../releases) page:
 - **`Pellic-Setup-<version>.exe`**: per-user installer (no administrator rights). Adds a Start Menu shortcut and can optionally start Pellic with Windows.
 - **`Pellic-Portable-<version>.zip`**: unzip anywhere and run `Pellic.exe`. Settings stay next to the executable (see [Portable mode](#portable-mode)).
 
-Requires 64-bit Windows 10 or 11.
+A Microsoft Store (MSIX) build is built from the same sources (see [Microsoft Store build](#microsoft-store-build)). Requires 64-bit Windows 10 (2004) or 11.
 
 ## Usage
 
@@ -103,6 +103,10 @@ The shortcuts above are the defaults. Change them in the settings window.
 
 The uninstaller never deletes captures or settings.
 
+### Microsoft Store build
+
+The MSIX package (`scripts\package-msix.ps1`, needs the Windows SDK) runs the same executable with package identity. Settings and thumbnails use the package's private copy of `%LOCALAPPDATA%\Pellic` (Windows redirects the writes), "Start with Windows" uses the app's Windows startup task (it appears under Settings > Apps > Startup and is respected if you switch it off there), and portable mode and the old-name migration do not apply. "Capture elevated apps" relaunches through the `pellic` app execution alias; with it on, a UAC prompt appears at sign-in because Task Scheduler cannot be used from a package. See [PRIVACY.md](PRIVACY.md) for what Pellic stores (nothing leaves your PC).
+
 ### Portable mode
 
 If a file named `portable` (no extension) exists next to `Pellic.exe`, Pellic keeps its settings and thumbnail cache in a `data` folder beside the executable. The portable zip ships with this file. Delete it to switch back to the standard profile. Captures still go to `Pictures\Pellic` and recordings to `Videos\Pellic`. "Start with Windows" still works and points at the current location of the executable.
@@ -116,6 +120,8 @@ cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxil
 ```
 
 This produces `build\Pellic.exe` (statically linked CRT). The version comes from `project(Pellic VERSION x.y.z)` in `CMakeLists.txt`; add `-DPELLIC_BUILD_NUMBER=<n>` to set the fourth component. To build the release files after a build, run `scripts\package.ps1 -BuildNumber <n>` (the installer needs [Inno Setup 6](https://jrsoftware.org/isinfo.php); without it only the zip is produced).
+
+The Store package is built with `scripts\package-msix.ps1` (it builds Release, stages `Pellic.exe`, the manifest from `packaging\msix\AppxManifest.xml.in` and the logos in `packaging\msix\Assets`, and runs `makeappx.exe`); it writes an unsigned `dist\Pellic-<x.y.z>.0.msix` that the Store signs. `scripts\generate-msix-assets.ps1` regenerates the logos from `resources\icon.ico`.
 
 Tests that need a real interactive desktop (live clipboard and window enumeration, timing thresholds) are skipped when `PELLIC_CI=1` is set or no input desktop is available.
 
@@ -136,4 +142,5 @@ Pellic は Windows 向けの軽量なスクリーンショットツールです�
 - ダウンロード: [Releases](../../releases) からインストーラー（管理者権限不要）またはポータブル版 zip を入手します。
 - ポータブル版: `Pellic.exe` と同じフォルダに拡張子なしの `portable` ファイルがあると、設定とサムネイルキャッシュを同じ場所の `data` フォルダに保存します。キャプチャは常に `Pictures\Pellic` です。
 - 録画: `Alt`+`PrintScreen` で範囲を選び、操作バーから解像度・fps・エンコーダー・形式（MP4 / GIF）・音声を選んで録画します。保存先は `Videos\Pellic` です。`Ctrl`+`PrintScreen` / `Ctrl`+`Shift`+`PrintScreen` はアクティブなディスプレイ / すべてのディスプレイを即時キャプチャします。ショートカットは設定画面で変更できます。
+- Microsoft Store 版（MSIX）: 同じソースからビルドします。スタートアップは Windows のスタートアップタスクを使い、ポータブル版の仕組みと旧名称からの移行は無効です。プライバシーについては [PRIVACY.md](PRIVACY.md) を参照してください。
 - ビルド方法・ショートカット・データの保存先は上の英語セクションを参照してください。
