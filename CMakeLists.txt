@@ -168,3 +168,16 @@ target_link_libraries(pellic_ui_tests
 )
 
 add_test(NAME pellic_ui_tests COMMAND pellic_ui_tests)
+
+add_executable(pellic_record_tests
+    tests/test_record.cpp
+)
+
+target_link_libraries(pellic_record_tests
+    PRIVATE
+        pellic_recorder
+)
+
+add_dependencies(pellic_record_tests Pellic)
+
+add_test(NAME pellic_record_tests COMMAND pellic_record_tests)

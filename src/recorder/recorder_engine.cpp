@@ -164,6 +164,7 @@ void RecorderEngine::Impl::Run() {
     bool hardware = false;
     bool softwareFallback = false;
     LONGLONG tsBase = 0;
+    const LONGLONG audioQpcStart = qpcStart;  // clock the audio threads count from
 
     auto openMp4 = [&](bool useHardware, const VideoEncoderInfo& enc) -> bool {
         Mp4WriterConfig wc;
@@ -212,6 +213,10 @@ void RecorderEngine::Impl::Run() {
         stats.hasAudio = audioSources > 0;
         stats.encoderName = isGif ? L"GIF" : (hardware ? config.encoder.displayName : std::wstring(L"Software"));
     }
+    // Opening the encoder can take a while; the video timeline starts only now so the first
+    // frames are not "late". Audio recorded before this point is discarded.
+    qpcStart = QpcNow();
+    const LONGLONG audioOffset = (qpcStart - audioQpcStart) * 10000000LL / freq;
     recording = true;
     SignalReady(true, {});
 
@@ -247,7 +252,7 @@ void RecorderEngine::Impl::Run() {
             local.swap(audioQueue);
         }
         for (const AudioChunk& chunk : local) {
-            const LONGLONG ts = chunk.timestamp - tsBase;
+            const LONGLONG ts = chunk.timestamp - audioOffset - tsBase;
             if (ts < 0) {
                 continue;
             }
