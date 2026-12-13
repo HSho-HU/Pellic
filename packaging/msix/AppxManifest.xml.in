@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Microsoft Store (MSIX) manifest template. scripts/package-msix.ps1 replaces @PELLIC_MSIX_VERSION@
+  (x.y.z.0 from project(Pellic VERSION x.y.z); the Store reserves the fourth part, so it is always 0).
+  Identity values are the Partner Center reservation for this product.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 desktop rescap">
+
+  <Identity
+    Name="7D811E17.Pellic"
+    Publisher="CN=01FB0422-2F68-48A3-B685-CFA09EB14E49"
+    Version="@PELLIC_MSIX_VERSION@"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Pellic</DisplayName>
+    <PublisherDisplayName>potatobutter</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <!-- 10.0.19041 (2004): WDA_EXCLUDEFROMCAPTURE keeps the recording frame out of the video. -->
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="ja-JP" />
+    <Resource Language="en-US" />
+  </Resources>
+
+  <Applications>
+    <Application Id="Pellic" Executable="Pellic.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Pellic"
+        Description="Pellic"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+
+      <Extensions>
+        <!-- Start with Windows: the settings toggle drives this task (it starts disabled). -->
+        <desktop:Extension Category="windows.startupTask" Executable="Pellic.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="PellicStartup" Enabled="false" DisplayName="Pellic" />
+        </desktop:Extension>
+        <!-- pellic.exe in %LOCALAPPDATA%\Microsoft\WindowsApps: the way to start the packaged exe
+             elevated ("runas") for the "capture elevated apps" setting. -->
+        <uap3:Extension Category="windows.appExecutionAlias" Executable="Pellic.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="pellic.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <!-- Lets the app relaunch itself elevated to capture elevated windows. -->
+    <rescap:Capability Name="allowElevation" />
+    <!-- WASAPI microphone capture in the recorder (only when the user turns it on). -->
+    <DeviceCapability Name="microphone" />
+  </Capabilities>
+</Package>
