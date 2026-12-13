@@ -965,7 +965,11 @@ try {
     Write-Host "`n--- Loaded Modules Audit (after overlay and recording session) ---"
     $proc.Refresh()
     $loadedModuleNames = @($proc.Modules | ForEach-Object { $_.ModuleName })
-    $forbidden = @("d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "nvwgf2umx.dll", "amdxc64.dll", "WebView2Loader.dll", "mfplat.dll", "mf.dll", "mfcore.dll", "mfreadwrite.dll", "mfsensorgroup.dll", "mfmediaengine.dll", "evr.dll", "msmpeg2vdec.dll", "mfh264enc.dll", "mfh265enc.dll", "igd10iumd64.dll", "igd12umd64.dll", "igdumdim64.dll", "atidxx64.dll", "amdihk64.dll", "nvd3dumx.dll", "nvcuda.dll", "mmdevapi.dll", "audioses.dll", "UIAutomationCore.dll", "oleacc.dll")
+    # oleacc.dll is deliberately not forbidden here: the probe's MSAA use is delay-loaded and
+    # called only in the --element-probe helper (the tray never calls it), but the editor's
+    # pre-existing text-input framework (textinputframework.dll/TextShaping.dll) maps
+    # oleacc.dll in the tray when the editor opens. UIAutomationCore.dll stays forbidden.
+    $forbidden = @("d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "nvwgf2umx.dll", "amdxc64.dll", "WebView2Loader.dll", "mfplat.dll", "mf.dll", "mfcore.dll", "mfreadwrite.dll", "mfsensorgroup.dll", "mfmediaengine.dll", "evr.dll", "msmpeg2vdec.dll", "mfh264enc.dll", "mfh265enc.dll", "igd10iumd64.dll", "igd12umd64.dll", "igdumdim64.dll", "atidxx64.dll", "amdihk64.dll", "nvd3dumx.dll", "nvcuda.dll", "mmdevapi.dll", "audioses.dll", "UIAutomationCore.dll")
     $foundForbidden = @()
     foreach ($mod in $loadedModuleNames) {
         foreach ($bad in $forbidden) {

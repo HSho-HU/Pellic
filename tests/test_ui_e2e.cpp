@@ -633,6 +633,19 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     HWND ov = overlay.Handle();
     ASSERT_TRUE(ov != nullptr);
 
+    // A foreign topmost window covering the whole test window sits above the probe point
+    // in z-order (on top of the overlay itself): ElementFromPoint hit tests return this
+    // cover, never the target, so the probe must find the controls through an anchored
+    // hit test inside the target window. All hover/wheel assertions below run under it.
+    HWND cover = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"cover",
+                                   WS_POPUP | WS_VISIBLE, winRect.left, winRect.top,
+                                   winRect.right - winRect.left, winRect.bottom - winRect.top,
+                                   nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(cover != nullptr);
+    ::SetWindowPos(cover, HWND_TOPMOST, winRect.left, winRect.top,
+                   winRect.right - winRect.left, winRect.bottom - winRect.top, SWP_SHOWWINDOW);
+    PumpMessages(50);
+
     const POINT onButton{(buttonRect.left + buttonRect.right) / 2, (buttonRect.top + buttonRect.bottom) / 2};
     const POINT onPaneButton{(paneButtonRect.left + paneButtonRect.right) / 2, (paneButtonRect.top + paneButtonRect.bottom) / 2};
     const POINT onPane{paneRect.left + 400, paneRect.top + 250};  // empty part of the large pane
@@ -752,6 +765,10 @@ void TestElementSnapE2E(HINSTANCE hInst) {
 
     // Back on the small button the whole window is the default again.
     ASSERT_TRUE(waitHover(onButton, winRect, 6000));
+
+    // The covering window has done its job; remove it before the click assertions.
+    ::DestroyWindow(cover);
+    cover = nullptr;
 
     // A plain click captures the highlighted window.
     const LPARAM lp = MAKELPARAM(onButton.x - virtualRect.left, onButton.y - virtualRect.top);

@@ -612,9 +612,15 @@ std::vector<ElementRect> QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheReq
     st.deadline = deadline;
     Descend(root.p, st);
     if (viaMsaa && !viaMsaa->empty()) {
-        if (!st.best.empty() && st.best.size() > viaMsaa->size() &&
-            RectArea(st.best.back().rect) <= RectArea(viaMsaa->back().rect)) {
-            return st.best;
+        // The descent wins when it reached a strictly smaller leaf (raw depth alone is
+        // misleading: MSAA parent chains carry window/client duplicate pairs).
+        const long long msaaLeafArea = RectArea(viaMsaa->back().rect);
+        if (!st.best.empty()) {
+            const long long descentLeafArea = RectArea(st.best.back().rect);
+            if (descentLeafArea < msaaLeafArea ||
+                (descentLeafArea == msaaLeafArea && st.best.size() > viaMsaa->size())) {
+                return st.best;
+            }
         }
         return std::move(*viaMsaa);
     }

@@ -13,9 +13,12 @@ namespace pellic {
 // Background query of the UI elements under a screen point inside one top-level window.
 //
 // The capture overlay is topmost while the user hovers, so IUIAutomation::ElementFromPoint would
-// return the overlay. The probe instead starts at the known target window (ElementFromHandle) and
-// descends through the children that contain the point; the overlay's own process is never a
-// target. Win32 child windows are the fallback when UI Automation is unavailable or yields nothing.
+// return the overlay. The probe instead starts at the known target window (ElementFromHandle):
+// first the ElementFromPoint parent walk (works only when nothing covers the point), then a
+// z-order-independent MSAA hit test anchored on the target window (deepest Win32 child, then the
+// target itself) converted back to UI Automation, and finally the scoped descent through the
+// children that contain the point; the overlay's own process is never a target. Win32 child
+// windows are the fallback when UI Automation is unavailable or yields nothing.
 //
 // UI Automation runs in a short-lived helper process (`Pellic.exe --element-probe`, spawned with the
 // first request, one binary request/reply per hover query over anonymous pipes) because
