@@ -1216,6 +1216,42 @@ void TestGalleryThumbnailLoadTiming(HINSTANCE hInst, const std::filesystem::path
     pellic::SetThumbnailCacheDirOverrideForTest(L"");
 }
 
+// A poster helper that is still running must never delay hiding the gallery: the worker kills
+// the helper it started and the join returns at once. The helper is a fake that sleeps 30 s.
+void TestGalleryHideWithPosterInFlight(HINSTANCE hInst, const std::filesystem::path& baseTmpDir) {
+    std::printf("Running TestGalleryHideWithPosterInFlight...\n");
+    const std::filesystem::path dir = baseTmpDir / L"poster_inflight";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    for (int i = 0; i < 3; ++i) {
+        std::ofstream((dir / (L"clip" + std::to_wstring(i) + L".mp4")).wstring(), std::ios::binary) << "not a real mp4";
+    }
+    pellic::SetStorageDirOverrideForTest(dir.wstring());
+    pellic::SetThumbnailCacheDirOverrideForTest((dir / L"thumbs").wstring());
+    ::SetEnvironmentVariableW(
+        L"PELLIC_POSTER_HELPER_CMD", L"powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30 #");
+
+    {
+        pellic::GalleryWindow gallery;
+        pellic::GalleryCallbacks cb;
+        ASSERT_TRUE(gallery.Show(hInst, nullptr, cb, false));
+        PumpMessages(1200);  // the worker has started the (fake) helper by now
+        ASSERT_TRUE(gallery.PendingThumbnailCount() > 0);
+
+        const double start = QueryMillisNow();
+        gallery.HideAndRelease();
+        const double hideMs = QueryMillisNow() - start;
+        std::printf("  hide with a poster helper in flight: %.1f ms\n", hideMs);
+        ASSERT_TRUE(hideMs < 400.0);
+        ASSERT_EQ(gallery.PendingThumbnailCount(), size_t{0});
+    }
+
+    ::SetEnvironmentVariableW(L"PELLIC_POSTER_HELPER_CMD", nullptr);
+    pellic::SetStorageDirOverrideForTest(baseTmpDir.wstring());
+    pellic::SetThumbnailCacheDirOverrideForTest(L"");
+}
+
 void TestEditorWindowLiveE2E(
     HINSTANCE hInst,
     const std::vector<std::wstring>& seededPaths,
@@ -1497,6 +1533,7 @@ int main() {
     TestEditorWindowLiveE2E(hInst, seededPaths, screenshotsDir);
     TestSettingsWindowLiveE2E(hInst, screenshotsDir);
     TestGalleryThumbnailLoadTiming(hInst, tmpDir);
+    TestGalleryHideWithPosterInFlight(hInst, tmpDir);
 
     pellic::SetStorageDirOverrideForTest(L"");
     if (oleHr == S_OK || oleHr == S_FALSE) {
