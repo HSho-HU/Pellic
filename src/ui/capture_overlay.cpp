@@ -256,6 +256,23 @@ void RestoreBorderStripsFromBackground(
     }
 }
 
+// DPI of the monitor holding most of rc (96 when unknown). shcore is loaded only for the call.
+UINT MonitorDpiAt(const RECT& rc) {
+    UINT dpi = 96;
+    const HMONITOR mon = ::MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    if (HMODULE lib = ::LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        if (auto fn = reinterpret_cast<GetDpiForMonitorFn>(::GetProcAddress(lib, "GetDpiForMonitor"))) {
+            UINT x = 0, y = 0;
+            if (mon && SUCCEEDED(fn(mon, 0 /*MDT_EFFECTIVE_DPI*/, &x, &y)) && x != 0) {
+                dpi = x;
+            }
+        }
+        ::FreeLibrary(lib);
+    }
+    return dpi;
+}
+
 void CoalesceDirtyRects(std::vector<RECT>& rects) {
     rects.erase(
         std::remove_if(
@@ -1601,6 +1618,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     chainHwnd_ = snap->hwnd;
                     chain_.assign(1, clamped);
                     levelsUp_ = 0;
+                    defaultLevelsUp_ = 0;
                     probeRequested_ = false;
                 } else {
                     // Until the new answer arrives show the innermost known rectangle that still
@@ -1644,7 +1662,9 @@ void CaptureOverlay::ApplyElementResult() {
         return;
     }
     // chain_[0] is the (clipped) window rectangle this result belongs to.
-    std::vector<RECT> next = BuildElementChain(chain_.front(), res.rects, virtualRect_);
+    const RECT windowRect = chain_.front();
+    const int minSize = MinElementSizePx(MonitorDpiAt(windowRect));
+    std::vector<RECT> next = BuildElementChain(windowRect, res.rects, virtualRect_, minSize);
     if (next.empty()) {
         return;
     }
@@ -1656,17 +1676,21 @@ void CaptureOverlay::ApplyElementResult() {
     if (!covers && !closeEnough) {
         return;
     }
+    // A small element under the cursor highlights the whole window; a large one the innermost kept.
+    int newDefault = DefaultLevelsUp(next, windowRect, res.rects, minSize);
     if (!covers) {
         // Near but outside the leaf: keep only the part of the chain that still holds the cursor.
         while (next.size() > 1 && !::PtInRect(&next.back(), cursorScreenPt_)) {
             next.pop_back();
         }
+        newDefault = (std::min)(newDefault, static_cast<int>(next.size()) - 1);
     }
-    const bool sameLeaf = next.size() == chain_.size() && ::EqualRect(&next.back(), &chain_.back()) != FALSE;
+    const bool sameChain = next.size() == chain_.size() && ::EqualRect(&next.back(), &chain_.back()) != FALSE;
     chain_ = std::move(next);
-    if (!sameLeaf) {
-        levelsUp_ = 0;
+    if (!sameChain || newDefault != defaultLevelsUp_) {
+        levelsUp_ = newDefault;
     }
+    defaultLevelsUp_ = newDefault;
     RefreshHoverFromChain();
 }
 

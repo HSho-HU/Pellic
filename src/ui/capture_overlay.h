@@ -109,7 +109,8 @@ private:
     std::vector<RECT> chain_;
     POINT lastRequestPt_{};   // where the last probe request was issued
     bool probeRequested_ = false;
-    int levelsUp_ = 0;        // 0 = smallest element, larger = parent (wheel)
+    int levelsUp_ = 0;        // 0 = smallest kept element, larger = parent (wheel)
+    int defaultLevelsUp_ = 0; // level chosen by the last probe answer (window for a small leaf)
 
     bool active_ = false;
     bool finishing_ = false;

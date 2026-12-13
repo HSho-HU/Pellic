@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace pellic {
 
@@ -15,7 +16,16 @@ bool SameRect(const RECT& a, const RECT& b) noexcept {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
 
+int64_t Area(const RECT& rc) noexcept {
+    return static_cast<int64_t>(rc.right - rc.left) * static_cast<int64_t>(rc.bottom - rc.top);
+}
+
 }  // namespace
+
+int MinElementSizePx(unsigned dpi) {
+    const unsigned d = dpi == 0 ? 96u : dpi;
+    return static_cast<int>((static_cast<int64_t>(kMinElementSizeDip) * d + 48) / 96);
+}
 
 std::vector<RECT> BuildElementChain(
     const RECT& window,
@@ -40,9 +50,28 @@ std::vector<RECT> BuildElementChain(
         if ((clipped.right - clipped.left) < minSizePx || (clipped.bottom - clipped.top) < minSizePx) {
             continue;
         }
+        if (static_cast<double>(Area(clipped)) >= kNearDuplicateAreaRatio * static_cast<double>(Area(chain.back()))) {
+            continue;
+        }
         chain.push_back(clipped);
     }
     return chain;
+}
+
+int DefaultLevelsUp(
+    const std::vector<RECT>& chain,
+    const RECT& window,
+    const std::vector<RECT>& rawInnerRects,
+    int minSizePx) {
+    if (chain.size() <= 1 || rawInnerRects.empty()) {
+        return 0;
+    }
+    RECT leaf{};
+    if (!::IntersectRect(&leaf, &rawInnerRects.back(), &window) || IsEmpty(leaf) ||
+        (leaf.right - leaf.left) < minSizePx || (leaf.bottom - leaf.top) < minSizePx) {
+        return static_cast<int>(chain.size()) - 1;
+    }
+    return 0;
 }
 
 bool ElementBoundsToRect(double left, double top, double width, double height, RECT& out) {

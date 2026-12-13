@@ -572,18 +572,22 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     wc.lpszClassName = L"Pellic_ElementSnapTest";
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     ::RegisterClassW(&wc);
-    HWND win = ::CreateWindowExW(0, wc.lpszClassName, L"snap test", WS_POPUP | WS_VISIBLE, 200, 150, 600, 400,
+    HWND win = ::CreateWindowExW(0, wc.lpszClassName, L"snap test", WS_POPUP | WS_VISIBLE, 100, 60, 800, 560,
                                  nullptr, nullptr, hInst, nullptr);
     ASSERT_TRUE(win != nullptr);
-    HWND button = ::CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 60, 80, 220, 90,
-                                    win, reinterpret_cast<HMENU>(1), hInst, nullptr);
-    HWND edit = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 320, 200, 240, 120,
+    // A large pane (600x360 px, above the minimum element size even at 200% DPI) and, beside it, a
+    // small button (100x40 px, below it).
+    HWND pane = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 100, 100, 600, 360,
                                   win, reinterpret_cast<HMENU>(2), hInst, nullptr);
-    ASSERT_TRUE(button != nullptr && edit != nullptr);
+    ASSERT_TRUE(pane != nullptr);
+    HWND button = ::CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 20, 20, 100, 40,
+                                    win, reinterpret_cast<HMENU>(1), hInst, nullptr);
+    ASSERT_TRUE(button != nullptr);
     PumpMessages(50);
 
-    RECT winRect{}, buttonRect{};
+    RECT winRect{}, paneRect{}, buttonRect{};
     ::GetWindowRect(win, &winRect);
+    ::GetWindowRect(pane, &paneRect);
     ::GetWindowRect(button, &buttonRect);
 
     const RECT virtualRect{
@@ -605,42 +609,60 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     HWND ov = overlay.Handle();
     ASSERT_TRUE(ov != nullptr);
 
-    const POINT center{(buttonRect.left + buttonRect.right) / 2, (buttonRect.top + buttonRect.bottom) / 2};
-    const LPARAM lp = MAKELPARAM(center.x - virtualRect.left, center.y - virtualRect.top);
-    auto waitHover = [&](const RECT& want, int timeoutMs) {
+    const POINT onButton{(buttonRect.left + buttonRect.right) / 2, (buttonRect.top + buttonRect.bottom) / 2};
+    const POINT onPane{paneRect.left + 400, paneRect.top + 250};  // empty part of the large pane
+    auto moveTo = [&](POINT pt) {
+        ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x - virtualRect.left, pt.y - virtualRect.top));
+        PumpMessages(40);
+    };
+    auto waitHover = [&](POINT pt, const RECT& want, int timeoutMs) {
         const ULONGLONG end = ::GetTickCount64() + timeoutMs;
         while (::GetTickCount64() < end) {
-            ::SendMessageW(ov, WM_MOUSEMOVE, 0, lp);
-            PumpMessages(40);
-            const RECT h = overlay.HoverRect();
-            if (NearRect(h, want)) {
+            moveTo(pt);
+            if (NearRect(overlay.HoverRect(), want)) {
                 return true;
             }
         }
         return false;
     };
+    auto wheel = [&](POINT pt, int notches) {
+        const short delta = static_cast<short>(notches > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
+        for (int i = 0; i < (notches > 0 ? notches : -notches); ++i) {
+            ::SendMessageW(ov, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(delta)), MAKELPARAM(pt.x, pt.y));
+        }
+    };
 
-    // The window highlight is shown first, then the element under the cursor.
-    ASSERT_TRUE(waitHover(buttonRect, 6000));
+    // Over a large, empty part of the pane the innermost large element is the default highlight.
+    ASSERT_TRUE(waitHover(onPane, paneRect, 6000));
 
-    // Wheel up walks out to the window; wheel down comes back to the element.
-    bool reachedWindow = false;
-    for (int i = 0; i < 8 && !reachedWindow; ++i) {
-        ::SendMessageW(ov, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(center.x, center.y));
-        reachedWindow = NearRect(overlay.HoverRect(), winRect);
-    }
-    ASSERT_TRUE(reachedWindow);
-    for (int i = 0; i < 8; ++i) {
-        ::SendMessageW(ov, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)), MAKELPARAM(center.x, center.y));
-    }
-    ASSERT_TRUE(NearRect(overlay.HoverRect(), buttonRect));
+    // Over the small button the whole window is highlighted, not the button.
+    moveTo(onButton);
+    ASSERT_TRUE(waitHover(onButton, winRect, 6000));
+    PumpMessages(300);  // let the probe answer settle; the default must stay the window
+    moveTo(onButton);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
 
-    // A plain click captures the highlighted element.
+    // On the large pane: wheel up walks out to the window, wheel down comes back (clamped at the pane).
+    ASSERT_TRUE(waitHover(onPane, paneRect, 6000));
+    wheel(onPane, 1);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
+    wheel(onPane, 3);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
+    wheel(onPane, -1);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
+    wheel(onPane, -3);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
+
+    // Back on the small button the whole window is the default again.
+    ASSERT_TRUE(waitHover(onButton, winRect, 6000));
+
+    // A plain click captures the highlighted window.
+    const LPARAM lp = MAKELPARAM(onButton.x - virtualRect.left, onButton.y - virtualRect.top);
     ::SendMessageW(ov, WM_LBUTTONDOWN, MK_LBUTTON, lp);
     ::SendMessageW(ov, WM_LBUTTONUP, 0, lp);
     PumpMessages(30);
     ASSERT_TRUE(finished && result.accepted);
-    ASSERT_TRUE(NearRect(result.screenRect, buttonRect));
+    ASSERT_TRUE(NearRect(result.screenRect, winRect));
     ASSERT_TRUE(!overlay.IsActive());
 
     // UI Automation lives in the helper process: this process never maps UIAutomationCore.dll
