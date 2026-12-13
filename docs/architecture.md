@@ -107,7 +107,7 @@ When Pellic is idle in the system tray:
   - `HBITMAP Bitmap() const`, `uint8_t* Pixels()`, `const uint8_t* Pixels() const`, `int Width() const`, `int Height() const`, `int Stride() const`, `bool Empty() const`.
 
 ### `src/core/thumbnail_cache.h`
-- `std::wstring GetThumbnailCacheDir();` — `%LOCALAPPDATA%\Pellic\thumbs`; follows an active storage-dir override, and supports `SetThumbnailCacheDirOverrideForTest(const std::wstring&)`.
+- `std::wstring GetThumbnailCacheDir();` — `%LOCALAPPDATA%\Pellic\thumbs` (`<exe dir>\data\thumbs` in portable mode); follows an active storage-dir override, and supports `SetThumbnailCacheDirOverrideForTest(const std::wstring&)`.
 - `std::wstring GetThumbnailCacheFilePath(path, modifiedTime, fileSize, maxWidth, maxHeight);` — filename is `<hash(path)>-<hash(key)>.bin`, so a changed source or target size misses automatically.
 - `ImageBuffer LoadCachedThumbnail(...)` / `bool StoreCachedThumbnail(...)` — tiny header (magic, width, height, stride, byte count) followed by raw BGRA rows; atomic temp-file + rename write, corrupt/truncated entries are ignored.
 - `void RemoveCachedThumbnailsForSource(const std::wstring& sourcePath);` (called when a capture is deleted), `void PruneThumbnailCache(size_t maxFiles = 500);` (oldest first, throttled; called when the loader goes idle).
@@ -122,12 +122,18 @@ When Pellic is idle in the system tray:
 - `void OpenFolderInExplorer(const std::wstring& dir, const std::wstring& selectFile = L"");`
 - `const wchar_t* PicturesFolderName();` (capture folder name, reused by the legacy-name migration).
 
+### `src/core/portable.h`
+- `std::wstring PortableDataDirForExeDir(const std::wstring& exeDir);` — `<exeDir>\data` when the regular file `<exeDir>\portable` exists, otherwise empty.
+- `GetPortableDataDir()` / `IsPortableMode()` — the same check for the running executable, resolved once per process.
+- `SetPortableExeDirOverrideForTest(const std::wstring&)` — injects the executable directory so tests never read the real one.
+- Precedence for `GetSettingsFilePath()` and `GetThumbnailCacheDir()`: explicit test/CLI overrides, then portable mode, then `%LOCALAPPDATA%\Pellic`. Captures always stay in `Pictures\Pellic`.
+
 ### `src/core/migration.h`
 - `struct MigrationPaths { picturesParentDir; localAppDataDir; runSubKey; exePath; migrateScheduledTask; };` — every location is injected, so tests never touch the real profile or the real Run key.
 - `struct MigrationOps { moveDirectory; copyFile; };` — replaceable operations, so a failing rename is testable.
 - `struct MigrationResult { picturesRenamed; legacyPicturesLeftInPlace; settingsCopied; legacyAutostartRemoved; autostartRewritten; };`
 - `MigrationResult MigrateLegacyProfile(const MigrationPaths&, bool launchAtStartup, bool elevated, const MigrationOps& = {});`
-- `MigrationResult MigrateLegacyProfileAtStartup();` — production entry point, called from `PellicApp::Run` before any path resolves; does nothing while `IsStorageDirOverridden()` or `IsSettingsPathOverridden()` is true.
+- `MigrationResult MigrateLegacyProfileAtStartup();` — production entry point, called from `PellicApp::Run` before any path resolves; does nothing while `IsStorageDirOverridden()`, `IsSettingsPathOverridden()` or `IsPortableMode()` is true.
 
 ### `src/core/window_snap.h`
 - `struct WindowSnapRect { HWND hwnd; RECT rect; };`
@@ -176,10 +182,17 @@ The coordinator window registers a unique window class `Pellic_Coordinator_Wnd` 
 
 ## 6. Legacy Name Migration (`src/core/migration.*`)
 
-`PellicApp::Run` calls `MigrateLegacyProfileAtStartup()` once, after the `--storage-dir` / `--settings-path` overrides are applied and before any path or setting is read. While either override is active (tests, RAM benchmark) the migration returns immediately, so scratch profiles are never mixed with the real one.
+`PellicApp::Run` calls `MigrateLegacyProfileAtStartup()` once, after the `--storage-dir` / `--settings-path` overrides are applied and before any path or setting is read. While either override is active (tests, RAM benchmark) or portable mode is on, the migration returns immediately, so scratch profiles are never mixed with the real one.
 
 - **Capture folder**: `Pictures\<previous name>` is renamed to `Pictures\Pellic` with `MoveFileExW(from, to, 0)`. The missing `MOVEFILE_COPY_ALLOWED` keeps this a same-volume rename instead of a copy-then-delete. An existing `Pellic` folder wins (the legacy folder is left untouched rather than merged), and a failed rename also leaves the legacy folder as it was. Nothing is ever deleted.
 - **Settings**: `%LOCALAPPDATA%\<previous name>\settings.ini` is copied to `%LOCALAPPDATA%\Pellic\settings.ini` only when the destination is missing. The thumbnail cache is not migrated (it rebuilds from the captures) and the legacy profile folder stays in place, so a rollback loses nothing.
 - **Autostart**: the legacy HKCU Run value is deleted, a legacy elevated Task Scheduler entry is removed (detected first through its `%SystemRoot%\System32\Tasks` file, so the app does not spawn `schtasks.exe` when no legacy task exists), and the current registration is written back — Run value or `Pellic_AutoStart` task, matching `AppSettings::captureElevatedApps` — only when the migrated settings still enable autostart.
 - `MigrateLegacyProfile()` takes injected directories, an injected HKCU subkey, and replaceable move/copy operations. `pellic_tests` covers the rename, the settings copy, both existing-target no-ops, a failing rename, both autostart directions (rewritten / dropped), and legacy capture names still being listed.
 - Captures are written as `Pellic_YYYYMMDD_HHMMSS.jpg`; `ListCaptures()` accepts both the current and the legacy file names because it lists every supported image in the folder.
+
+## 7. Version, Installer & CI
+
+- **Version**: `project(Pellic VERSION x.y.z)` in `CMakeLists.txt` is the only place the number is written. `PELLIC_BUILD_NUMBER` (default `0`, set by CI to the run number) is the fourth component. `resources/app.rc.in` is configured to `<build>/app.rc` and fills `FILEVERSION`, `PRODUCTVERSION`, `FileVersion` and `ProductVersion`.
+- **Installer** (`installer/pellic.iss`, Inno Setup 6, `/DAppVersion=x.y.z.n`): per-user (`PrivilegesRequired=lowest`, `{localappdata}\Programs\Pellic`), Start Menu shortcut, optional HKCU Run value `Pellic` (the same value name and quoted exe path as `SyncStartupRegistration`; it also sets `launch_at_startup=1` in settings.ini so the settings toggle agrees). Before installing or uninstalling it posts `WM_CLOSE` to the `Pellic_Coordinator_Wnd` window, which the default window procedure turns into the normal clean shutdown (`WM_DESTROY`); a still-running elevated instance aborts with a message. Uninstall removes the Run value and the program files only, never captures or settings.
+- **Packaging**: `scripts/package.ps1` reads the version from `CMakeLists.txt`, checks it against the built exe's `FileVersion`, and writes `Pellic-Portable-<ver>.zip` (exe, empty `portable` marker, LICENSE, README.txt) and `Pellic-Setup-<ver>.exe` into `dist/`.
+- **CI** (`.github/workflows/build.yml`): the `build` job (read-only token) configures Release with the run number, builds, runs `ctest` with `PELLIC_CI=1`, packages and uploads the artifacts. The `release` job (`contents: write`, push to `main` only) creates the GitHub Release `v<ver>` for this repository on the pushed commit and marks it a prerelease while the major version is 0. `tests/ci_env.h` provides `SkipInteractive()` (`PELLIC_CI=1` or no input desktop): live clipboard, live window enumeration and timing thresholds are skipped; `PrintWindow`/GDI based tests and every other assertion still run.

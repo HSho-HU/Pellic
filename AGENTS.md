@@ -21,4 +21,10 @@ ctest --test-dir build --output-on-failure
 
 See `docs/architecture.md` for module boundaries, shared headers, and memory lifecycle rules.
 
-- Product data lives in `Pictures\Pellic` and `%LOCALAPPDATA%\Pellic` (settings.ini, thumbs). `src/core/migration.*` owns the one-time move from the previous product name; keep legacy names inside that unit and its tests.
+- Product data lives in `Pictures\Pellic` and `%LOCALAPPDATA%\Pellic` (settings.ini, thumbs). Portable mode (a `portable` file next to `Pellic.exe`) moves settings.ini and thumbs to `<exe dir>\data`; `src/core/portable.*` owns that rule and tests inject the exe dir. `src/core/migration.*` owns the one-time move from the previous product name; keep legacy names inside that unit and its tests.
+
+## Versioning, Installer & CI
+
+- The version is `project(Pellic VERSION x.y.z)` in `CMakeLists.txt` (single source). `-DPELLIC_BUILD_NUMBER=<n>` adds the fourth component; `resources/app.rc.in` is configured into the build directory.
+- `scripts/package.ps1` builds `Pellic-Portable-<ver>.zip` and, when Inno Setup is present, `Pellic-Setup-<ver>.exe` from `installer/pellic.iss`. Keep the installer's Run value name and window class in step with `AutostartRunValueName()` and the coordinator window class.
+- `.github/workflows/build.yml` builds, tests (`PELLIC_CI=1`) and packages on push to `main`, then publishes a GitHub Release. Only `GITHUB_TOKEN` and the official actions plus `ilammy/msvc-dev-cmd` are used. Tests that need a live desktop skip through `tests/ci_env.h`.

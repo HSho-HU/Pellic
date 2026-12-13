@@ -1,105 +1,123 @@
 # Pellic
 
-Windows 向けの超軽量・高速スクリーンショット & 画像編集ツールです。トレイ常駐時のメモリ消費を **10 MB 未満** に抑えながら、`PrintScreen` キー一発での画面キャプチャ、直感的なギャラリーからのドラッグ&ドロップ共有、シンプルな注釈・切り抜き編集を提供します。
+A lightweight screenshot tool for Windows: press `PrintScreen`, drag, and the capture is saved, copied and waiting in a small gallery you can drag from. It sits in the tray using under 10 MB of RAM.
 
-## 主な機能
+<p align="center">
+  <img src="docs/screenshots/capture-overlay.png" alt="Capture overlay with a drag selection" width="720">
+</p>
+<p align="center">
+  <img src="docs/screenshots/gallery.png" alt="Gallery" width="300">
+  <img src="docs/screenshots/editor-annotations.png" alt="Editor with annotations" width="420">
+</p>
 
-- **グローバル `PrintScreen` フック (`WH_KEYBOARD_LL`)**
-  - 修飾キーなしの `PrintScreen` を即座に捕捉し、Windows 標準の Snipping Tool に割り込まれることなくキャプチャを開始します（`Alt + PrintScreen` などの修飾キー付き操作はそのまま通過します）。
-  - 単一インスタンス制御（再起動時は既存インスタンスのギャラリーを表示）。
-- **フリーズ画面キャプチャオーバーレイ (`CaptureOverlay`)**
-  - キャプチャ開始瞬間に仮想デスクトップ全体を静止画化し、背後のアニメーションやポップアップを止めた状態で範囲選択できます。
-  - 差分ダーティ矩形合成と 300 FPS ペーシングにより、高解像度環境でも低遅延で滑らかに追従します。
-  - ウィンドウ自動スナップ（DWM 拡張フレーム境界に基づく可視ウィンドウのZ順判定）と、ドラッグによる自由矩形選択＋拡大ルーペ・サイズ表示に対応。
-  - 異なる解像度・縦位置のマルチモニター（WQHD + 4K 等）を横断したキャプチャでは、モニター境界に合わせて黒帯や見切れを自動補正・正規化して結合します。
-  - 確定と同時に `%USERPROFILE%\Pictures\Pellic\` へ JPEG（品質 92）で保存し、クリップボード（`CF_DIB`）へ自動コピーします。
-- **右下ギャラリーウィンドウ (`GalleryWindow`)**
-  - キャプチャ直後にプライマリディスプレイ右下へダークテーマの 3 列サムネイル一覧を表示（古い順→右下最新、秒単位タイムスタンプ表示、自動非表示は設定で 5秒 / 7秒 / 10秒 / オフ を選択可能）。
-  - ヘッダーの歯車アイコンやトレイメニューから設定画面を開けます。
-  - 単一選択、`Ctrl + クリック`（複数選択）、`Shift + クリック`（範囲選択）に対応。
-  - **OLE ドラッグ&ドロップ (`CF_HDROP`)** により、ブラウザ・Slack・Discord・Explorer・Office などへ画像をそのままドロップできます。
-- **シンプル画像エディタ (`EditorWindow`)**
-  - 既定はプレビュー／パン移動モード（`V`）で誤描画を防ぎ、ホイールズームや左ドラッグパンで細部を確認できます。
-  - 切り抜き（Crop）、矩形（塗りつぶし / 枠線）、楕円（塗りつぶし / 枠線）、モザイクの非破壊注釈スタックを搭載。
-  - 6色カラーパレット、サイズ/強度（S / M / L）、Undo / Redo、上書き保存・コピー保存に対応。
-- **設定ウィンドウ & 管理者権限キャプチャ (`SettingsWindow`)**
-  - `管理者権限アプリ上でも撮影` を有効にすると UAC 昇格して再起動し、管理者権限ウィンドウ上でも `PrintScreen` を捕捉できます。
-  - ギャラリー自動非表示時間（5秒 / 7秒 / 10秒 / オフ）と Windows 起動時の自動起動設定を `%LOCALAPPDATA%\Pellic\settings.ini` に永続化します。
+All screenshots are generated from synthetic test content (see [Screenshots](#screenshots)).
 
-## 操作ショートカット
+## Features
 
-### グローバル / トレイ
-- `PrintScreen`: 画面キャプチャを開始
-- トレイアイコン左クリック: ギャラリーの表示 / 非表示を切り替え
-- トレイアイコン右クリック: コンテキストメニュー（画面をキャプチャ / ギャラリーを開く / 保存フォルダを開く / 終了）
+- **Frozen capture.** `PrintScreen` freezes the whole desktop, so animations and pop-ups cannot move under the cursor. Hover to snap to a window, or drag a free rectangle with a live size label and a magnifier. Selection tracks the mouse at up to 300 fps.
+- **Saved and copied.** Every capture is written as a JPG to `Pictures\Pellic` and copied to the clipboard.
+- **Gallery.** A dark gallery docks to the bottom-right of the primary display after each capture. Select several images (`Ctrl` / `Shift`) and drag them straight into a browser, chat app, Explorer or Office. It hides itself after a configurable delay.
+- **Quick editor.** Open any capture to crop, draw rectangles and ellipses (filled or outline), or hide details with mosaic. Overwrite the original or save a copy. Undo / redo, zoom and pan are built in.
+- **Admin windows.** An optional setting lets Pellic capture over windows of elevated applications.
+- **Multi-monitor.** Captures spanning monitors with different resolutions and vertical offsets are stitched correctly.
+- **Light by design.** Idle resident memory stays under 10 MB (working set and private working set). Pure Win32 and GDI+, no Direct3D, no GPU drivers, no runtime to install. Per-monitor DPI aware.
 
-### キャプチャオーバーレイ
-- マウスホバー + 左クリック: カーソル下のウィンドウを即座にキャプチャ
-- 左ドラッグ: 矩形領域を選択してキャプチャ
-- `Enter` / `Space`: カーソルがあるモニター全体をキャプチャ
-- `Esc` / 右クリック: キャプチャをキャンセル
+The interface text is currently in Japanese.
 
-### ギャラリー
-- シングルクリック / `Ctrl + クリック` / `Shift + クリック`: 単一 / 複数 / 範囲選択
-- ドラッグ: 選択画像を他アプリへ `CF_HDROP` ドロップ
-- ダブルクリック / `Enter`: エディタで開く
-- `Ctrl + C`: 選択画像をクリップボードへコピー
-- `Ctrl + A`: すべて選択
-- `Delete`: 選択画像をごみ箱へ移動
-- `Esc`: ギャラリーを閉じる
+## Download
 
-### エディタ
-- `C` / `R` / `E` / `M`: ツール切替（切り抜き / 矩形 / 楕円 / モザイク）
-- `Shift` + ドラッグ: 正方形 / 正円に固定して描画
-- `Space` + ドラッグ / 中ボタンドラッグ: キャンバスをパン移動
-- `Ctrl + ホイール`: ズームイン / ズームアウト
-- `0` / `Ctrl + 0`: 画面フィット表示にリセット
-- `Enter`: 切り抜き範囲を確定（Crop ツール時）
-- `Esc`: ドラッグ中または切り抜き待機をキャンセル
-- `Ctrl + Z`: 元に戻す（Undo）
-- `Ctrl + Y` / `Ctrl + Shift + Z`: やり直し（Redo）
-- `Ctrl + C`: 現在の編集結果をクリップボードへコピー
-- `Ctrl + S`: 上書き保存
-- `Ctrl + Shift + S`: コピー保存
+Get the latest build from the [Releases](../../releases) page:
 
-## 旧バージョンからの移行
+- **`Pellic-Setup-<version>.exe`**: per-user installer (no administrator rights). Adds a Start Menu shortcut and can optionally start Pellic with Windows.
+- **`Pellic-Portable-<version>.zip`**: unzip anywhere and run `Pellic.exe`. Settings stay next to the executable (see [Portable mode](#portable-mode)).
 
-起動時に一度だけ、以前の製品名で保存されたデータを現在の名前へ引き継ぎます。保存先を上書きする `--storage-dir` / `--settings-path` を指定した場合は実行しません。
+Requires 64-bit Windows 10 or 11.
 
-- `Pictures\<旧名>` がある場合は `Pictures\Pellic` へフォルダごと移動します（同一ボリューム内のリネームのみ。移動に失敗した場合は旧フォルダをそのまま残し、新しいフォルダを使用します）。
-- `%LOCALAPPDATA%\<旧名>\settings.ini` を `%LOCALAPPDATA%\Pellic\settings.ini` へコピーします（サムネイルキャッシュは移行せず再生成。旧フォルダは残ります）。
-- 自動起動の登録（標準時は HKCU の Run 値、管理者権限時はタスクスケジューラ）を現在の名前へ移し替えます。移行後の設定で自動起動が有効な場合のみ再登録します。
-- 旧名で保存されたキャプチャ画像もギャラリーにそのまま表示されます。
+## Usage
 
-## ビルド方法
+Pellic lives in the tray. Left-click the tray icon to show or hide the gallery; right-click for the menu (capture, open gallery, open save folder, settings, exit).
 
-Visual Studio 2022 BuildTools（MSVC x64）、CMake 3.22 以上、Ninja を使用します。
+### Capture
+
+| Input | Action |
+| --- | --- |
+| `PrintScreen` | Start a capture (unmodified key only) |
+| Click | Capture the highlighted window |
+| Drag | Capture a rectangle |
+| `Enter` / `Space` | Capture the monitor under the cursor |
+| `Esc` / right-click | Cancel |
+
+### Gallery
+
+| Input | Action |
+| --- | --- |
+| Click, `Ctrl`+click, `Shift`+click | Select one / toggle / range |
+| `Ctrl`+`A` | Select all |
+| Drag | Drop the selected files into another app |
+| Double-click, `Enter` | Open in the editor |
+| `Ctrl`+`C` | Copy the selected image |
+| `Delete` | Move the selection to the Recycle Bin |
+| `Esc` | Close the gallery |
+
+### Editor
+
+| Input | Action |
+| --- | --- |
+| `V` or `H` / `C` / `R` / `E` / `M` | View / crop / rectangle / ellipse / mosaic |
+| `Shift` while dragging | Constrain to a square or circle |
+| Mouse wheel | Zoom |
+| `Space`+drag, middle-drag | Pan |
+| `0` / `Ctrl`+`0` | Fit to window |
+| `Enter` / `Esc` | Apply / cancel the crop selection |
+| `Ctrl`+`Z` / `Ctrl`+`Y` or `Ctrl`+`Shift`+`Z` | Undo / redo |
+| `Ctrl`+`C` | Copy the edited image |
+| `Ctrl`+`S` / `Ctrl`+`Shift`+`S` | Overwrite / save as copy |
+
+## Data locations
+
+| What | Standard install | Portable mode |
+| --- | --- | --- |
+| Captures | `Pictures\Pellic` | `Pictures\Pellic` |
+| Settings (`settings.ini`) | `%LOCALAPPDATA%\Pellic` | `data\` next to `Pellic.exe` |
+| Thumbnail cache | `%LOCALAPPDATA%\Pellic\thumbs` | `data\thumbs` |
+
+The uninstaller never deletes captures or settings.
+
+### Portable mode
+
+If a file named `portable` (no extension) exists next to `Pellic.exe`, Pellic keeps its settings and thumbnail cache in a `data` folder beside the executable. The portable zip ships with this file. Delete it to switch back to the standard profile. Captures still go to `Pictures\Pellic`, and the one-time migration below is skipped. "Start with Windows" still works and points at the current location of the executable.
+
+### Migrating from the previous name
+
+Pellic was previously named ScreenX. On first launch of a standard install it moves `Pictures\ScreenX` to `Pictures\Pellic` (a same-volume rename; an existing `Pictures\Pellic` wins and nothing is deleted), copies `%LOCALAPPDATA%\ScreenX\settings.ini` if no new settings exist, and re-registers autostart under the new name. The old folders are left in place.
+
+## Build from source
+
+Requirements: Visual Studio 2022 Build Tools (MSVC x64), CMake 3.22+, Ninja.
 
 ```powershell
 cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure'
 ```
 
-ビルド成果物:
-- `build\Pellic.exe`: メイン実行ファイル（静的 CRT `/MT` リンク）
-- `build\pellic_tests.exe`: コア・合成レンダリングの単体テスト
+This produces `build\Pellic.exe` (statically linked CRT). The version comes from `project(Pellic VERSION x.y.z)` in `CMakeLists.txt`; add `-DPELLIC_BUILD_NUMBER=<n>` to set the fourth component. To build the release files after a build, run `scripts\package.ps1 -BuildNumber <n>` (the installer needs [Inno Setup 6](https://jrsoftware.org/isinfo.php); without it only the zip is produced).
 
-## アーキテクチャの特徴
+Tests that need a real interactive desktop (live clipboard and window enumeration, timing thresholds) are skipped when `PELLIC_CI=1` is set or no input desktop is available.
 
-- **アイドル時メモリ < 10 MB 戦略**:
-  - トレイ常駐時は非表示のトップレベル調整ウィンドウ（`Pellic_Coordinator_Wnd`）、トレイアイコン、単一インスタンスミューテックス、`WH_KEYBOARD_LL` フックのみを保持します。
-  - `CaptureOverlay`、`GalleryWindow`、`EditorWindow` は閉じる／自動非表示と同時に HWND とすべての `HBITMAP`・ピクセルバッファ・サムネイルキャッシュを破棄します。
-  - **オンデマンド GDI+ (`GdiplusScope`)**: 参照カウント方式で必要な間だけ `GdiplusStartup` し、最後の利用者が解放されると即座に `GdiplusShutdown` します。
-  - アイドル復帰時および起動後に `TrimIdleMemory()`（ワーキングセットトリム＋ヒープ圧縮）を実行します。
-- **外部ランタイム非依存・GPU 非ロード**:
-  - Pure Win32 API + GDI+ + DWM + OLE のみで構成され、Direct3D / Vulkan / OpenGL / WebView2 を使用しません。CPU/GPU ベンダーに依存せず軽快に動作します。
-- **Per-Monitor DPI v2 対応**: 高 DPI・マルチモニター環境でも鮮明にスケーリングされます。
+### Screenshots
 
-## コマンドラインオプション
+The UI test (`pellic_ui_tests`) renders each window with `PrintWindow` from generated content and writes PNGs to `build\e2e_screenshots` (override with `--screenshots-dir=<dir>`). The files in `docs/screenshots` come from there.
 
-- `--storage-dir=<path>`: キャプチャ画像の保存・参照先ディレクトリを上書き（テスト・検証用）
-- `--settings-path=<path>`: 設定ファイル (`settings.ini`) のパスを上書き（テスト・検証用）
-- `--allow-multi-instance`: 単一インスタンス制御をスキップ
-- `--replace-existing`: 既存インスタンス終了待ち後に単一インスタンスを引き継ぐ
-- `--no-auto-elevate`: 設定上の自動 UAC 昇格を抑止
-- `--auto-hide-ms=<ms>`: ギャラリー自動非表示タイマー時間（ミリ秒、`0` で無効）を変更
-- `--enable-test-ipc`: 自動検証用の `WM_APP` テスト IPC を有効化
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+---
+
+## 日本語
+
+Pellic は Windows 向けの軽量なスクリーンショットツールです。`PrintScreen` で画面を静止して範囲選択すると、JPG として `Pictures\Pellic` に保存され、クリップボードにもコピーされます。右下に出るギャラリーから他のアプリへドラッグ&ドロップでき、切り抜き・矩形・楕円・モザイクの簡易編集もできます。トレイ常駐時のメモリは 10 MB 未満、GPU やランタイムへの依存はありません。
+
+- ダウンロード: [Releases](../../releases) からインストーラー（管理者権限不要）またはポータブル版 zip を入手します。
+- ポータブル版: `Pellic.exe` と同じフォルダに拡張子なしの `portable` ファイルがあると、設定とサムネイルキャッシュを同じ場所の `data` フォルダに保存します。キャプチャは常に `Pictures\Pellic` です。
+- 旧名 ScreenX のデータ（`Pictures\ScreenX`、設定、自動起動）は、標準インストールの初回起動時に自動で引き継がれます。
+- ビルド方法・ショートカット・データの保存先は上の英語セクションを参照してください。
