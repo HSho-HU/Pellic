@@ -1040,14 +1040,17 @@ void TestWindowSnap() {
         ASSERT_TRUE(rects[0].hwnd == reinterpret_cast<HWND>(11));
         ASSERT_TRUE(rects[1].isTaskbar);
 
-        // Even with the sub-window listed first, hovering the strip snaps to the taskbar.
-        std::vector<pellic::WindowSnapRect> stacked = {
-            {reinterpret_cast<HWND>(10), island, false},
-            {reinterpret_cast<HWND>(12), taskbar, true},
-        };
-        ASSERT_TRUE(pellic::FindWindowAtPoint(stacked, POINT{500, 1420}, hit));
+        // Hovering the strip snaps to the taskbar once its sub-windows are dropped.
+        ASSERT_TRUE(pellic::FindWindowAtPoint(rects, POINT{500, 1420}, hit));
         ASSERT_EQ(hit.top, 1392);
         ASSERT_EQ(hit.bottom, 1440);
+        // A fullscreen window covering the taskbar wins over the hidden taskbar below it.
+        std::vector<pellic::WindowSnapRect> fullscreen = {
+            {reinterpret_cast<HWND>(20), RECT{0, 0, 2560, 1440}, false},
+            {reinterpret_cast<HWND>(12), taskbar, true},
+        };
+        ASSERT_TRUE(pellic::FindWindowAtPoint(fullscreen, POINT{500, 1420}, hit));
+        ASSERT_EQ(hit.top, 0);
         // Hovering the flyout (not on the strip) still snaps to the flyout.
         std::vector<pellic::WindowSnapRect> withFlyout = {
             {reinterpret_cast<HWND>(11), flyout, false},

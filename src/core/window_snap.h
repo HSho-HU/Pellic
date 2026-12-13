@@ -43,8 +43,6 @@ void RemoveTaskbarSubWindows(std::vector<WindowSnapRect>& rects);
 
 std::vector<WindowSnapRect> CaptureVisibleWindowRects(HWND excludeOwner = nullptr);
 // Topmost entry containing pt (nullptr when none); the pointer stays valid while `rects` does.
-// A taskbar entry containing pt wins over any entry above it: the cursor is on the taskbar
-// strip itself, so taskbar sub-windows there do not steal the hover.
 const WindowSnapRect* FindWindowSnapAtPoint(const std::vector<WindowSnapRect>& rects, POINT pt);
 bool FindWindowAtPoint(const std::vector<WindowSnapRect>& rects, POINT pt, RECT& outRect);
 

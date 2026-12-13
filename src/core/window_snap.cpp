@@ -195,19 +195,14 @@ std::vector<WindowSnapRect> CaptureVisibleWindowRects(HWND excludeOwner) {
 }
 
 const WindowSnapRect* FindWindowSnapAtPoint(const std::vector<WindowSnapRect>& rects, POINT pt) {
-    const WindowSnapRect* first = nullptr;
+    // Plain z-order: taskbar sub-windows are already dropped by RemoveTaskbarSubWindows, and a
+    // window covering the taskbar (fullscreen video/game) must win over the hidden taskbar.
     for (const auto& item : rects) {
-        if (!::PtInRect(&item.rect, pt)) {
-            continue;
-        }
-        if (item.isTaskbar) {
-            return &item;  // on the taskbar strip the taskbar itself wins over sub-windows
-        }
-        if (!first) {
-            first = &item;  // topmost normal entry; a taskbar further down still wins
+        if (::PtInRect(&item.rect, pt)) {
+            return &item;
         }
     }
-    return first;
+    return nullptr;
 }
 
 bool FindWindowAtPoint(const std::vector<WindowSnapRect>& rects, POINT pt, RECT& outRect) {
