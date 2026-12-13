@@ -442,6 +442,14 @@ ImageBuffer ImageBuffer::Clone() const {
     return copy;
 }
 
+namespace {
+bool g_blankScreenFallbackForTest = false;
+}  // namespace
+
+void ImageBuffer::SetBlankScreenFallbackForTest(bool enabled) noexcept {
+    g_blankScreenFallbackForTest = enabled;
+}
+
 ImageBuffer ImageBuffer::CaptureVirtualScreen(RECT& outVirtualRect) {
     const int vx = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int vy = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -481,7 +489,10 @@ ImageBuffer ImageBuffer::CaptureVirtualScreen(RECT& outVirtualRect) {
     ::GdiFlush();
 
     if (!ok) {
-        return {};
+        if (!g_blankScreenFallbackForTest) {
+            return {};
+        }
+        std::memset(buf.pixels_, 0x60, static_cast<size_t>(buf.stride_) * static_cast<size_t>(buf.height_));
     }
 
     // Ensure opaque alpha across all captured pixels so AlphaBlend / GDI+ never leaves transparent holes.

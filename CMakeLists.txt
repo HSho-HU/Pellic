@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.22)
 
 cmake_policy(SET CMP0091 NEW)
+cmake_policy(SET CMP0141 NEW)
+# Release builds keep a PDB next to the exe (build directory only, never packaged) so crash offsets
+# from Windows Error Reporting can be mapped to source lines.
+set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo,Release>:ProgramDatabase>")
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Single source of truth for the release version. CI appends its run number as the fourth
@@ -149,6 +153,9 @@ if(MSVC)
     target_link_options(Pellic
         PRIVATE
             /MANIFEST:NO
+            /DEBUG
+            /OPT:REF
+            /OPT:ICF
             # WinRT (the --startup-task helper) is delay-loaded: the tray itself never maps it.
             /DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll
             /DELAYLOAD:api-ms-win-core-winrt-error-l1-1-1.dll
@@ -195,3 +202,24 @@ target_link_libraries(pellic_record_tests
 add_dependencies(pellic_record_tests Pellic)
 
 add_test(NAME pellic_record_tests COMMAND pellic_record_tests)
+
+if(CMAKE_GENERATOR MATCHES "Ninja")
+    add_test(NAME pellic_build_deps
+        COMMAND ${CMAKE_COMMAND} -DNINJA=${CMAKE_MAKE_PROGRAM} -DBUILD_DIR=${CMAKE_BINARY_DIR}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_build_deps.cmake)
+endif()
+
+# Every object depends on every header. Ninja normally learns header dependencies from cl's localized
+# `/showIncludes` output, and when CMake stored a wrongly decoded prefix (configure under another
+# console code page than the compiler writes) it records none: after a header changed, objects built
+# earlier stay stale and disagree with their neighbours about class layouts (the overlay wrote into
+# PellicApp::gallery_ and the first screenshot crashed). Explicit dependencies cost a bit of rebuild
+# time and make the result independent of the console code page.
+file(GLOB_RECURSE PELLIC_ALL_HEADERS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/*.h")
+file(GLOB_RECURSE PELLIC_ALL_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp")
+set_property(SOURCE ${PELLIC_ALL_SOURCES} APPEND PROPERTY OBJECT_DEPENDS ${PELLIC_ALL_HEADERS})

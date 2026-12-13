@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -130,5 +131,10 @@ private:
     RECT prevPillLocal_{};
     RECT prevLoupeLocal_{};
 };
+
+// sizeof(CaptureOverlay) as the capture_overlay.cpp object sees it. Another translation unit that
+// disagrees was built from a stale header (see CMakeLists.txt); the class then lives in memory
+// shorter than the code that writes it assumes.
+std::size_t CaptureOverlayObjectSize() noexcept;
 
 }  // namespace pellic
