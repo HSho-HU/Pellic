@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "core/element_snap.h"
+
 namespace pellic {
 
 // Background query of the UI elements under a screen point inside one top-level window.
@@ -24,7 +26,9 @@ namespace pellic {
 struct ElementProbeResult {
     HWND hwnd = nullptr;
     POINT point{};
-    std::vector<RECT> rects;  // descendants outer -> inner, raw screen pixels, unclipped
+    // Descendants outer -> inner, raw screen pixels, unclipped, each with its coarse kind
+    // (UIA control type mapped in the helper; Win32 child windows count as Pane).
+    std::vector<ElementRect> elements;
 };
 
 class ElementProbe {
@@ -56,7 +60,8 @@ int RunElementProbeHelper();
 // Tests run from another executable; they point the probe at the built Pellic.exe.
 void SetElementProbeHelperExeForTest(const std::wstring& exePath);
 
-// Win32-only chain (ChildWindowFromPointEx descent); also used as the fallback inside the worker.
-std::vector<RECT> QueryWin32ChildChain(HWND targetWindow, POINT screenPt);
+// Win32-only chain (ChildWindowFromPointEx descent, every rect kind Pane); also used as the
+// fallback inside the worker.
+std::vector<ElementRect> QueryWin32ChildChain(HWND targetWindow, POINT screenPt);
 
 }  // namespace pellic

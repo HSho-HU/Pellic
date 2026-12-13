@@ -16,8 +16,21 @@ bool SameRect(const RECT& a, const RECT& b) noexcept {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
 
-int64_t Area(const RECT& rc) noexcept {
-    return static_cast<int64_t>(rc.right - rc.left) * static_cast<int64_t>(rc.bottom - rc.top);
+int AbsDiff(LONG a, LONG b) noexcept {
+    const LONG d = a - b;
+    return d < 0 ? -static_cast<int>(d) : static_cast<int>(d);
+}
+
+// kNearDuplicateToleranceDip in physical pixels; minSizePx is the DPI-scaled
+// kMinElementSizeDip, so the tolerance scales with the same factor.
+int NearDuplicateTolerancePx(int minSizePx) noexcept {
+    const int scaled = (minSizePx * kNearDuplicateToleranceDip) / kMinElementSizeDip;
+    return (std::max)(1, scaled);
+}
+
+bool IsNearDuplicate(const RECT& child, const RECT& parent, int tolerancePx) noexcept {
+    return AbsDiff(child.left, parent.left) <= tolerancePx && AbsDiff(child.top, parent.top) <= tolerancePx &&
+           AbsDiff(child.right, parent.right) <= tolerancePx && AbsDiff(child.bottom, parent.bottom) <= tolerancePx;
 }
 
 }  // namespace
@@ -29,7 +42,7 @@ int MinElementSizePx(unsigned dpi) {
 
 std::vector<RECT> BuildElementChain(
     const RECT& window,
-    const std::vector<RECT>& rawInnerRects,
+    const std::vector<ElementRect>& rawInnerRects,
     const RECT& virtualRect,
     int minSizePx) {
     std::vector<RECT> chain;
@@ -39,9 +52,16 @@ std::vector<RECT> BuildElementChain(
     }
     chain.push_back(outer);
 
-    for (const RECT& raw : rawInnerRects) {
+    const int tolerancePx = NearDuplicateTolerancePx(minSizePx);
+    for (const ElementRect& raw : rawInnerRects) {
+        if (chain.size() > kMaxElementLevelsBelowWindow) {
+            break;  // window + at most kMaxElementLevelsBelowWindow kept levels
+        }
+        if (!IsRegionElementKind(raw.kind)) {
+            continue;
+        }
         RECT clipped{};
-        if (!::IntersectRect(&clipped, &raw, &chain.back()) || IsEmpty(clipped)) {
+        if (!::IntersectRect(&clipped, &raw.rect, &chain.back()) || IsEmpty(clipped)) {
             continue;
         }
         if (SameRect(clipped, chain.back())) {
@@ -50,7 +70,7 @@ std::vector<RECT> BuildElementChain(
         if ((clipped.right - clipped.left) < minSizePx || (clipped.bottom - clipped.top) < minSizePx) {
             continue;
         }
-        if (static_cast<double>(Area(clipped)) >= kNearDuplicateAreaRatio * static_cast<double>(Area(chain.back()))) {
+        if (IsNearDuplicate(clipped, chain.back(), tolerancePx)) {
             continue;
         }
         chain.push_back(clipped);
@@ -58,20 +78,15 @@ std::vector<RECT> BuildElementChain(
     return chain;
 }
 
-int DefaultLevelsUp(
-    const std::vector<RECT>& chain,
-    const RECT& window,
-    const std::vector<RECT>& rawInnerRects,
-    int minSizePx) {
-    if (chain.size() <= 1 || rawInnerRects.empty()) {
+int DefaultLevelsUp(const std::vector<RECT>& chain, POINT pt) {
+    if (chain.empty()) {
         return 0;
     }
-    RECT leaf{};
-    if (!::IntersectRect(&leaf, &rawInnerRects.back(), &window) || IsEmpty(leaf) ||
-        (leaf.right - leaf.left) < minSizePx || (leaf.bottom - leaf.top) < minSizePx) {
-        return static_cast<int>(chain.size()) - 1;
+    const int idx = InnermostLevelContaining(chain, pt);
+    if (idx < 0) {
+        return static_cast<int>(chain.size()) - 1;  // outside every kept region: the window
     }
-    return 0;
+    return static_cast<int>(chain.size()) - 1 - idx;
 }
 
 bool ElementBoundsToRect(double left, double top, double width, double height, RECT& out) {

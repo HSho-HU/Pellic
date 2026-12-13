@@ -583,12 +583,18 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     HWND button = ::CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 20, 20, 100, 40,
                                     win, reinterpret_cast<HMENU>(1), hInst, nullptr);
     ASSERT_TRUE(button != nullptr);
+    // A small button inside the large pane: hovering it must highlight the pane (the innermost
+    // kept region containing the cursor), not the whole window.
+    HWND paneButton = ::CreateWindowExW(0, L"BUTTON", L"In", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 480, 280, 100, 40,
+                                        pane, reinterpret_cast<HMENU>(3), hInst, nullptr);
+    ASSERT_TRUE(paneButton != nullptr);
     PumpMessages(50);
 
-    RECT winRect{}, paneRect{}, buttonRect{};
+    RECT winRect{}, paneRect{}, buttonRect{}, paneButtonRect{};
     ::GetWindowRect(win, &winRect);
     ::GetWindowRect(pane, &paneRect);
     ::GetWindowRect(button, &buttonRect);
+    ::GetWindowRect(paneButton, &paneButtonRect);
 
     const RECT virtualRect{
         ::GetSystemMetrics(SM_XVIRTUALSCREEN), ::GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -610,6 +616,7 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(ov != nullptr);
 
     const POINT onButton{(buttonRect.left + buttonRect.right) / 2, (buttonRect.top + buttonRect.bottom) / 2};
+    const POINT onPaneButton{(paneButtonRect.left + paneButtonRect.right) / 2, (paneButtonRect.top + paneButtonRect.bottom) / 2};
     const POINT onPane{paneRect.left + 400, paneRect.top + 250};  // empty part of the large pane
     auto moveTo = [&](POINT pt) {
         ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x - virtualRect.left, pt.y - virtualRect.top));
@@ -635,7 +642,14 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     // Over a large, empty part of the pane the innermost large element is the default highlight.
     ASSERT_TRUE(waitHover(onPane, paneRect, 6000));
 
-    // Over the small button the whole window is highlighted, not the button.
+    // Over the small button inside the pane the innermost kept region (the pane) is highlighted,
+    // not the button and not the whole window.
+    ASSERT_TRUE(waitHover(onPaneButton, paneRect, 6000));
+    PumpMessages(300);  // let the probe answer settle; the default must stay the pane
+    moveTo(onPaneButton);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
+
+    // Over the small button outside any large region the whole window is highlighted.
     moveTo(onButton);
     ASSERT_TRUE(waitHover(onButton, winRect, 6000));
     PumpMessages(300);  // let the probe answer settle; the default must stay the window

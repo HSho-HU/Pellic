@@ -45,6 +45,22 @@ struct WireRequest {
 };
 #pragma pack(pop)
 
+// One reply entry: a raw rectangle plus its ElementKind (helper side maps the UIA control
+// type; the tray only ever sees this coarse kind).
+#pragma pack(push, 1)
+struct WireElement {
+    RECT rc{};
+    int32_t kind = 0;
+};
+#pragma pack(pop)
+
+ElementKind KindFromWire(int32_t kind) noexcept {
+    if (kind < static_cast<int32_t>(ElementKind::Unknown) || kind > static_cast<int32_t>(ElementKind::Other)) {
+        return ElementKind::Unknown;
+    }
+    return static_cast<ElementKind>(kind);
+}
+
 template <typename T>
 struct ComPtr {
     T* p = nullptr;
@@ -83,9 +99,24 @@ struct DescentState {
     POINT pt{};
     std::chrono::steady_clock::time_point deadline;
     int calls = 0;
-    std::vector<RECT> path;
-    std::vector<RECT> best;
+    std::vector<ElementRect> path;
+    std::vector<ElementRect> best;
 };
+
+ElementKind MapControlType(CONTROLTYPEID type) noexcept {
+    switch (type) {
+    case UIA_WindowControlTypeId: return ElementKind::Window;
+    case UIA_PaneControlTypeId: return ElementKind::Pane;
+    case UIA_DocumentControlTypeId: return ElementKind::Document;
+    case UIA_GroupControlTypeId: return ElementKind::Group;
+    case UIA_ListControlTypeId: return ElementKind::List;
+    case UIA_TreeControlTypeId: return ElementKind::Tree;
+    case UIA_DataGridControlTypeId: return ElementKind::DataGrid;
+    case UIA_TableControlTypeId: return ElementKind::Table;
+    case UIA_CustomControlTypeId: return ElementKind::Custom;
+    default: return ElementKind::Other;
+    }
+}
 
 long long RectArea(const RECT& rc) {
     return static_cast<long long>(rc.right - rc.left) * (rc.bottom - rc.top);
@@ -94,7 +125,7 @@ long long RectArea(const RECT& rc) {
 void NoteCandidate(DescentState& st) {
     // Deepest chain wins; on equal depth the one ending in the smaller rectangle.
     if (st.path.size() > st.best.size() ||
-        (st.path.size() == st.best.size() && !st.path.empty() && RectArea(st.path.back()) < RectArea(st.best.back()))) {
+        (st.path.size() == st.best.size() && !st.path.empty() && RectArea(st.path.back().rect) < RectArea(st.best.back().rect))) {
         st.best = st.path;
     }
 }
@@ -117,7 +148,7 @@ void Descend(IUIAutomationElement* cur, DescentState& st) {
     kids->get_Length(&count);
     struct Hit {
         ComPtr<IUIAutomationElement> el;
-        RECT rc{};
+        ElementRect er{};
     };
     std::vector<Hit> hits;
     for (int i = 0; i < count; ++i) {
@@ -131,9 +162,11 @@ void Descend(IUIAutomationElement* cur, DescentState& st) {
         if (offscreen || FAILED(kid->get_CachedBoundingRectangle(&rc)) || !::PtInRect(&rc, st.pt) || RectArea(rc) <= 0) {
             continue;
         }
+        CONTROLTYPEID controlType = 0;
+        kid->get_CachedControlType(&controlType);
         Hit h;
         h.el = std::move(kid);
-        h.rc = rc;
+        h.er = ElementRect{rc, MapControlType(controlType)};
         hits.push_back(std::move(h));
     }
     if (hits.empty()) {
@@ -144,13 +177,13 @@ void Descend(IUIAutomationElement* cur, DescentState& st) {
     int followed = 0;
     for (size_t i = hits.size(); i-- > 0 && followed < kMaxBranches;) {
         ++followed;
-        st.path.push_back(hits[i].rc);
+        st.path.push_back(hits[i].er);
         Descend(hits[i].el.p, st);
         st.path.pop_back();
     }
 }
 
-std::vector<RECT> QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cache,
+std::vector<ElementRect> QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cache,
                                 IUIAutomationCondition* all, HWND target, POINT pt,
                                 std::chrono::steady_clock::time_point deadline) {
     ComPtr<IUIAutomationElement> root;
@@ -246,6 +279,7 @@ void HelperLoop(HANDLE in, HANDLE out) {
         } else {
             cache->AddProperty(UIA_BoundingRectanglePropertyId);
             cache->AddProperty(UIA_IsOffscreenPropertyId);
+            cache->AddProperty(UIA_ControlTypePropertyId);
             if (auto* handler = new (std::nothrow) NoopFocusHandler()) {
                 uia->AddFocusChangedEventHandler(nullptr, handler);
                 handler->Release();
@@ -257,17 +291,22 @@ void HelperLoop(HANDLE in, HANDLE out) {
         if (!ReadExact(in, &req, sizeof(req)) || req.magic != kWireMagic) {
             break;  // parent closed the pipe (or is gone)
         }
-        std::vector<RECT> rects;
+        std::vector<ElementRect> elements;
         if (uia && cache && all) {
-            rects = QueryUiaChain(uia.p, cache.p, all.p, reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)),
-                                  POINT{req.x, req.y}, std::chrono::steady_clock::now() + kQueryBudget);
+            elements = QueryUiaChain(uia.p, cache.p, all.p, reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)),
+                                     POINT{req.x, req.y}, std::chrono::steady_clock::now() + kQueryBudget);
         }
-        if (rects.size() > kMaxWireRects) {
-            rects.resize(kMaxWireRects);
+        if (elements.size() > kMaxWireRects) {
+            elements.resize(kMaxWireRects);
         }
-        const uint32_t count = static_cast<uint32_t>(rects.size());
+        std::vector<WireElement> wire(elements.size());
+        for (size_t i = 0; i < elements.size(); ++i) {
+            wire[i].rc = elements[i].rect;
+            wire[i].kind = static_cast<int32_t>(elements[i].kind);
+        }
+        const uint32_t count = static_cast<uint32_t>(wire.size());
         if (!WriteExact(out, &count, sizeof(count)) ||
-            (count > 0 && !WriteExact(out, rects.data(), static_cast<DWORD>(count * sizeof(RECT))))) {
+            (count > 0 && !WriteExact(out, wire.data(), static_cast<DWORD>(count * sizeof(WireElement))))) {
             break;
         }
     }
@@ -432,7 +471,7 @@ bool WaitForBytes(HelperSession& s, ElementProbe::State& st, DWORD size, std::ch
 }
 
 // One round trip; nullopt when the helper failed (it is closed by the caller).
-std::optional<std::vector<RECT>> AskHelper(HelperSession& s, ElementProbe::State& st, HWND hwnd, POINT pt) {
+std::optional<std::vector<ElementRect>> AskHelper(HelperSession& s, ElementProbe::State& st, HWND hwnd, POINT pt) {
     WireRequest req;
     req.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
     req.x = pt.x;
@@ -446,14 +485,19 @@ std::optional<std::vector<RECT>> AskHelper(HelperSession& s, ElementProbe::State
         count > kMaxWireRects) {
         return std::nullopt;
     }
-    std::vector<RECT> rects(count);
+    std::vector<WireElement> wire(count);
     if (count > 0 &&
-        (!WaitForBytes(s, st, static_cast<DWORD>(count * sizeof(RECT)), kReplyTimeout) ||
-         !ReadExact(s.fromChild, rects.data(), static_cast<DWORD>(count * sizeof(RECT))))) {
+        (!WaitForBytes(s, st, static_cast<DWORD>(count * sizeof(WireElement)), kReplyTimeout) ||
+         !ReadExact(s.fromChild, wire.data(), static_cast<DWORD>(count * sizeof(WireElement))))) {
         return std::nullopt;
     }
     s.firstReplyDone = true;
-    return rects;
+    std::vector<ElementRect> elements;
+    elements.reserve(count);
+    for (const WireElement& w : wire) {
+        elements.push_back(ElementRect{w.rc, KindFromWire(w.kind)});
+    }
+    return elements;
 }
 
 void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
@@ -486,8 +530,8 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         res.hwnd = hwnd;
         res.point = pt;
         if (session.process) {
-            if (auto rects = AskHelper(session, *st, hwnd, pt)) {
-                res.rects = std::move(*rects);
+            if (auto elements = AskHelper(session, *st, hwnd, pt)) {
+                res.elements = std::move(*elements);
             } else {
                 session.Close();  // hung, crashed or unreadable: Win32 children only from now on
             }
@@ -495,8 +539,8 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         if (st->stop.load()) {
             break;
         }
-        if (res.rects.empty()) {
-            res.rects = QueryWin32ChildChain(hwnd, pt);
+        if (res.elements.empty()) {
+            res.elements = QueryWin32ChildChain(hwnd, pt);
         }
 
         HWND notify = nullptr;
@@ -525,8 +569,8 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
 
 }  // namespace
 
-std::vector<RECT> QueryWin32ChildChain(HWND targetWindow, POINT screenPt) {
-    std::vector<RECT> rects;
+std::vector<ElementRect> QueryWin32ChildChain(HWND targetWindow, POINT screenPt) {
+    std::vector<ElementRect> rects;
     if (!targetWindow || !::IsWindow(targetWindow)) {
         return rects;
     }
@@ -544,7 +588,7 @@ std::vector<RECT> QueryWin32ChildChain(HWND targetWindow, POINT screenPt) {
         if (!::GetWindowRect(child, &rc)) {
             break;
         }
-        rects.push_back(rc);
+        rects.push_back(ElementRect{rc, ElementKind::Pane});
         parent = child;
     }
     return rects;

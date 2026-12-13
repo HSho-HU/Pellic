@@ -347,6 +347,31 @@ ImageBuffer CreateDimmedBuffer(const ImageBuffer& src) {
     return dimmed;
 }
 
+// The overlay is shown from the low-level keyboard hook flow, so foreground-lock rules can keep
+// it from becoming the foreground window (and keyboard input goes to the previous app). Attach
+// to the foreground thread for the activation attempt so SetForegroundWindow/SetFocus succeed.
+void TryActivateOverlayWindow(HWND hwnd) noexcept {
+    if (!hwnd || !::IsWindow(hwnd)) {
+        return;
+    }
+    ::AllowSetForegroundWindow(::GetCurrentProcessId());
+    if (::GetForegroundWindow() == hwnd) {
+        ::SetFocus(hwnd);
+        return;
+    }
+    ::BringWindowToTop(hwnd);
+    HWND foreground = ::GetForegroundWindow();
+    DWORD foregroundThread = foreground ? ::GetWindowThreadProcessId(foreground, nullptr) : 0;
+    const DWORD selfThread = ::GetCurrentThreadId();
+    const bool attached = foregroundThread != 0 && foregroundThread != selfThread &&
+                          ::AttachThreadInput(selfThread, foregroundThread, TRUE) != FALSE;
+    ::SetForegroundWindow(hwnd);
+    ::SetFocus(hwnd);
+    if (attached) {
+        ::AttachThreadInput(selfThread, foregroundThread, FALSE);
+    }
+}
+
 bool EnsureOverlayClassRegistered(HINSTANCE hInst, WNDPROC wndProc) noexcept {
     WNDCLASSEXW existing{};
     existing.cbSize = sizeof(existing);
@@ -775,8 +800,7 @@ bool CaptureOverlay::Start(
         vh,
         SWP_SHOWWINDOW);
     ::ShowWindow(hwnd_, SW_SHOW);
-    ::SetForegroundWindow(hwnd_);
-    ::SetFocus(hwnd_);
+    TryActivateOverlayWindow(hwnd_);
     ::UpdateWindow(hwnd_);
     return true;
 }
@@ -1620,12 +1644,13 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     levelsUp_ = 0;
                     defaultLevelsUp_ = 0;
                     probeRequested_ = false;
-                } else {
-                    // Until the new answer arrives show the innermost known rectangle that still
-                    // contains the cursor (the window itself at worst).
-                    while (chain_.size() > 1 && !::PtInRect(&chain_.back(), screenPt)) {
-                        chain_.pop_back();
-                        levelsUp_ = 0;
+                } else if (chain_.size() > 1) {
+                    // Until the new answer arrives keep the known chain; if the rectangle the
+                    // wheel settled on no longer holds the cursor, fall back to the default for
+                    // this point (innermost kept region containing it, else the window).
+                    const RECT selected = RectForLevelsUp(chain_, levelsUp_);
+                    if (!::PtInRect(&selected, screenPt)) {
+                        levelsUp_ = DefaultLevelsUp(chain_, screenPt);
                     }
                 }
                 if (!probeRequested_ ||
@@ -1664,11 +1689,13 @@ void CaptureOverlay::ApplyElementResult() {
     // chain_[0] is the (clipped) window rectangle this result belongs to.
     const RECT windowRect = chain_.front();
     const int minSize = MinElementSizePx(MonitorDpiAt(windowRect));
-    std::vector<RECT> next = BuildElementChain(windowRect, res.rects, virtualRect_, minSize);
+    std::vector<RECT> next = BuildElementChain(windowRect, res.elements, virtualRect_, minSize);
     if (next.empty()) {
         return;
     }
-    // Stale answer for a point the cursor already left: keep what we show.
+    // Stale answer for another part of the window: every raw rect of the answer contains the
+    // query point, so a still-current answer covers the cursor with its innermost kept region,
+    // or the cursor sits outside all kept regions (tabs/toolbar) within slack of the query.
     const RECT& leaf = next.back();
     const bool covers = ::PtInRect(&leaf, cursorScreenPt_) != FALSE;
     const bool closeEnough = std::abs(cursorScreenPt_.x - res.point.x) <= kProbeStaleSlackPx &&
@@ -1676,16 +1703,13 @@ void CaptureOverlay::ApplyElementResult() {
     if (!covers && !closeEnough) {
         return;
     }
-    // A small element under the cursor highlights the whole window; a large one the innermost kept.
-    int newDefault = DefaultLevelsUp(next, windowRect, res.rects, minSize);
-    if (!covers) {
-        // Near but outside the leaf: keep only the part of the chain that still holds the cursor.
-        while (next.size() > 1 && !::PtInRect(&next.back(), cursorScreenPt_)) {
-            next.pop_back();
-        }
-        newDefault = (std::min)(newDefault, static_cast<int>(next.size()) - 1);
+    // Default = innermost kept region containing the cursor (over the page: the content area;
+    // over the tabs/toolbar: the whole window).
+    const int newDefault = DefaultLevelsUp(next, cursorScreenPt_);
+    bool sameChain = next.size() == chain_.size();
+    for (size_t i = 0; sameChain && i < next.size(); ++i) {
+        sameChain = ::EqualRect(&next[i], &chain_[i]) != FALSE;
     }
-    const bool sameChain = next.size() == chain_.size() && ::EqualRect(&next.back(), &chain_.back()) != FALSE;
     chain_ = std::move(next);
     if (!sameChain || newDefault != defaultLevelsUp_) {
         levelsUp_ = newDefault;
