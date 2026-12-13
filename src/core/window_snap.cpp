@@ -81,14 +81,22 @@ std::vector<WindowSnapRect> CaptureVisibleWindowRects(HWND excludeOwner) {
     return ctx.results;
 }
 
-bool FindWindowAtPoint(const std::vector<WindowSnapRect>& rects, POINT pt, RECT& outRect) {
+const WindowSnapRect* FindWindowSnapAtPoint(const std::vector<WindowSnapRect>& rects, POINT pt) {
     for (const auto& item : rects) {
         if (::PtInRect(&item.rect, pt)) {
-            outRect = item.rect;
-            return true;
+            return &item;
         }
     }
-    return false;
+    return nullptr;
+}
+
+bool FindWindowAtPoint(const std::vector<WindowSnapRect>& rects, POINT pt, RECT& outRect) {
+    const WindowSnapRect* item = FindWindowSnapAtPoint(rects, pt);
+    if (!item) {
+        return false;
+    }
+    outRect = item->rect;
+    return true;
 }
 
 }  // namespace pellic

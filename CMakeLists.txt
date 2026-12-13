@@ -23,6 +23,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(pellic_core STATIC
     src/core/bar_placement.cpp
+    src/core/element_probe.cpp
+    src/core/element_snap.cpp
     src/core/gdiplus_scope.cpp
     src/core/hotkeys.cpp
     src/core/memory_trim.cpp
@@ -81,6 +83,7 @@ target_link_libraries(pellic_core
         user32
         gdi32
         advapi32
+        oleaut32
 )
 
 # Screen recorder (runs only in the short-lived `--record-session` / `--video-thumb` child

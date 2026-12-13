@@ -7,6 +7,8 @@
 #include <optional>
 #include <vector>
 
+#include "core/element_probe.h"
+#include "core/element_snap.h"
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
 #include "core/window_snap.h"
@@ -34,9 +36,14 @@ public:
         std::vector<WindowSnapRect> windows,
         std::function<void(CaptureResult)> onFinish);
 
+    // Element snapping (UI Automation, default on). Must be called before Start().
+    void SetElementSnapEnabled(bool enabled) noexcept { elementSnap_ = enabled; }
+
     void Cancel();
     bool IsActive() const noexcept;
     HWND Handle() const noexcept;
+    // Rectangle a click would capture right now (virtual-screen pixels); used by tests.
+    RECT HoverRect() const noexcept { return hoverRect_; }
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -52,6 +59,8 @@ private:
     void CleanupResources() noexcept;
 
     void UpdateHoverAt(POINT screenPt);
+    void ApplyElementResult();
+    void RefreshHoverFromChain();
     void UpdateDragRect(POINT screenPt);
     RECT ClampToVirtualRect(const RECT& rc) const noexcept;
     RECT GetMonitorRectAtPoint(POINT screenPt) const noexcept;
@@ -92,6 +101,15 @@ private:
     float loupeMaskRadius_ = 0.0f;
 
     std::function<void(CaptureResult)> onFinish_;
+
+    // Element snapping: chain_ nests window -> smallest element under the cursor.
+    bool elementSnap_ = true;
+    ElementProbe probe_;
+    HWND chainHwnd_ = nullptr;
+    std::vector<RECT> chain_;
+    POINT lastRequestPt_{};   // where the last probe request was issued
+    bool probeRequested_ = false;
+    int levelsUp_ = 0;        // 0 = smallest element, larger = parent (wheel)
 
     bool active_ = false;
     bool finishing_ = false;
