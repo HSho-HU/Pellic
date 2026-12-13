@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@
 #include "core/image_buffer.h"
 #include "core/memory_trim.h"
 #include "core/migration.h"
+#include "core/portable.h"
 #include "core/settings.h"
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
@@ -1319,6 +1321,73 @@ void TestMultiMonitorCropAndStitch() {
 
 }  // namespace
 
+void TestPortableMode() {
+    std::printf("Running TestPortableMode...\n");
+    namespace fs = std::filesystem;
+    const fs::path root = GetBuildTestTmpDir() / L"portable_case";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path exeDir = root / L"app";
+    fs::create_directories(exeDir);
+
+    // Every override is cleared first, so the paths below are the real resolution rules.
+    pellic::SetSettingsPathOverrideForTest(L"");
+    pellic::SetThumbnailCacheDirOverrideForTest(L"");
+    pellic::SetStorageDirOverrideForTest(L"");
+
+    // No marker: standard profile, nothing is created under the executable directory.
+    ASSERT_TRUE(pellic::PortableDataDirForExeDir(exeDir.wstring()).empty());
+    pellic::SetPortableExeDirOverrideForTest(exeDir.wstring());
+    ASSERT_TRUE(!pellic::IsPortableMode());
+    ASSERT_TRUE(pellic::GetSettingsFilePath().find(exeDir.wstring()) == std::wstring::npos);
+
+    // A directory named "portable" is not a marker.
+    fs::create_directories(exeDir / L"portable");
+    ASSERT_TRUE(pellic::PortableDataDirForExeDir(exeDir.wstring()).empty());
+    fs::remove(exeDir / L"portable", ec);
+
+    // The marker is the extension-less file.
+    {
+        std::ofstream marker(exeDir / L"portable", std::ios::binary);
+        marker << "";
+    }
+    const fs::path dataDir = exeDir / L"data";
+    ASSERT_EQ(pellic::PortableDataDirForExeDir(exeDir.wstring()), dataDir.wstring());
+    ASSERT_TRUE(pellic::PortableDataDirForExeDir(L"").empty());
+    pellic::SetPortableExeDirOverrideForTest(exeDir.wstring());
+    ASSERT_TRUE(pellic::IsPortableMode());
+
+    // Settings and the thumbnail cache move next to the executable.
+    ASSERT_EQ(pellic::GetSettingsFilePath(), (dataDir / L"settings.ini").wstring());
+    pellic::AppSettings custom;
+    custom.galleryAutoHideMs = 10000u;
+    custom.launchAtStartup = true;
+    ASSERT_TRUE(pellic::SaveSettings(custom));
+    ASSERT_TRUE(fs::exists(dataDir / L"settings.ini"));
+    const pellic::AppSettings loaded = pellic::LoadSettings();
+    ASSERT_EQ(loaded.galleryAutoHideMs, 10000u);
+    ASSERT_TRUE(loaded.launchAtStartup);
+    ASSERT_EQ(pellic::GetThumbnailCacheDir(), (dataDir / L"thumbs").wstring());
+    ASSERT_TRUE(fs::is_directory(dataDir / L"thumbs"));
+
+    // Explicit test overrides still win over portable mode.
+    const fs::path forced = root / L"forced.ini";
+    pellic::SetSettingsPathOverrideForTest(forced.wstring());
+    ASSERT_EQ(pellic::GetSettingsFilePath(), forced.wstring());
+    pellic::SetSettingsPathOverrideForTest(L"");
+
+    // The legacy-name migration is skipped entirely (it would otherwise read the real profile).
+    const pellic::MigrationResult migration = pellic::MigrateLegacyProfileAtStartup();
+    ASSERT_TRUE(!migration.AnyChange());
+
+    // Removing the marker returns to the standard profile.
+    fs::remove(exeDir / L"portable", ec);
+    pellic::SetPortableExeDirOverrideForTest(exeDir.wstring());
+    ASSERT_TRUE(!pellic::IsPortableMode());
+
+    pellic::SetPortableExeDirOverrideForTest(L"");
+}
+
 int main() {
     TestWinUtilsAndTheme();
     TestGdiplusScopeAndMemoryTrim();
@@ -1334,6 +1403,7 @@ int main() {
     TestEditorRenderComposited();
     TestSettingsPersistence();
     TestMultiMonitorCropAndStitch();
+    TestPortableMode();
 
     std::printf("\nSummary: %d checks, %d failed\n", g_totalChecks, g_failedChecks);
     return (g_failedChecks == 0) ? 0 : 1;

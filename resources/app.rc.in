@@ -5,12 +5,12 @@
 #define RT_MANIFEST 24
 #endif
 
-IDI_APP_ICON ICON "icon.ico"
-1 RT_MANIFEST "app.manifest"
+IDI_APP_ICON ICON "@PELLIC_RESOURCE_DIR@/icon.ico"
+1 RT_MANIFEST "@PELLIC_RESOURCE_DIR@/app.manifest"
 
 1 VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION @PELLIC_VERSION_RC@
+ PRODUCTVERSION @PELLIC_VERSION_RC@
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -23,11 +23,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Pellic"
             VALUE "FileDescription", "Pellic"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "@PELLIC_FILE_VERSION@"
             VALUE "InternalName", "Pellic"
             VALUE "OriginalFilename", "Pellic.exe"
             VALUE "ProductName", "Pellic"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", "@PELLIC_FILE_VERSION@"
         END
     END
     BLOCK "VarFileInfo"

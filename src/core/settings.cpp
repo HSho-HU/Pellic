@@ -1,5 +1,7 @@
 #include "core/settings.h"
 
+#include "core/portable.h"
+
 #include <knownfolders.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -374,6 +376,11 @@ std::wstring GetSettingsFilePath() {
         if (!g_settingsPathOverride.empty()) {
             return g_settingsPathOverride;
         }
+    }
+
+    const std::wstring portableDir = GetPortableDataDir();
+    if (!portableDir.empty()) {
+        return JoinPath(portableDir, L"settings.ini");
     }
 
     PWSTR localAppData = nullptr;

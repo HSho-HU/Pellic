@@ -3,7 +3,19 @@ cmake_minimum_required(VERSION 3.22)
 cmake_policy(SET CMP0091 NEW)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(Pellic LANGUAGES CXX RC)
+# Single source of truth for the release version. CI appends its run number as the fourth
+# component through -DPELLIC_BUILD_NUMBER=<n> (FileVersion x.y.z.n); local builds use 0.
+project(Pellic VERSION 0.1.0 LANGUAGES CXX RC)
+
+set(PELLIC_BUILD_NUMBER "0" CACHE STRING "Fourth version component (CI run number)")
+if(NOT PELLIC_BUILD_NUMBER MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "PELLIC_BUILD_NUMBER must be a non-negative integer")
+endif()
+set(PELLIC_FILE_VERSION "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}.${PELLIC_BUILD_NUMBER}")
+set(PELLIC_VERSION_RC "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},${PELLIC_BUILD_NUMBER}")
+set(PELLIC_RESOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/resources")
+configure_file(resources/app.rc.in ${CMAKE_CURRENT_BINARY_DIR}/app.rc @ONLY)
+message(STATUS "Pellic version ${PELLIC_FILE_VERSION}")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,6 +25,7 @@ add_library(pellic_core STATIC
     src/core/gdiplus_scope.cpp
     src/core/memory_trim.cpp
     src/core/migration.cpp
+    src/core/portable.cpp
     src/core/image_buffer.cpp
     src/core/settings.cpp
     src/core/storage.cpp
@@ -68,7 +81,7 @@ target_link_libraries(pellic_core
 add_executable(Pellic WIN32
     src/app.cpp
     src/main.cpp
-    resources/app.rc
+    ${CMAKE_CURRENT_BINARY_DIR}/app.rc
 )
 
 target_include_directories(Pellic

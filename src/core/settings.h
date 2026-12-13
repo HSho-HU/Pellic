@@ -16,7 +16,7 @@ struct AppSettings {
 void SetSettingsPathOverrideForTest(const std::wstring& filePath);
 // True while a settings-path override is active (tests and benchmarks use a scratch profile).
 bool IsSettingsPathOverridden();
-std::wstring GetSettingsFilePath();  // %LOCALAPPDATA%\Pellic\settings.ini (auto-creates parent dir on save)
+std::wstring GetSettingsFilePath();  // %LOCALAPPDATA%\Pellic\settings.ini, or <exe dir>\data\settings.ini in portable mode (auto-creates parent dir on save)
 // Name of the per-profile folder inside %LOCALAPPDATA% (also used by the legacy-name migration).
 const wchar_t* ProfileFolderName();
 AppSettings LoadSettings();

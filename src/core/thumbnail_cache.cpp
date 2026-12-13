@@ -14,6 +14,7 @@
 #include <mutex>
 #include <vector>
 
+#include "core/portable.h"
 #include "core/settings.h"
 #include "core/storage.h"
 
@@ -166,6 +167,13 @@ std::wstring GetThumbnailCacheDir() {
     // entries into the real user profile.
     if (IsStorageDirOverridden()) {
         const std::wstring dir = JoinPath(GetPicturesPellicDir(), L"thumbs");
+        EnsureDirectory(dir);
+        return dir;
+    }
+
+    const std::wstring portableDir = GetPortableDataDir();
+    if (!portableDir.empty()) {
+        const std::wstring dir = JoinPath(portableDir, L"thumbs");
         EnsureDirectory(dir);
         return dir;
     }

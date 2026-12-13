@@ -6,6 +6,7 @@
 
 #include <string>
 
+#include "core/portable.h"
 #include "core/settings.h"
 #include "core/storage.h"
 
@@ -219,7 +220,8 @@ MigrationResult MigrateLegacyProfile(
 }
 
 MigrationResult MigrateLegacyProfileAtStartup() {
-    if (IsStorageDirOverridden() || IsSettingsPathOverridden()) {
+    // Portable installs are new by definition: nothing to carry over, and no registry work.
+    if (IsStorageDirOverridden() || IsSettingsPathOverridden() || IsPortableMode()) {
         return {};
     }
 
