@@ -1197,9 +1197,44 @@ bool SpawnHelper(HelperSession& s) {
     if (!::CreatePipe(&inRead, &inWrite, &sa, 0)) {
         return false;
     }
-    if (!::CreatePipe(&outRead, &outWrite, &sa, 0)) {
+    // The reply pipe is a uniquely named pipe whose tray read end (the server) is opened
+    // FILE_FLAG_OVERLAPPED: ReadWithTimeout's deadline, stop check and CancelIoEx can only
+    // work on an overlapped handle (a synchronous anonymous pipe blocks in ReadFile until
+    // the bytes arrive, however long that takes). The helper's write end is a plain
+    // synchronous client handle, inheritable like the request pipe's read end.
+    static std::atomic<uint32_t> pipeCounter{0};
+    for (int attempt = 0; attempt < 8 && outRead == nullptr; ++attempt) {
+        const std::wstring name = L"\\\\.\\pipe\\PellicElementProbe-" +
+                                  std::to_wstring(::GetCurrentProcessId()) + L"-" +
+                                  std::to_wstring(::GetTickCount64()) + L"-" +
+                                  std::to_wstring(pipeCounter.fetch_add(1));
+        outRead = ::CreateNamedPipeW(name.c_str(),
+                                     PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED |
+                                         FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0,
+                                     nullptr);
+        if (outRead != nullptr && outRead != INVALID_HANDLE_VALUE) {
+            outWrite = ::CreateFileW(name.c_str(), GENERIC_WRITE, 0, &sa, OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (outWrite == INVALID_HANDLE_VALUE) {
+                outWrite = nullptr;
+            }
+            break;
+        }
+        outRead = nullptr;
+        if (::GetLastError() != ERROR_ACCESS_DENIED) {
+            break;  // not a name collision: retrying cannot help
+        }
+    }
+    if (!outRead || !outWrite) {
         ::CloseHandle(inRead);
         ::CloseHandle(inWrite);
+        if (outRead) {
+            ::CloseHandle(outRead);
+        }
+        if (outWrite) {
+            ::CloseHandle(outWrite);
+        }
         return false;
     }
     ::SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
@@ -1280,7 +1315,10 @@ namespace {
 
 // Reads exactly `size` bytes with a deadline. The previous PeekNamedPipe + Sleep(1) poll
 // quantized every reply to the 15.6 ms timer tick (~7-14 ms measured overhead per answer);
-// an overlapped read wakes the instant the helper's bytes land instead.
+// an overlapped read wakes the instant the helper's bytes land instead. The handle must be
+// opened FILE_FLAG_OVERLAPPED (the named reply pipe in SpawnHelper): on a synchronous
+// handle ReadFile ignores the OVERLAPPED and blocks past the deadline, the stop flag and
+// CancelIoEx, so a hung helper would wedge the worker forever.
 bool ReadWithTimeout(HANDLE h, void* buf, DWORD size, ElementProbe::State& st,
                      std::chrono::milliseconds timeout) {
     if (size == 0) {
@@ -1293,29 +1331,14 @@ bool ReadWithTimeout(HANDLE h, void* buf, DWORD size, ElementProbe::State& st,
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     auto* p = static_cast<uint8_t*>(buf);
     DWORD total = 0;
-    bool overlappedUsable = true;
     bool ok = false;
     while (total < size) {
         DWORD got = 0;
-        if (!overlappedUsable) {
-            // Fallback if this platform refuses overlapped reads on the pipe: a plain
-            // blocking read still waits in the kernel (no tick quantization), just
-            // without the deadline.
-            if (!::ReadFile(h, p + total, size - total, &got, nullptr) || got == 0) {
-                break;
-            }
-            total += got;
-            continue;
-        }
         ::ResetEvent(ev);
         OVERLAPPED ov{};
         ov.hEvent = ev;
         const BOOL rd = ::ReadFile(h, p + total, size - total, &got, &ov);
         if (!rd) {
-            if (::GetLastError() == ERROR_INVALID_PARAMETER) {
-                overlappedUsable = false;
-                continue;
-            }
             if (::GetLastError() != ERROR_IO_PENDING) {
                 break;
             }

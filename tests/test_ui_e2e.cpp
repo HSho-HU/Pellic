@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ci_env.h"
@@ -797,6 +798,91 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     // UI Automation lives in the helper process: this process never maps UIAutomationCore.dll
     // because of the overlay (the test window's own provider side is not asserted here).
 
+    ::DestroyWindow(win);
+    ::UnregisterClassW(wc.lpszClassName, hInst);
+}
+
+// Reply deadline against a fake helper (pellic_fake_probe_helper.exe): in reply mode the
+// overlapped named-pipe round trip lands at once; in sleep mode the helper never replies,
+// so the first-reply timeout (4 s) must release the worker, terminate the helper and fall
+// back to the Win32 child chain instead of blocking in ReadFile forever. Before the reply
+// pipe was opened FILE_FLAG_OVERLAPPED the read blocked until the fake's 30 s sleep ended.
+void TestElementProbeReplyTimeout(HINSTANCE hInst) {
+    std::printf("Running TestElementProbeReplyTimeout...\n");
+    wchar_t force[4]{};
+    const bool forced = ::GetEnvironmentVariableW(L"PELLIC_FORCE_ELEMENT_TESTS", force, 4) == 1 &&
+                        force[0] == L'1' && !pellic_test::IsCiRun();
+    if (!forced && pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("element probe reply timeout");
+        return;
+    }
+    const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
+    ASSERT_TRUE(::GetFileAttributesW(fakeExe.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"Pellic_ProbeTimeoutTest";
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    ::RegisterClassW(&wc);
+    HWND win = ::CreateWindowExW(0, wc.lpszClassName, L"probe timeout", WS_POPUP | WS_VISIBLE, 120, 80, 700, 500,
+                                 nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(win != nullptr);
+    HWND button = ::CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 40, 40, 120, 44,
+                                    win, reinterpret_cast<HMENU>(1), hInst, nullptr);
+    ASSERT_TRUE(button != nullptr);
+    HWND msgWnd = ::CreateWindowExW(0, wc.lpszClassName, L"msg", WS_POPUP, -3000, -3000, 10, 10,
+                                    nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(msgWnd != nullptr);
+    PumpMessages(50);
+    RECT buttonRect{};
+    ::GetWindowRect(button, &buttonRect);
+    const POINT pt{(buttonRect.left + buttonRect.right) / 2, (buttonRect.top + buttonRect.bottom) / 2};
+    const std::vector<pellic::ElementRect> win32Chain = pellic::QueryWin32ChildChain(win, pt);
+    ASSERT_TRUE(!win32Chain.empty() && NearRect(win32Chain.back().rect, buttonRect));
+
+    auto runOnce = [&](const wchar_t* mode, DWORD budgetMs, pellic::ElementProbeResult& out) {
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", mode);
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        pellic::ElementProbe probe;
+        const ULONGLONG t0 = ::GetTickCount64();
+        ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+        probe.Request(win, pt);
+        bool got = false;
+        while (::GetTickCount64() - t0 < budgetMs) {
+            PumpMessages(10);
+            if (probe.TakeResult(out)) {
+                got = true;
+                break;
+            }
+        }
+        const ULONGLONG elapsed = ::GetTickCount64() - t0;
+        probe.Stop();
+        std::printf("  mode=%ls got=%d elapsedMs=%llu elems=%d\n", mode, got ? 1 : 0,
+                    static_cast<unsigned long long>(elapsed), static_cast<int>(out.elements.size()));
+        return std::pair<bool, ULONGLONG>{got, elapsed};
+    };
+
+    // Reply mode: the named-pipe round trip itself works and is fast.
+    pellic::ElementProbeResult res;
+    auto [gotReply, elapsedReply] = runOnce(L"reply", 3000, res);
+    ASSERT_TRUE(gotReply);
+    ASSERT_TRUE(elapsedReply < 3000);
+    ASSERT_TRUE(res.hwnd == win && res.elements.size() == 1 &&
+                NearRect(res.elements[0].rect, RECT{pt.x - 5, pt.y - 5, pt.x + 5, pt.y + 5}, 0));
+
+    // Sleep mode: no reply arrives, so the 4 s first-reply deadline fires, the helper is
+    // closed/terminated and the posted result is the Win32 fallback chain.
+    res = pellic::ElementProbeResult{};
+    auto [gotTimeout, elapsedTimeout] = runOnce(L"sleep", 9000, res);
+    ASSERT_TRUE(gotTimeout);
+    ASSERT_TRUE(elapsedTimeout >= 3000 && elapsedTimeout < 8000);
+    ASSERT_TRUE(res.hwnd == win && res.elements.size() == win32Chain.size() &&
+                !res.elements.empty() && NearRect(res.elements.back().rect, buttonRect));
+
+    ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+    ::DestroyWindow(msgWnd);
     ::DestroyWindow(win);
     ::UnregisterClassW(wc.lpszClassName, hInst);
 }
@@ -1961,6 +2047,7 @@ int main() {
 
     TestCaptureOverlayLiveE2E(hInst, screenshotsDir);
     TestElementSnapE2E(hInst);
+    TestElementProbeReplyTimeout(hInst);
     TestGalleryWindowLiveE2E(hInst, seededPaths, screenshotsDir);
     TestEditorWindowLiveE2E(hInst, seededPaths, screenshotsDir);
     TestSettingsWindowLiveE2E(hInst, screenshotsDir);

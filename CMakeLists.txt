@@ -189,6 +189,11 @@ target_compile_definitions(pellic_tests PRIVATE PELLIC_SOURCE_DIR=L"${CMAKE_CURR
 
 add_test(NAME pellic_core_tests COMMAND pellic_tests)
 
+# Test-only stand-in for `Pellic.exe --element-probe` (see tests/fake_probe_helper.cpp).
+add_executable(pellic_fake_probe_helper
+    tests/fake_probe_helper.cpp
+)
+
 add_executable(pellic_ui_tests
     tests/test_ui_e2e.cpp
 )
@@ -198,7 +203,7 @@ target_link_libraries(pellic_ui_tests
         pellic_core
 )
 
-add_dependencies(pellic_ui_tests Pellic)
+add_dependencies(pellic_ui_tests Pellic pellic_fake_probe_helper)
 
 add_test(NAME pellic_ui_tests COMMAND pellic_ui_tests)
 
