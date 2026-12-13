@@ -12,8 +12,9 @@ namespace pellic {
 // kept region element) last. Every rectangle is in virtual-screen pixels.
 
 // Coarse element kind carried per rectangle from the probe helper (the tray never loads UI
-// Automation). Only the container/region kinds below are snap targets; everything else
-// (ToolBar, TabItem, Button, Text, ...) never counts, however large it is.
+// Automation). The container/region kinds may become the default highlight (when large);
+// every other known kind is an individual control: kept in the chain and reachable by the
+// wheel only, never the default, however large it is. Unknown never counts.
 enum class ElementKind : int {
     Unknown = 0,
     Window,
@@ -26,6 +27,39 @@ enum class ElementKind : int {
     Table,
     Custom,
     Other,
+    Button,
+    CheckBox,
+    RadioButton,
+    Edit,
+    ComboBox,
+    Hyperlink,
+    ListItem,
+    TreeItem,
+    MenuItem,
+    TabItem,
+    Text,
+    Image,
+    ToolBar,
+    Tab,
+    Menu,
+    MenuBar,
+    StatusBar,
+    Header,
+    HeaderItem,
+    TitleBar,
+    AppBar,
+    Calendar,
+    ProgressBar,
+    ScrollBar,
+    Slider,
+    Spinner,
+    SplitButton,
+    Thumb,
+    DataItem,
+    ToolTip,
+    Separator,
+    SemanticZoom,
+    Display,
 };
 
 struct ElementRect {
@@ -50,6 +84,67 @@ inline bool IsRegionElementKind(ElementKind kind) noexcept {
     }
 }
 
+// An individual control kind (button, edit, tab item, text, ...): a wheel-only snap
+// target, never the default highlight. Other is the catch-all control kind for UIA
+// control types without a dedicated entry above.
+inline bool IsControlElementKind(ElementKind kind) noexcept {
+    switch (kind) {
+    case ElementKind::Other:
+    case ElementKind::Button:
+    case ElementKind::CheckBox:
+    case ElementKind::RadioButton:
+    case ElementKind::Edit:
+    case ElementKind::ComboBox:
+    case ElementKind::Hyperlink:
+    case ElementKind::ListItem:
+    case ElementKind::TreeItem:
+    case ElementKind::MenuItem:
+    case ElementKind::TabItem:
+    case ElementKind::Text:
+    case ElementKind::Image:
+    case ElementKind::ToolBar:
+    case ElementKind::Tab:
+    case ElementKind::Menu:
+    case ElementKind::MenuBar:
+    case ElementKind::StatusBar:
+    case ElementKind::Header:
+    case ElementKind::HeaderItem:
+    case ElementKind::TitleBar:
+    case ElementKind::AppBar:
+    case ElementKind::Calendar:
+    case ElementKind::ProgressBar:
+    case ElementKind::ScrollBar:
+    case ElementKind::Slider:
+    case ElementKind::Spinner:
+    case ElementKind::SplitButton:
+    case ElementKind::Thumb:
+    case ElementKind::DataItem:
+    case ElementKind::ToolTip:
+    case ElementKind::Separator:
+    case ElementKind::SemanticZoom:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Any kind that may appear in a chain: region kinds and controls. Unknown (and the
+// display kind, only synthesized by WithDisplayLevel) never comes from a probe reply.
+inline bool IsSnapElementKind(ElementKind kind) noexcept {
+    return IsRegionElementKind(kind) || IsControlElementKind(kind);
+}
+
+// One kept chain level: its rectangle, its kind, and whether it may be picked by the
+// default rule (the window, or a large region element). Controls and small regions
+// carry mayBeDefault == false and are reached by the wheel / sticky size only.
+struct ElementLevel {
+    RECT rect{};
+    ElementKind kind = ElementKind::Unknown;
+    bool mayBeDefault = false;
+};
+
+using ElementChain = std::vector<ElementLevel>;
+
 // An element is "large" when both sides are at least this many DIP (scaled with the DPI of the
 // monitor the window is on). Only large elements can become the default highlight (see
 // DefaultLevelsUp), so the highlight is not split into many small pieces; smaller region
@@ -65,19 +160,31 @@ inline constexpr int kNearDuplicateToleranceDip = 8;
 inline constexpr size_t kMaxElementLevelsBelowWindow = 3;
 // Total kept levels below the window (large and small together): a sane bound on wheel steps.
 inline constexpr size_t kMaxTotalElementLevelsBelowWindow = 12;
+// A kept level needs at least this many physical pixels on each side after clipping;
+// degenerate slivers (a 1-3 px text run, a scrollbar thumb edge) are dropped.
+inline constexpr int kMinSnappableSidePx = 4;
 
 // kMinElementSizeDip in physical pixels for a monitor DPI (96 = 100%); a bad dpi counts as 96.
 int MinElementSizePx(unsigned dpi);
 
-// Builds the chain from the window rectangle and the raw element rectangles (outer to inner).
-// Each rectangle is clipped to the previous kept one (so to the window and the virtual screen);
-// dropped are: non-region kinds, empty, unchanged from the parent, near-duplicates (every edge
-// within the scaled kNearDuplicateToleranceDip of the parent), large levels beyond
+// Builds the typed chain from the window rectangle and the raw element rectangles (outer to
+// inner). Each rectangle is clipped to the previous kept one (so to the window and the virtual
+// screen); dropped are: unknown kinds, empty or under kMinSnappableSidePx on a side after
+// clipping, unchanged from the parent, near-duplicates (every edge within the scaled
+// kNearDuplicateToleranceDip of the parent), large region levels beyond
 // kMaxElementLevelsBelowWindow below the window (skipped; deeper small levels are still kept)
-// and anything beyond kMaxTotalElementLevelsBelowWindow kept levels in total. Small region
-// elements are kept: minSizePx only marks a level large (both sides at least minSizePx) for
-// the caps above and for DefaultLevelsUp. The result is empty when the window itself is empty
-// after clipping, otherwise chain[0] is the window.
+// and anything beyond kMaxTotalElementLevelsBelowWindow kept levels in total. Region elements
+// and individual controls are both kept; minSizePx only marks a region level large (both sides
+// at least minSizePx) for the cap above and for mayBeDefault -- a control is never large for
+// these purposes and never mayBeDefault, however big it is. The result is empty when the window
+// itself is empty after clipping, otherwise chain[0] is the window (mayBeDefault == true).
+ElementChain BuildElementChainLevels(
+    const RECT& window,
+    const std::vector<ElementRect>& rawInnerRects,
+    const RECT& virtualRect,
+    int minSizePx = kMinElementSizeDip);
+
+// Rectangle-only view of BuildElementChainLevels (kept for callers that do not need kinds).
 std::vector<RECT> BuildElementChain(
     const RECT& window,
     const std::vector<ElementRect>& rawInnerRects,
@@ -92,6 +199,11 @@ std::vector<RECT> BuildElementChain(
 std::vector<RECT> WithDisplayLevel(
     std::vector<RECT> chain, const RECT& displayRect, const RECT& virtualRect);
 
+// Typed-chain form of WithDisplayLevel (the display level carries kind Display and
+// mayBeDefault == false).
+ElementChain WithDisplayLevel(
+    ElementChain chain, const RECT& displayRect, const RECT& virtualRect);
+
 // Selection level (counted outward from the innermost, see RectForLevelsUp) shown by default:
 // the innermost chain level containing pt that is at least minSizePx on both sides (a large
 // region element), or the whole window when none qualifies (cursor over the tabs/toolbar,
@@ -101,6 +213,12 @@ std::vector<RECT> WithDisplayLevel(
 int DefaultLevelsUp(const std::vector<RECT>& chain, POINT pt);
 int DefaultLevelsUp(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel,
                     int minSizePx = kMinElementSizeDip);
+// Typed-chain default: the innermost level containing pt whose mayBeDefault is set
+// (the window or a large region element; never a control, never the display), else
+// the window level.
+int DefaultLevelsUp(const ElementChain& chain, POINT pt);
+int DefaultLevelsUp(const ElementChain& chain, POINT pt, bool hasDisplayLevel,
+                    int minSizePx = kMinElementSizeDip);
 
 // UI Automation reports physical pixels. Converts a (left, top, width, height) bounding box into a
 // RECT (rounded outward) and rejects non-positive or absurd sizes.
@@ -108,6 +226,7 @@ bool ElementBoundsToRect(double left, double top, double width, double height, R
 
 // Index (from the outermost) of the innermost rectangle that contains pt, or -1.
 int InnermostLevelContaining(const std::vector<RECT>& chain, POINT pt);
+int InnermostLevelContaining(const ElementChain& chain, POINT pt);
 
 // Selection level counted outward from the innermost rectangle: 0 = smallest element,
 // count-1 = the outermost level (the display when the chain carries it, else the window).
@@ -116,5 +235,48 @@ int StepLevelsUp(int levelsUp, int chainSize, int delta);
 
 // The rectangle shown for a level (clamped); empty RECT when the chain is empty.
 RECT RectForLevelsUp(const std::vector<RECT>& chain, int levelsUp);
+RECT RectForLevelsUp(const ElementChain& chain, int levelsUp);
+
+// Sticky wheel size: once the user wheels to a level that is not the default at that
+// point, the size of the wheel-chosen rectangle is remembered as a target. At every
+// later hover point (and when a new probe result arrives) the selection is the chain
+// level containing the cursor whose size is closest to the target, comparing width
+// and height on a log scale (so 2x and 1/2x are equidistant); ties prefer the inner
+// level. The target survives leaving the rectangle, the window and the display; it is
+// cleared only at overlay start and when a wheel step lands back on the default level
+// at the wheel point. Without a target, ResolveLevelsUp is the default rule above.
+struct StickySizeTarget {
+    bool active = false;
+    int width = 0;
+    int height = 0;
+};
+
+StickySizeTarget StickyTargetForRect(const RECT& rc) noexcept;
+
+// |log(w/targetW)| + |log(h/targetH)|; a huge value when any side is not positive.
+double SizeLogDistance(int width, int height, int targetWidth, int targetHeight) noexcept;
+
+// Level (counted outward from the innermost) whose size is closest to the target among
+// the levels containing pt (the whole chain when no pt form is used); on ties the inner
+// level wins. -1 when the chain is empty, no level contains pt, or the target is not
+// positive.
+int ClosestLevelsUpToSize(const std::vector<RECT>& chain, POINT pt, int targetWidth, int targetHeight);
+int ClosestLevelsUpToSize(const ElementChain& chain, POINT pt, int targetWidth, int targetHeight);
+int ClosestLevelsUpToSize(const std::vector<RECT>& chain, int targetWidth, int targetHeight);
+int ClosestLevelsUpToSize(const ElementChain& chain, int targetWidth, int targetHeight);
+
+// Sticky resolution: the closest level to the target when one is active, else the
+// default level for pt.
+int ResolveLevelsUp(const ElementChain& chain, POINT pt, bool hasDisplayLevel, int minSizePx,
+                    const StickySizeTarget& target);
+int ResolveLevelsUp(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel, int minSizePx,
+                    const StickySizeTarget& target);
+
+// Applies the wheel outcome to the target: cleared when newLevelsUp equals the default
+// level at pt, otherwise set to the size of the level newLevelsUp now selects.
+void UpdateStickyTargetAfterWheel(const ElementChain& chain, POINT pt, bool hasDisplayLevel,
+                                  int minSizePx, int newLevelsUp, StickySizeTarget& target);
+void UpdateStickyTargetAfterWheel(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel,
+                                  int minSizePx, int newLevelsUp, StickySizeTarget& target);
 
 }  // namespace pellic
