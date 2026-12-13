@@ -31,7 +31,7 @@ When Pellic is idle in the system tray:
 5. On capture completion:
    - Crop `ImageBuffer` to the selected rect (clamped to virtual desktop bounds).
    - Destroy `CaptureOverlay` and free the full-screen `ImageBuffer` immediately.
-   - Save JPEG (quality 92) to `%USERPROFILE%\Pictures\Pellic\Pellic_YYYYMMDD_HHMMSS.jpg` (collision-safe `_01`, `_02` suffix).
+   - Save to `%USERPROFILE%\Pictures\Pellic\Pellic_YYYYMMDD_HHMMSS.jpg` as JPEG (quality 92) by default, or as lossless PNG (`.png`) when the `image_format=png` setting is on (collision-safe `_01`, `_02` suffix; the extension always matches the format in `settings.ini`).
    - Copy cropped image to clipboard as `CF_DIB` (standard 24bpp or 32bpp `BI_RGB` DIB compatible with browsers, Discord, Slack, Office, Paint).
    - Show / refresh `GalleryWindow` docked at the bottom-right work area of the active/primary monitor with auto-hide timer (default 7 seconds, paused while hovering, focused, dragging, or pinned).
 
@@ -88,8 +88,8 @@ When Pellic is idle in the system tray:
 - `Shift` while dragging Rectangle or Ellipse constrains to square / circle.
 - In Crop mode: drag to define crop rect (or drag corner/edge handles), press `Enter` or click inline Apply button to commit crop, `Esc` to cancel.
 - Save behavior:
-  - **Overwrite Save** (`上書き保存`): renders final composited image, overwrites original JPEG (quality 92), copies to clipboard, notifies gallery to refresh thumbnail, shows brief subtle confirmation feedback.
-  - **Save Copy** (`コピー保存`): renders final composited image, saves as new collision-safe JPEG in `Pictures\Pellic` (e.g. `Pellic_YYYYMMDD_HHMMSS_edit.jpg`), copies to clipboard, notifies gallery to insert/refresh, updates current editor path or keeps clear feedback.
+  - **Overwrite Save** (`上書き保存`): renders final composited image, overwrites the original in its own format by extension (`.png` stays PNG, `.jpg`/`.jpeg` stays JPEG quality 92), copies to clipboard, notifies gallery to refresh thumbnail, shows brief subtle confirmation feedback.
+  - **Save Copy** (`コピー保存`): renders final composited image, saves as a new collision-safe file in `Pictures\Pellic` in the configured format (e.g. `Pellic_YYYYMMDD_HHMMSS_edit.jpg`, or `_edit.png` when lossless saving is on), copies to clipboard, notifies gallery to insert/refresh, updates current editor path or keeps clear feedback.
 - Closing `EditorWindow` releases all bitmaps and undo buffers immediately and triggers idle trim if gallery is also hidden.
 
 ## 4. Module Interfaces
@@ -117,6 +117,7 @@ When Pellic is idle in the system tray:
   - `static ImageBuffer LoadFromFile(const std::wstring& path);`
   - `static ImageBuffer LoadThumbnail(const std::wstring& path, int maxWidth, int maxHeight);` (aspect-fit, never upscales, empty on failure; decodes at a reduced JPEG DCT scale via WIC and falls back to GDI+ when WIC cannot decode)
   - `bool SaveAsJpeg(const std::wstring& path, int quality = 92) const;`
+  - `bool SaveAsPng(const std::wstring& path) const;` and `bool SaveAs(const std::wstring& path, ImageFormat format) const;` (JPEG 92 or lossless PNG; both write a temp file then rename, like `SaveAsJpeg`)
   - `ImageBuffer Crop(const RECT& localRect) const;`
   - `void ApplyMosaic(const RECT& localRect, int blockSize);`
   - `bool CopyToClipboard(HWND owner = nullptr) const;`
@@ -132,7 +133,8 @@ When Pellic is idle in the system tray:
 - `struct CaptureItem { std::wstring path; std::wstring fileName; uint64_t modifiedTime; uint64_t fileSize; };`
 - `std::wstring GetPicturesPellicDir();` (creates directory if missing; supports test override via `SetStorageDirOverrideForTest(const std::wstring&)`).
 - `bool IsStorageDirOverridden();` (per-profile state such as the thumbnail cache follows the override).
-- `std::wstring GenerateNewCapturePath(const std::wstring& suffix = L"");`
+- `std::wstring GenerateNewCapturePath(const std::wstring& suffix = L"", ImageFormat format = ImageFormat::Jpeg);` (extension follows the format: `.jpg` or `.png`)
+- `src/core/image_format.*`: `ImageFormat {Jpeg, Png}`, `ImageFormatIniValue` / `ParseImageFormat` (`image_format=jpeg|png`), `ImageFormatExtension`, and `ImageFormatForPath` (`.png` -> Png, everything else -> Jpeg, so overwrites never mismatch data and extension).
 - `std::vector<CaptureItem> ListCaptures();` (newest first; lists every supported image so captures saved under the previous product name keep showing up).
 - `bool MoveFilesToRecycleBin(const std::vector<std::wstring>& paths);`
 - `void OpenFolderInExplorer(const std::wstring& dir, const std::wstring& selectFile = L"");`
@@ -224,7 +226,7 @@ The coordinator window registers a unique window class `Pellic_Coordinator_Wnd` 
 - **Settings**: `%LOCALAPPDATA%\<previous name>\settings.ini` is copied to `%LOCALAPPDATA%\Pellic\settings.ini` only when the destination is missing. The thumbnail cache is not migrated (it rebuilds from the captures) and the legacy profile folder stays in place, so a rollback loses nothing.
 - **Autostart**: the legacy HKCU Run value is deleted, a legacy elevated Task Scheduler entry is removed (detected first through its `%SystemRoot%\System32\Tasks` file, so the app does not spawn `schtasks.exe` when no legacy task exists), and the current registration is written back — Run value or `Pellic_AutoStart` task, matching `AppSettings::captureElevatedApps` — only when the migrated settings still enable autostart.
 - `MigrateLegacyProfile()` takes injected directories, an injected HKCU subkey, and replaceable move/copy operations. `pellic_tests` covers the rename, the settings copy, both existing-target no-ops, a failing rename, both autostart directions (rewritten / dropped), and legacy capture names still being listed.
-- Captures are written as `Pellic_YYYYMMDD_HHMMSS.jpg`; `ListCaptures()` accepts both the current and the legacy file names because it lists every supported image in the folder.
+- Captures are written as `Pellic_YYYYMMDD_HHMMSS.jpg` (JPEG 92) by default, or `Pellic_YYYYMMDD_HHMMSS.png` (lossless) when `image_format=png`; `ListCaptures()` accepts both the current and the legacy file names because it lists every supported image in the folder.
 
 ## 7. Version, Installer & CI
 

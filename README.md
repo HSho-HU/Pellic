@@ -18,9 +18,9 @@ All screenshots are generated from synthetic test content (see [Screenshots](#sc
 - **Instant display capture.** `Ctrl`+`PrintScreen` captures the active display and `Ctrl`+`Shift`+`PrintScreen` captures all displays, with no overlay, saved and copied like any other capture.
 - **Screen recording.** `Alt`+`PrintScreen` opens the same selection overlay, then a dashed frame with eight handles that you can still move and resize. A dark control bar (outside the region when there is room) offers a record button, the elapsed time, output size (source / 1080p / 720p / 480p), 15 / 30 / 60 fps, the video encoder (every hardware H.264 / HEVC encoder by name, or software), the format (MP4 H.264, MP4 HEVC when available, GIF), system audio and microphone with a device menu. Press the same shortcut or the stop button to finish. The frame and bar never appear in the video. Recordings go to `Videos\Pellic`; `Ctrl`+`Alt`+`PrintScreen` and `Ctrl`+`Alt`+`Shift`+`PrintScreen` record the active display or all displays. Recording runs in a separate short-lived process, so the tray stays small.
 - **Configurable shortcuts.** All six capture and recording shortcuts can be changed in the settings window; duplicates are refused and each has a reset button.
-- **Saved and copied.** Every capture is written as a JPG to `Pictures\Pellic` and copied to the clipboard.
+- **Saved and copied.** Every capture is written to `Pictures\Pellic` and copied to the clipboard: as a JPG by default, or as a lossless PNG when "ロスレス (PNG) で保存" is enabled in the settings window.
 - **Gallery.** A dark gallery docks to the bottom-right of the primary display after each capture. Select several images (`Ctrl` / `Shift`) and drag them straight into a browser, chat app, Explorer or Office. It hides itself after a configurable delay.
-- **Quick editor.** Open any capture to crop, draw rectangles and ellipses (filled or outline), or hide details with mosaic. Overwrite the original or save a copy. Undo / redo, zoom and pan are built in.
+- **Quick editor.** Open any capture to crop, draw rectangles and ellipses (filled or outline), or hide details with mosaic. Overwrite the original (kept in its own format) or save a copy (in the format chosen in settings). Undo / redo, zoom and pan are built in.
 - **Admin windows.** An optional setting lets Pellic capture over windows of elevated applications.
 - **Multi-monitor.** Captures spanning monitors with different resolutions and vertical offsets are stitched correctly.
 - **Light by design.** Idle resident memory stays under 10 MB (working set and private working set). Pure Win32 and GDI+, no Direct3D, no GPU drivers, no runtime to install. Per-monitor DPI aware.
@@ -138,7 +138,7 @@ MIT. See [LICENSE](LICENSE).
 
 ## 日本語
 
-Pellic は Windows 向けの軽量なスクリーンショットツールです。`PrintScreen` で画面を静止して範囲選択すると、JPG として `Pictures\Pellic` に保存され、クリップボードにもコピーされます。右下に出るギャラリーから他のアプリへドラッグ&ドロップでき、切り抜き・矩形・楕円・モザイクの簡易編集もできます。トレイ常駐時のメモリは 10 MB 未満、GPU やランタイムへの依存はありません。インターネットには一切接続せず（更新確認・利用状況やクラッシュの送信なし）、撮影した画像と設定は PC の中だけに保存されます。
+Pellic は Windows 向けの軽量なスクリーンショットツールです。`PrintScreen` で画面を静止して範囲選択すると、既定では JPG として（設定で「ロスレス (PNG) で保存」をオンにすると PNG として）`Pictures\Pellic` に保存され、クリップボードにもコピーされます。右下に出るギャラリーから他のアプリへドラッグ&ドロップでき、切り抜き・矩形・楕円・モザイクの簡易編集もできます。トレイ常駐時のメモリは 10 MB 未満、GPU やランタイムへの依存はありません。インターネットには一切接続せず（更新確認・利用状況やクラッシュの送信なし）、撮影した画像と設定は PC の中だけに保存されます。
 
 - ダウンロード: [Releases](../../releases) からインストーラー（管理者権限不要）またはポータブル版 zip を入手します。
 - ポータブル版: `Pellic.exe` と同じフォルダに拡張子なしの `portable` ファイルがあると、設定とサムネイルキャッシュを同じ場所の `data` フォルダに保存します。キャプチャは常に `Pictures\Pellic` です。
