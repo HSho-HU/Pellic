@@ -890,7 +890,8 @@ struct EditorWindow::Impl {
             return;
         }
         ImageBuffer composited = EditorWindow::RenderComposited(baseImage, annotations);
-        if (composited.Empty() || !composited.SaveAsJpeg(currentPath, 92)) {
+        // Overwrite keeps the current file's own format (.png stays PNG, .jpg stays JPEG).
+        if (composited.Empty() || !composited.SaveAs(currentPath, ImageFormatForPath(currentPath))) {
             ShowToast(L"保存に失敗しました", true);
             return;
         }
@@ -908,8 +909,10 @@ struct EditorWindow::Impl {
             return;
         }
         ImageBuffer composited = EditorWindow::RenderComposited(baseImage, annotations);
-        const std::wstring newPath = GenerateNewCapturePath(L"_edit");
-        if (composited.Empty() || newPath.empty() || !composited.SaveAsJpeg(newPath, 92)) {
+        const ImageFormat format =
+            callbacks.imageFormatForNewSave ? callbacks.imageFormatForNewSave() : ImageFormat::Jpeg;
+        const std::wstring newPath = GenerateNewCapturePath(L"_edit", format);
+        if (composited.Empty() || newPath.empty() || !composited.SaveAs(newPath, format)) {
             ShowToast(L"保存に失敗しました", true);
             return;
         }

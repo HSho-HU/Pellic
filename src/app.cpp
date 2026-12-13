@@ -932,8 +932,8 @@ void PellicApp::OnCaptureFinished(CaptureResult result) {
 }
 
 void PellicApp::FinishScreenshot(ImageBuffer& image) {
-    const std::wstring savedPath = GenerateNewCapturePath();
-    const bool saved = !savedPath.empty() && image.SaveAsJpeg(savedPath, 92);
+    const std::wstring savedPath = GenerateNewCapturePath(L"", settings_.imageFormat);
+    const bool saved = !savedPath.empty() && image.SaveAs(savedPath, settings_.imageFormat);
     image.CopyToClipboard(hwnd_);
     image.Reset();
 
@@ -1152,8 +1152,8 @@ LRESULT PellicApp::HandleTestCapture(WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
-    const std::wstring savedPath = GenerateNewCapturePath();
-    if (savedPath.empty() || !cropped.SaveAsJpeg(savedPath, 92)) {
+    const std::wstring savedPath = GenerateNewCapturePath(L"", settings_.imageFormat);
+    if (savedPath.empty() || !cropped.SaveAs(savedPath, settings_.imageFormat)) {
         cropped.Reset();
         MaybeTrimIdleMemory();
         return 0;
@@ -1209,6 +1209,9 @@ EditorCallbacks PellicApp::MakeEditorCallbacks() {
     };
     cb.onClosed = [this]() {
         MaybeTrimIdleMemory();
+    };
+    cb.imageFormatForNewSave = [this]() {
+        return settings_.imageFormat;
     };
     return cb;
 }

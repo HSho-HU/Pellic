@@ -52,7 +52,7 @@ constexpr int kHotkeyFieldHeightDip = 24;
 constexpr int kHotkeyResetSizeDip = 24;
 constexpr int kHotkeyResetGapDip = 6;
 constexpr int kOuterPadBottomDip = 18;
-constexpr int kSettingRowCount = 3;
+constexpr int kSettingRowCount = 4;
 constexpr int kHotkeyCardHeightDip = kHotkeyActionCount * kHotkeyRowDip + 2 * kHotkeyCardPadDip;
 constexpr int kClientHeightDip =
     kOuterPadTopDip + kSettingRowCount * (kCardHeightDip + kCardGapDip) + kHotkeyCardHeightDip + kOuterPadBottomDip;
@@ -93,6 +93,7 @@ enum class HitControl {
     AutoHideSeg2,
     AutoHideSeg3,
     StartupToggle,
+    LosslessToggle,
     HotkeyField0,
     HotkeyField1,
     HotkeyField2,
@@ -436,6 +437,11 @@ struct SettingsWindow::Impl {
             return HitControl::StartupToggle;
         }
 
+        const RECT losslessToggle = GetToggleRectForRow(3);
+        if (::PtInRect(&losslessToggle, pt)) {
+            return HitControl::LosslessToggle;
+        }
+
         return HitControl::None;
     }
 
@@ -586,6 +592,18 @@ struct SettingsWindow::Impl {
 
         if (ctrl == HitControl::StartupToggle) {
             settings.launchAtStartup = !settings.launchAtStartup;
+            Invalidate();
+            auto changedCb = callbacks.onSettingsChanged;
+            if (changedCb) {
+                const AppSettings updated = settings;
+                changedCb(updated);
+            }
+            return;
+        }
+
+        if (ctrl == HitControl::LosslessToggle) {
+            settings.imageFormat =
+                settings.imageFormat == ImageFormat::Png ? ImageFormat::Jpeg : ImageFormat::Png;
             Invalidate();
             auto changedCb = callbacks.onSettingsChanged;
             if (changedCb) {
@@ -937,6 +955,29 @@ struct SettingsWindow::Impl {
                     g,
                     theme::ToGdiplusRectF(toggleRc),
                     settings.launchAtStartup,
+                    hoverToggle,
+                    pressToggle,
+                    dpiScale);
+            }
+
+            // Row 4: Lossless (PNG) saving
+            {
+                const RECT toggleRc = GetToggleRectForRow(3);
+                const bool hoverToggle = (hoveredControl == HitControl::LosslessToggle);
+                const bool pressToggle = (pressedControl == HitControl::LosslessToggle) && hoverToggle;
+
+                DrawRowCard(
+                    g,
+                    memDC.get(),
+                    3,
+                    L"ロスレス (PNG) で保存",
+                    static_cast<float>(toggleRc.left),
+                    hoverToggle);
+
+                DrawToggleSwitch(
+                    g,
+                    theme::ToGdiplusRectF(toggleRc),
+                    settings.imageFormat == ImageFormat::Png,
                     hoverToggle,
                     pressToggle,
                     dpiScale);

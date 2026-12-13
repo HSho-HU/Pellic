@@ -32,6 +32,9 @@ struct EditorAnnotation {
 struct EditorCallbacks {
     std::function<void(const std::wstring& savedPath, bool isCopy)> onSaved;
     std::function<void()> onClosed;
+    // Format for "save as copy" (new files); overwrite keeps the current file's own format.
+    // Unset means JPEG.
+    std::function<ImageFormat()> imageFormatForNewSave;
 };
 
 class EditorWindow {

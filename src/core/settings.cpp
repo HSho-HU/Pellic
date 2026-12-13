@@ -496,6 +496,9 @@ AppSettings LoadSettings() {
             if (const auto parsed = ParseBoolValue(val)) {
                 settings.launchAtStartup = *parsed;
             }
+        } else if (key == "image_format") {
+            // Unknown or missing values keep the JPEG default.
+            ParseImageFormat(val, settings.imageFormat);
         } else if (key == "rec_resolution") {
             ParseResolutionPreset(val, settings.record.resolution);
         } else if (key == "rec_fps") {
@@ -553,6 +556,9 @@ bool SaveSettings(const AppSettings& settings) {
     payload += "\r\n";
     payload += "launch_at_startup=";
     payload += settings.launchAtStartup ? "1\r\n" : "0\r\n";
+    payload += "image_format=";
+    payload += ImageFormatIniValue(settings.imageFormat);
+    payload += "\r\n";
     const HotkeySet hotkeys = SanitizeHotkeySet(settings.hotkeys);
     for (int i = 0; i < kHotkeyActionCount; ++i) {
         const HotkeyAction action = HotkeyActionAt(i);
