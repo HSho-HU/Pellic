@@ -721,6 +721,21 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     // in the pane is the same size. Sliding onto it (no wheel) snaps to the button;
     // crossing the pane shows the pane (the closest available size) on the way.
     ASSERT_TRUE(waitHover(onPaneButton, paneButtonRect, 6000));
+    // Snapshot: both controls sit inside the same pane anchor of the settled answer, so
+    // sliding between them (sticky still active) highlights the sibling synchronously in
+    // the move itself, before any new probe result is pumped. Each direction is checked
+    // right after SendMessage with no pumping in between; the probe answer for the new
+    // point is still queued unapplied at those moments.
+    ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(onSmallPane.x - virtualRect.left, onSmallPane.y - virtualRect.top));
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), smallPaneRect));
+    PumpMessages(300);  // let the confirming probe answer settle
+    moveTo(onSmallPane);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), smallPaneRect));
+    ::SendMessageW(ov, WM_MOUSEMOVE, 0, MAKELPARAM(onPaneButton.x - virtualRect.left, onPaneButton.y - virtualRect.top));
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), paneButtonRect));
+    PumpMessages(300);
+    moveTo(onPaneButton);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), paneButtonRect));
     // Wheel-up from the button lands on the pane, the default at this point, which
     // clears the sticky target.
     wheel(onPaneButton, 1);

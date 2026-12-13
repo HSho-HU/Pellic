@@ -752,6 +752,8 @@ bool CaptureOverlay::Start(
     chainHasDisplay_ = false;
     levelsUp_ = 0;
     defaultLevelsUp_ = 0;
+    snapshot_ = ElementSnapshot{};
+    snapshotHwnd_ = nullptr;
     stickyTarget_ = StickySizeTarget{};  // cleared when the overlay starts
     probeRequested_ = false;
     dragRect_ = {};
@@ -1635,6 +1637,10 @@ void CaptureOverlay::CleanupResources() noexcept {
     chain_.clear();
     chain_.shrink_to_fit();
     chainHasDisplay_ = false;
+    snapshot_ = ElementSnapshot{};
+    snapshot_.entries.shrink_to_fit();
+    snapshot_.anchorPath.shrink_to_fit();
+    snapshotHwnd_ = nullptr;
     stickyTarget_ = StickySizeTarget{};
     chainHwnd_ = nullptr;
     notifyHwnd_ = nullptr;
@@ -1655,6 +1661,8 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
             if (probePath) {
                 if (chainHwnd_ != snap->hwnd) {
                     chainHwnd_ = snap->hwnd;
+                    snapshot_ = ElementSnapshot{};
+                    snapshotHwnd_ = nullptr;
                     chain_ = WithDisplayLevel(
                         ElementChain{ElementLevel{clamped, ElementKind::Window, true}},
                         GetMonitorRectAtPoint(screenPt), virtualRect_);
@@ -1663,9 +1671,10 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     defaultLevelsUp_ = levelsUp_;
                     ApplyStickySelection(screenPt);  // the target also applies across windows
                     probeRequested_ = false;
-                } else {
-                    // Same window: the display level follows the monitor under the cursor
-                    // (a window can span displays) before the wheel level is reconsidered.
+                } else if (!TryApplySnapshot(screenPt)) {
+                    // Same window, no local snapshot hit: the display level follows the
+                    // monitor under the cursor (a window can span displays) before the
+                    // wheel level is reconsidered.
                     RebuildChainDisplayLevel(screenPt);
                     if (stickyTarget_.active) {
                         ApplyStickySelection(screenPt);
@@ -1699,6 +1708,8 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                                     ::EqualRect(&chain_[static_cast<size_t>(windowIdx)].rect, &clamped) != FALSE;
             if (!sameWindow) {
                 chainHwnd_ = snap->hwnd;
+                snapshot_ = ElementSnapshot{};
+                snapshotHwnd_ = nullptr;
                 chain_ = WithDisplayLevel(
                     ElementChain{ElementLevel{clamped, ElementKind::Window, true}},
                     GetMonitorRectAtPoint(screenPt), virtualRect_);
@@ -1727,6 +1738,8 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
     // Over the desktop (no window) the whole display is highlighted, as before.
     chainHwnd_ = nullptr;
     chain_.clear();
+    snapshot_ = ElementSnapshot{};
+    snapshotHwnd_ = nullptr;
     chainHasDisplay_ = false;
     hoverRect_ = GetMonitorRectAtPoint(screenPt);
 }
@@ -1743,6 +1756,28 @@ void CaptureOverlay::ApplyStickySelection(POINT screenPt) {
         return;
     }
     levelsUp_ = ResolveLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx(), stickyTarget_);
+}
+
+bool CaptureOverlay::TryApplySnapshot(POINT screenPt) {
+    if (snapshotHwnd_ == nullptr || snapshotHwnd_ != chainHwnd_ || chain_.empty() ||
+        snapshot_.entries.size() < 2 || FindSnapshotEntryAt(snapshot_, screenPt) < 0) {
+        return false;
+    }
+    const int windowIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
+    const RECT windowRect = chain_[static_cast<size_t>(windowIdx)].rect;
+    const int minSize = ChainMinSizePx();
+    ElementChain windowChain =
+        BuildElementChainFromSnapshot(windowRect, snapshot_, screenPt, virtualRect_, minSize);
+    if (windowChain.empty()) {
+        return false;
+    }
+    ElementChain full = WithDisplayLevel(windowChain, GetMonitorRectAtPoint(screenPt), virtualRect_);
+    chainHasDisplay_ = full.size() > windowChain.size();
+    chain_ = std::move(full);
+    levelsUp_ = stickyTarget_.active
+                    ? ResolveLevelsUp(chain_, screenPt, chainHasDisplay_, minSize, stickyTarget_)
+                    : DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, minSize);
+    return true;
 }
 
 int CaptureOverlay::ChainMinSizePx() const noexcept {
@@ -1792,6 +1827,12 @@ void CaptureOverlay::ApplyElementResult() {
     }
     chain_ = std::move(next);
     chainHasDisplay_ = nextHasDisplay;
+    // Keep the answer's snapshot for instant local sibling hit-testing on later moves;
+    // an answer with none (or only the anchor) leaves the previous snapshot in place.
+    if (res.snapshot.entries.size() >= 2) {
+        snapshot_ = std::move(res.snapshot);
+        snapshotHwnd_ = chainHwnd_;
+    }
     if (stickyTarget_.active) {
         ApplyStickySelection(cursorScreenPt_);
     } else if (!sameChain || newDefault != defaultLevelsUp_) {

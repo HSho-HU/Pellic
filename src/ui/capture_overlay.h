@@ -65,6 +65,10 @@ private:
     // When a sticky wheel-size target is active, selects the chain level at screenPt
     // whose size is closest (log scale) to the target; otherwise leaves levelsUp_ alone.
     void ApplyStickySelection(POINT screenPt);
+    // Resolves screenPt against the last probe answer's snapshot (sibling controls inside
+    // its anchor) and, on a hit below the anchor, provisionally replaces the chain so the
+    // highlight moves instantly; the next real probe answer still confirms/replaces it.
+    bool TryApplySnapshot(POINT screenPt);
     // Replaces the chain's display level with the monitor rect at screenPt (the cursor can
     // cross to another display over a spanning window), keeping the wheel-selected rectangle.
     void RebuildChainDisplayLevel(POINT screenPt);
@@ -127,6 +131,10 @@ private:
     // Sticky wheel size: set by wheeling away from the default level, cleared at Start
     // and when a wheel step lands back on the default level (see element_snap.h).
     StickySizeTarget stickyTarget_;
+    // Last probe answer's anchor snapshot for chainHwnd_ (local sibling hit-testing while
+    // the next answer is in flight); cleared with the chain, never kept past the overlay.
+    ElementSnapshot snapshot_;
+    HWND snapshotHwnd_ = nullptr;
 
     bool active_ = false;
     bool finishing_ = false;
