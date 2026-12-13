@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,10 +19,12 @@
 #include "core/memory_trim.h"
 #include "core/migration.h"
 #include "core/monitor_select.h"
+#include "core/package_identity.h"
 #include "core/portable.h"
 #include "core/record_args.h"
 #include "core/record_options.h"
 #include "core/settings.h"
+#include "core/startup_task.h"
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
 #include "core/window_snap.h"
@@ -1797,6 +1800,153 @@ void TestPortableMode() {
     pellic::SetPortableExeDirOverrideForTest(L"");
 }
 
+namespace {
+
+// Stands in for the `--startup-task` helper process so nothing real is registered.
+class FakeStartupTask final : public pellic::StartupTaskBackend {
+public:
+    pellic::StartupTaskState state = pellic::StartupTaskState::Disabled;
+    int queries = 0;
+    int changes = 0;
+    bool lastRequest = false;
+
+    pellic::StartupTaskState Query() override {
+        ++queries;
+        return state;
+    }
+    pellic::StartupTaskState SetEnabled(bool enabled) override {
+        ++changes;
+        lastRequest = enabled;
+        // DisabledByUser / DisabledByPolicy refuse the change, like Windows does.
+        if (state == pellic::StartupTaskState::Disabled && enabled) {
+            state = pellic::StartupTaskState::Enabled;
+        } else if (pellic::IsStartupTaskEnabled(state) && !enabled && state == pellic::StartupTaskState::Enabled) {
+            state = pellic::StartupTaskState::Disabled;
+        }
+        return state;
+    }
+};
+
+std::wstring ReadTextFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return pellic::Utf8ToWide(bytes);
+}
+
+}  // namespace
+
+void TestPackagedMode() {
+    std::printf("Running TestPackagedMode...\n");
+    namespace fs = std::filesystem;
+    const fs::path root = GetBuildTestTmpDir() / L"packaged_case";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path exeDir = root / L"app";
+    fs::create_directories(exeDir);
+    pellic::SetSettingsPathOverrideForTest(L"");
+    pellic::SetThumbnailCacheDirOverrideForTest(L"");
+    pellic::SetStorageDirOverrideForTest(L"");
+
+    // Detection: the override wins; without it this (unpackaged) test executable is not packaged.
+    pellic::SetPackagedOverrideForTest(true);
+    ASSERT_TRUE(pellic::IsPackagedApp());
+    pellic::SetPackagedOverrideForTest(false);
+    ASSERT_TRUE(!pellic::IsPackagedApp());
+    pellic::SetPackagedOverrideForTest(std::nullopt);
+    ASSERT_TRUE(!pellic::IsPackagedApp());
+    ASSERT_TRUE(pellic::GetPackageFamilyName().empty());
+    ASSERT_EQ(pellic::GetRelaunchExecutablePath(), pellic::GetCurrentExecutablePath());
+    const std::wstring alias = pellic::GetAppExecutionAliasPath();
+    ASSERT_TRUE(alias.size() > 20 && alias.ends_with(L"\\Microsoft\\WindowsApps\\pellic.exe"));
+
+    // Portable mode is ignored when packaged, even with the marker next to the executable.
+    {
+        std::ofstream marker(exeDir / L"portable", std::ios::binary);
+        marker << "";
+    }
+    pellic::SetPackagedOverrideForTest(false);
+    pellic::SetPortableExeDirOverrideForTest(exeDir.wstring());
+    ASSERT_TRUE(pellic::IsPortableMode());
+    pellic::SetPackagedOverrideForTest(true);
+    pellic::SetPortableExeDirOverrideForTest(exeDir.wstring());
+    ASSERT_TRUE(!pellic::IsPortableMode());
+    ASSERT_TRUE(pellic::GetPortableDataDir().empty());
+    ASSERT_TRUE(pellic::GetSettingsFilePath().find(exeDir.wstring()) == std::wstring::npos);
+
+    // The legacy-name migration decision: skipped when packaged, in portable mode, and with
+    // overrides; otherwise it runs. (Only the decision is evaluated; nothing is migrated here.)
+    ASSERT_TRUE(!pellic::ShouldMigrateLegacyProfile());
+    {
+        const pellic::MigrationResult skipped = pellic::MigrateLegacyProfileAtStartup();
+        ASSERT_TRUE(!skipped.AnyChange());
+    }
+    pellic::SetPackagedOverrideForTest(false);
+    pellic::SetPortableExeDirOverrideForTest(exeDir.wstring());  // portable detection is cached per process
+    ASSERT_TRUE(!pellic::ShouldMigrateLegacyProfile());  // portable marker still present
+    fs::remove(exeDir / L"portable", ec);
+    pellic::SetPortableExeDirOverrideForTest(exeDir.wstring());
+    ASSERT_TRUE(pellic::ShouldMigrateLegacyProfile());
+    pellic::SetStorageDirOverrideForTest((root / L"pictures").wstring());
+    ASSERT_TRUE(!pellic::ShouldMigrateLegacyProfile());
+    pellic::SetStorageDirOverrideForTest(L"");
+    pellic::SetSettingsPathOverrideForTest((root / L"settings.ini").wstring());
+    ASSERT_TRUE(!pellic::ShouldMigrateLegacyProfile());
+    pellic::SetSettingsPathOverrideForTest(L"");
+    pellic::SetPortableExeDirOverrideForTest(L"");
+
+    // Autostart routing.
+    ASSERT_TRUE(pellic::ChooseAutostartBackend(true) == pellic::AutostartBackend::StartupTask);
+    ASSERT_TRUE(pellic::ChooseAutostartBackend(false) == pellic::AutostartBackend::RunKeyOrTask);
+    ASSERT_TRUE(pellic::StartupTaskStateFromExitCode(0) == pellic::StartupTaskState::Unavailable);
+    ASSERT_TRUE(pellic::StartupTaskStateFromExitCode(2) == pellic::StartupTaskState::DisabledByUser);
+    ASSERT_TRUE(pellic::StartupTaskStateFromExitCode(4) == pellic::StartupTaskState::Enabled);
+    ASSERT_TRUE(pellic::StartupTaskStateFromExitCode(0xC0000005ul) == pellic::StartupTaskState::Unavailable);
+    ASSERT_TRUE(pellic::IsStartupTaskEnabled(pellic::StartupTaskState::EnabledByPolicy));
+    ASSERT_TRUE(!pellic::IsStartupTaskEnabled(pellic::StartupTaskState::DisabledByUser));
+
+    // Unpackaged without a backend: the StartupTask is simply unavailable (no helper process).
+    pellic::SetPackagedOverrideForTest(false);
+    ASSERT_TRUE(pellic::QueryStartupTask() == pellic::StartupTaskState::Unavailable);
+    ASSERT_TRUE(pellic::SetStartupTask(true) == pellic::StartupTaskState::Unavailable);
+
+    // Packaged: SyncStartupRegistration goes to the StartupTask and never to the Run key (the guard
+    // keeps a routing bug from writing the real HKCU Run value).
+    pellic::SetPackagedOverrideForTest(true);
+    FakeStartupTask fake;
+    pellic::SetStartupTaskBackendForTest(&fake);
+    if (pellic::ChooseAutostartBackend(pellic::IsPackagedApp()) == pellic::AutostartBackend::StartupTask) {
+        ASSERT_TRUE(pellic::QueryStartupTask() == pellic::StartupTaskState::Disabled);
+        ASSERT_TRUE(pellic::SyncStartupRegistration(true, false));
+        ASSERT_EQ(fake.changes, 1);
+        ASSERT_TRUE(fake.lastRequest);
+        ASSERT_TRUE(fake.state == pellic::StartupTaskState::Enabled);
+        // The elevated flag changes nothing: there is no elevated autostart in a package.
+        ASSERT_TRUE(pellic::SyncStartupRegistration(true, true));
+        ASSERT_TRUE(fake.state == pellic::StartupTaskState::Enabled);
+        ASSERT_TRUE(pellic::SyncStartupRegistration(false, false));
+        ASSERT_TRUE(!fake.lastRequest);
+        ASSERT_TRUE(fake.state == pellic::StartupTaskState::Disabled);
+
+        // Turned off by the user / policy: the request is refused and the real state is reported.
+        fake.state = pellic::StartupTaskState::DisabledByUser;
+        ASSERT_TRUE(!pellic::SyncStartupRegistration(true, false));
+        ASSERT_TRUE(fake.state == pellic::StartupTaskState::DisabledByUser);
+        fake.state = pellic::StartupTaskState::DisabledByPolicy;
+        ASSERT_TRUE(!pellic::SyncStartupRegistration(true, false));
+        ASSERT_TRUE(pellic::SetStartupTask(true) == pellic::StartupTaskState::DisabledByPolicy);
+    }
+    pellic::SetStartupTaskBackendForTest(nullptr);
+    pellic::SetPackagedOverrideForTest(std::nullopt);
+
+    // The manifest template and the code agree on the task id and the alias name.
+    const std::wstring manifest = ReadTextFile(fs::path(PELLIC_SOURCE_DIR) / L"packaging" / L"msix" / L"AppxManifest.xml.in");
+    ASSERT_TRUE(!manifest.empty());
+    ASSERT_TRUE(manifest.find(std::wstring(L"TaskId=\"") + pellic::kStartupTaskId + L"\"") != std::wstring::npos);
+    ASSERT_TRUE(manifest.find(std::wstring(L"Alias=\"") + pellic::AppExecutionAliasFileName() + L"\"") != std::wstring::npos);
+    ASSERT_TRUE(manifest.find(L"Name=\"allowElevation\"") != std::wstring::npos);
+    ASSERT_TRUE(manifest.find(L"Name=\"7D811E17.Pellic\"") != std::wstring::npos);
+}
+
 int main() {
     TestWinUtilsAndTheme();
     TestGdiplusScopeAndMemoryTrim();
@@ -1813,6 +1963,7 @@ int main() {
     TestSettingsPersistence();
     TestMultiMonitorCropAndStitch();
     TestPortableMode();
+    TestPackagedMode();
     TestHotkeyModel();
     TestRecordSettingsAndHotkeysPersistence();
     TestActiveMonitorSelection();

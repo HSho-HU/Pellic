@@ -4,6 +4,7 @@
 
 #include <mutex>
 
+#include "core/package_identity.h"
 #include "core/settings.h"
 
 namespace pellic {
@@ -52,7 +53,9 @@ std::wstring GetPortableDataDir() {
     if (!g_resolved) {
         const std::wstring exeDir =
             g_exeDirOverride.empty() ? ParentOf(GetCurrentExecutablePath()) : g_exeDirOverride;
-        g_portableDataDir = PortableDataDirForExeDir(exeDir);
+        // A package has a read-only install folder and its own per-user data, so a "portable"
+        // marker is ignored there.
+        g_portableDataDir = IsPackagedApp() ? std::wstring{} : PortableDataDirForExeDir(exeDir);
         g_resolved = true;
     }
     return g_portableDataDir;

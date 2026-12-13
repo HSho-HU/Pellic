@@ -6,6 +6,7 @@
 
 #include <string>
 
+#include "core/package_identity.h"
 #include "core/portable.h"
 #include "core/settings.h"
 #include "core/storage.h"
@@ -219,9 +220,15 @@ MigrationResult MigrateLegacyProfile(
     return result;
 }
 
+bool ShouldMigrateLegacyProfile() {
+    // Portable installs are new by definition: nothing to carry over, and no registry work. A
+    // package (Microsoft Store) never had a previous product name, and must not touch the Run key
+    // or Task Scheduler.
+    return !(IsStorageDirOverridden() || IsSettingsPathOverridden() || IsPortableMode() || IsPackagedApp());
+}
+
 MigrationResult MigrateLegacyProfileAtStartup() {
-    // Portable installs are new by definition: nothing to carry over, and no registry work.
-    if (IsStorageDirOverridden() || IsSettingsPathOverridden() || IsPortableMode()) {
+    if (!ShouldMigrateLegacyProfile()) {
         return {};
     }
 

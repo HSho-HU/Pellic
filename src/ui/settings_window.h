@@ -38,6 +38,8 @@ public:
 
     void CloseAndRelease();
     bool IsOpen() const noexcept;
+    // Shows the real autostart state when a change was refused (packaged StartupTask).
+    void SetLaunchAtStartup(bool enabled);
     HWND Handle() const noexcept;
 
 private:

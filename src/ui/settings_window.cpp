@@ -1292,6 +1292,13 @@ void SettingsWindow::CloseAndRelease() {
     }
 }
 
+void SettingsWindow::SetLaunchAtStartup(bool enabled) {
+    if (impl_ && impl_->hwnd && ::IsWindow(impl_->hwnd)) {
+        impl_->settings.launchAtStartup = enabled;
+        impl_->Invalidate();
+    }
+}
+
 bool SettingsWindow::IsOpen() const noexcept {
     return impl_ != nullptr && impl_->hwnd != nullptr && ::IsWindow(impl_->hwnd) != FALSE;
 }

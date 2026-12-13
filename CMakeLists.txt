@@ -28,11 +28,13 @@ add_library(pellic_core STATIC
     src/core/memory_trim.cpp
     src/core/migration.cpp
     src/core/monitor_select.cpp
+    src/core/package_identity.cpp
     src/core/portable.cpp
     src/core/image_buffer.cpp
     src/core/record_args.cpp
     src/core/record_options.cpp
     src/core/settings.cpp
+    src/core/startup_task.cpp
     src/core/storage.cpp
     src/core/thumbnail_cache.cpp
     src/core/window_snap.cpp
@@ -124,6 +126,7 @@ endif()
 add_executable(Pellic WIN32
     src/app.cpp
     src/main.cpp
+    src/startup/startup_task_helper.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/app.rc
 )
 
@@ -136,12 +139,16 @@ target_link_libraries(Pellic
     PRIVATE
         pellic_core
         pellic_recorder
+        windowsapp
 )
 
 if(MSVC)
     target_link_options(Pellic
         PRIVATE
             /MANIFEST:NO
+            # WinRT (the --startup-task helper) is delay-loaded: the tray itself never maps it.
+            /DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll
+            /DELAYLOAD:api-ms-win-core-winrt-error-l1-1-1.dll
     )
 endif()
 
@@ -155,6 +162,8 @@ target_link_libraries(pellic_tests
     PRIVATE
         pellic_core
 )
+
+target_compile_definitions(pellic_tests PRIVATE PELLIC_SOURCE_DIR=L"${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_test(NAME pellic_core_tests COMMAND pellic_tests)
 

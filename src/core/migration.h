@@ -46,4 +46,8 @@ MigrationResult MigrateLegacyProfile(
 // or settings override is active, so tests and benchmarks stay inside their scratch directories.
 MigrationResult MigrateLegacyProfileAtStartup();
 
+// The decision behind MigrateLegacyProfileAtStartup: false while a storage or settings override is
+// active, in portable mode, and when running as a package.
+bool ShouldMigrateLegacyProfile();
+
 }  // namespace pellic

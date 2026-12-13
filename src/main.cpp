@@ -10,6 +10,7 @@
 
 #include "app.h"
 #include "core/record_args.h"
+#include "core/startup_task.h"
 #include "recorder/session_ui.h"
 
 namespace {
@@ -132,6 +133,9 @@ int WINAPI wWinMain(
             }
             if (arg.starts_with(pellic::kVideoThumbSwitch)) {
                 return pellic::RunVideoThumbHelper(arg.substr(std::wstring_view(pellic::kVideoThumbSwitch).size()));
+            }
+            if (arg.starts_with(pellic::kStartupTaskSwitch)) {
+                return pellic::RunStartupTaskHelper(arg.substr(std::wstring_view(pellic::kStartupTaskSwitch).size()));
             }
         }
     }

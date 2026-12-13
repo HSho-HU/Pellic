@@ -1,6 +1,8 @@
 #include "core/settings.h"
 
+#include "core/package_identity.h"
 #include "core/portable.h"
+#include "core/startup_task.h"
 #include "util/win_utils.h"
 
 #include <knownfolders.h>
@@ -648,7 +650,9 @@ std::wstring GetCurrentExecutablePath() {
 }
 
 bool RelaunchElevated(HWND parentHwnd, const std::wstring& arguments) {
-    const std::wstring exePath = GetCurrentExecutablePath();
+    // Packaged: the alias, because the exe inside WindowsApps cannot be started with identity
+    // (or elevated) by path.
+    const std::wstring exePath = GetRelaunchExecutablePath();
     if (exePath.empty()) {
         return false;
     }
@@ -669,7 +673,7 @@ bool RelaunchElevated(HWND parentHwnd, const std::wstring& arguments) {
 }
 
 bool RelaunchUnelevated(const std::wstring& arguments) {
-    const std::wstring exePath = GetCurrentExecutablePath();
+    const std::wstring exePath = GetRelaunchExecutablePath();
     if (exePath.empty()) {
         return false;
     }
@@ -745,6 +749,12 @@ bool RelaunchUnelevated(const std::wstring& arguments) {
 }
 
 bool SyncStartupRegistration(bool enabled, bool elevated) {
+    if (ChooseAutostartBackend(IsPackagedApp()) == AutostartBackend::StartupTask) {
+        // Packaged: the manifest's StartupTask is the only registration; there is no elevated
+        // variant (Task Scheduler / HKCU Run are not used). Succeeds when the real state matches.
+        const StartupTaskState state = SetStartupTask(enabled);
+        return state != StartupTaskState::Unavailable && IsStartupTaskEnabled(state) == enabled;
+    }
     if (!enabled) {
         bool ok = DeleteRunKeyValue();
         if (elevated || IsProcessElevated()) {

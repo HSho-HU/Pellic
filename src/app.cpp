@@ -8,6 +8,8 @@
 
 #include "core/memory_trim.h"
 #include "core/migration.h"
+#include "core/package_identity.h"
+#include "core/startup_task.h"
 #include "core/monitor_select.h"
 #include "core/storage.h"
 #include "core/window_snap.h"
@@ -1136,6 +1138,10 @@ void PellicApp::OpenSettings() {
     }
     ::KillTimer(hwnd_, kTimerIdleTrimFollowup);
     settings_ = LoadSettings();
+    if (IsPackagedApp()) {
+        // The StartupTask is the source of truth (the user can switch it off in Windows Settings).
+        settings_.launchAtStartup = IsStartupTaskEnabled(QueryStartupTask());
+    }
     settingsWindow_.Open(hInst_, hwnd_, settings_, IsProcessElevated(), MakeSettingsCallbacks());
 }
 
@@ -1181,12 +1187,26 @@ SettingsCallbacks PellicApp::MakeSettingsCallbacks() {
     cb.onSettingsChanged = [this](const AppSettings& updated) {
         // The recorder child saves its own bar choices; keep whatever is on disk for those.
         const AppSettings onDisk = LoadSettings();
+        const bool startupChanged = updated.launchAtStartup != settings_.launchAtStartup;
         settings_ = updated;
         settings_.record = onDisk.record;
+        if (IsPackagedApp()) {
+            // Only touch the StartupTask when the toggle moved. A refusal (turned off by the user
+            // or by policy) is not fought: the toggle goes back to what Windows says.
+            if (startupChanged) {
+                const bool actual = IsStartupTaskEnabled(SetStartupTask(updated.launchAtStartup));
+                settings_.launchAtStartup = actual;
+                if (actual != updated.launchAtStartup) {
+                    settingsWindow_.SetLaunchAtStartup(actual);
+                }
+            }
+        }
         SaveSettings(settings_);
         ApplyHotkeySettings();
         gallery_.SetAutoHideDurationMs(updated.galleryAutoHideMs);
-        SyncStartupRegistration(updated.launchAtStartup, IsProcessElevated());
+        if (!IsPackagedApp()) {
+            SyncStartupRegistration(updated.launchAtStartup, IsProcessElevated());
+        }
     };
     cb.onRequestElevationChange = [this](bool targetElevated) -> bool {
         settings_.captureElevatedApps = targetElevated;
@@ -1196,7 +1216,7 @@ SettingsCallbacks PellicApp::MakeSettingsCallbacks() {
                 ? RelaunchElevated(settingsWindow_.Handle(), L"--replace-existing")
                 : RelaunchUnelevated(L"--replace-existing");
             if (launched) {
-                if (settings_.launchAtStartup) {
+                if (settings_.launchAtStartup && !IsPackagedApp()) {
                     SyncStartupRegistration(true, targetElevated);
                 }
                 if (hwnd_ && ::IsWindow(hwnd_)) {
