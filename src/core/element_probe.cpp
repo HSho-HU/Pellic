@@ -5,6 +5,7 @@
 #include <oleauto.h>
 #include <uiautomation.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -60,7 +61,7 @@ struct WireElement {
 #pragma pack(pop)
 
 ElementKind KindFromWire(int32_t kind) noexcept {
-    if (kind < static_cast<int32_t>(ElementKind::Unknown) || kind > static_cast<int32_t>(ElementKind::Other)) {
+    if (kind < static_cast<int32_t>(ElementKind::Unknown) || kind > static_cast<int32_t>(ElementKind::Display)) {
         return ElementKind::Unknown;
     }
     return static_cast<ElementKind>(kind);
@@ -119,6 +120,38 @@ ElementKind MapControlType(CONTROLTYPEID type) noexcept {
     case UIA_DataGridControlTypeId: return ElementKind::DataGrid;
     case UIA_TableControlTypeId: return ElementKind::Table;
     case UIA_CustomControlTypeId: return ElementKind::Custom;
+    case UIA_ButtonControlTypeId: return ElementKind::Button;
+    case UIA_CalendarControlTypeId: return ElementKind::Calendar;
+    case UIA_CheckBoxControlTypeId: return ElementKind::CheckBox;
+    case UIA_ComboBoxControlTypeId: return ElementKind::ComboBox;
+    case UIA_EditControlTypeId: return ElementKind::Edit;
+    case UIA_HyperlinkControlTypeId: return ElementKind::Hyperlink;
+    case UIA_ImageControlTypeId: return ElementKind::Image;
+    case UIA_ListItemControlTypeId: return ElementKind::ListItem;
+    case UIA_MenuControlTypeId: return ElementKind::Menu;
+    case UIA_MenuBarControlTypeId: return ElementKind::MenuBar;
+    case UIA_MenuItemControlTypeId: return ElementKind::MenuItem;
+    case UIA_ProgressBarControlTypeId: return ElementKind::ProgressBar;
+    case UIA_RadioButtonControlTypeId: return ElementKind::RadioButton;
+    case UIA_ScrollBarControlTypeId: return ElementKind::ScrollBar;
+    case UIA_SliderControlTypeId: return ElementKind::Slider;
+    case UIA_SpinnerControlTypeId: return ElementKind::Spinner;
+    case UIA_SplitButtonControlTypeId: return ElementKind::SplitButton;
+    case UIA_StatusBarControlTypeId: return ElementKind::StatusBar;
+    case UIA_TabControlTypeId: return ElementKind::Tab;
+    case UIA_TabItemControlTypeId: return ElementKind::TabItem;
+    case UIA_TextControlTypeId: return ElementKind::Text;
+    case UIA_ThumbControlTypeId: return ElementKind::Thumb;
+    case UIA_ToolBarControlTypeId: return ElementKind::ToolBar;
+    case UIA_ToolTipControlTypeId: return ElementKind::ToolTip;
+    case UIA_TreeItemControlTypeId: return ElementKind::TreeItem;
+    case UIA_DataItemControlTypeId: return ElementKind::DataItem;
+    case UIA_HeaderControlTypeId: return ElementKind::Header;
+    case UIA_HeaderItemControlTypeId: return ElementKind::HeaderItem;
+    case UIA_TitleBarControlTypeId: return ElementKind::TitleBar;
+    case UIA_SeparatorControlTypeId: return ElementKind::Separator;
+    case UIA_SemanticZoomControlTypeId: return ElementKind::SemanticZoom;
+    case UIA_AppBarControlTypeId: return ElementKind::AppBar;
     default: return ElementKind::Other;
     }
 }
@@ -188,12 +221,114 @@ void Descend(IUIAutomationElement* cur, DescentState& st) {
     }
 }
 
+struct SafeArrayHolder {
+    SAFEARRAY* p = nullptr;
+    SafeArrayHolder() = default;
+    SafeArrayHolder(const SafeArrayHolder&) = delete;
+    SafeArrayHolder& operator=(const SafeArrayHolder&) = delete;
+    ~SafeArrayHolder() {
+        if (p) {
+            ::SafeArrayDestroy(p);
+        }
+    }
+};
+
+bool RuntimeIdsEqual(SAFEARRAY* a, SAFEARRAY* b) noexcept {
+    VARTYPE aType = VT_EMPTY;
+    VARTYPE bType = VT_EMPTY;
+    if (!a || !b || ::SafeArrayGetDim(a) != 1 || ::SafeArrayGetDim(b) != 1 ||
+        FAILED(::SafeArrayGetVartype(a, &aType)) || FAILED(::SafeArrayGetVartype(b, &bType)) ||
+        aType != VT_I4 || bType != VT_I4) {
+        return false;
+    }
+    LONG aLo = 0, aHi = 0, bLo = 0, bHi = 0;
+    if (FAILED(::SafeArrayGetLBound(a, 1, &aLo)) || FAILED(::SafeArrayGetUBound(a, 1, &aHi)) ||
+        FAILED(::SafeArrayGetLBound(b, 1, &bLo)) || FAILED(::SafeArrayGetUBound(b, 1, &bHi)) ||
+        aHi - aLo != bHi - bLo) {
+        return false;
+    }
+    void* aData = nullptr;
+    void* bData = nullptr;
+    if (FAILED(::SafeArrayAccessData(a, &aData)) || FAILED(::SafeArrayAccessData(b, &bData))) {
+        if (aData) {
+            ::SafeArrayUnaccessData(a);
+        }
+        if (bData) {
+            ::SafeArrayUnaccessData(b);
+        }
+        return false;
+    }
+    const bool equal = std::memcmp(aData, bData, static_cast<size_t>(aHi - aLo + 1) * sizeof(int)) == 0;
+    ::SafeArrayUnaccessData(a);
+    ::SafeArrayUnaccessData(b);
+    return equal;
+}
+
+// Cheap path: the innermost element at the point plus a parent walk up to the target
+// window (one cross-process call per level, no sibling scans), with cached bounds /
+// kind / offscreen / native handle. Succeeds (possibly with an empty descendant list,
+// when the point is on the window itself) only when the walk reaches the target window;
+// the capture overlay covers the point while hovering, so there the walk reaches the
+// overlay window, fails fast, and the scoped descent below is used instead.
+std::optional<std::vector<ElementRect>> QueryChainViaElementFromPoint(
+    IUIAutomation* uia, IUIAutomationTreeWalker* walker, IUIAutomationCacheRequest* cache,
+    IUIAutomationElement* root, HWND target, POINT pt,
+    std::chrono::steady_clock::time_point deadline) {
+    if (!walker) {
+        return std::nullopt;
+    }
+    ComPtr<IUIAutomationElement> cur;
+    if (FAILED(uia->ElementFromPointBuildCache(pt, cache, cur.put())) || !cur) {
+        return std::nullopt;
+    }
+    const auto reversed = [](std::vector<ElementRect> innerFirst) {
+        std::reverse(innerFirst.begin(), innerFirst.end());
+        return innerFirst;
+    };
+    SafeArrayHolder rootId;
+    root->GetRuntimeId(&rootId.p);  // may stay null; the window-handle check still applies
+    std::vector<ElementRect> innerFirst;
+    for (int depth = 0; depth < kMaxDepth && std::chrono::steady_clock::now() < deadline; ++depth) {
+        SafeArrayHolder curId;
+        if (SUCCEEDED(cur->GetRuntimeId(&curId.p)) && curId.p && RuntimeIdsEqual(rootId.p, curId.p)) {
+            return reversed(std::move(innerFirst));  // the target window: stop below it
+        }
+        RECT rc{};
+        BOOL offscreen = FALSE;
+        CONTROLTYPEID controlType = 0;
+        void* nativeHandle = nullptr;
+        cur->get_CachedBoundingRectangle(&rc);
+        cur->get_CachedIsOffscreen(&offscreen);
+        cur->get_CachedControlType(&controlType);
+        cur->get_CachedNativeWindowHandle(&nativeHandle);
+        if (controlType == UIA_WindowControlTypeId && nativeHandle != nullptr) {
+            if (nativeHandle == static_cast<void*>(target)) {
+                return reversed(std::move(innerFirst));
+            }
+            return std::nullopt;  // another top-level window (the capture overlay)
+        }
+        if (!offscreen && RectArea(rc) > 0 && ::PtInRect(&rc, pt)) {
+            innerFirst.push_back(ElementRect{rc, MapControlType(controlType)});
+        }
+        ComPtr<IUIAutomationElement> parent;
+        if (FAILED(walker->GetParentElementBuildCache(cur.p, cache, parent.put())) || !parent) {
+            return std::nullopt;
+        }
+        cur = std::move(parent);
+    }
+    return std::nullopt;
+}
+
 std::vector<ElementRect> QueryUiaChain(IUIAutomation* uia, IUIAutomationCacheRequest* cache,
-                                IUIAutomationCondition* all, HWND target, POINT pt,
+                                IUIAutomationCondition* all, IUIAutomationTreeWalker* walker,
+                                HWND target, POINT pt,
                                 std::chrono::steady_clock::time_point deadline) {
     ComPtr<IUIAutomationElement> root;
     if (FAILED(uia->ElementFromHandle(target, root.put())) || !root) {
         return {};
+    }
+    if (auto viaPoint = QueryChainViaElementFromPoint(uia, walker, cache, root.p, target, pt, deadline)) {
+        return std::move(*viaPoint);
     }
     DescentState st;
     st.cache = cache;
@@ -267,6 +402,7 @@ void HelperLoop(HANDLE in, HANDLE out) {
     ComPtr<IUIAutomation> uia;
     ComPtr<IUIAutomationCacheRequest> cache;
     ComPtr<IUIAutomationCondition> all;
+    ComPtr<IUIAutomationTreeWalker> walker;
     if (comOk &&
         SUCCEEDED(::CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
                                      __uuidof(IUIAutomation), reinterpret_cast<void**>(uia.put()))) &&
@@ -285,6 +421,10 @@ void HelperLoop(HANDLE in, HANDLE out) {
             cache->AddProperty(UIA_BoundingRectanglePropertyId);
             cache->AddProperty(UIA_IsOffscreenPropertyId);
             cache->AddProperty(UIA_ControlTypePropertyId);
+            cache->AddProperty(UIA_NativeWindowHandlePropertyId);
+            // The parent-walk walker (a true condition traverses every element); a
+            // failed walker only disables the cheap ElementFromPoint path.
+            uia->CreateTreeWalker(all.p, walker.put());
             if (auto* handler = new (std::nothrow) NoopFocusHandler()) {
                 uia->AddFocusChangedEventHandler(nullptr, handler);
                 handler->Release();
@@ -298,7 +438,8 @@ void HelperLoop(HANDLE in, HANDLE out) {
         }
         std::vector<ElementRect> elements;
         if (uia && cache && all) {
-            elements = QueryUiaChain(uia.p, cache.p, all.p, reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)),
+            elements = QueryUiaChain(uia.p, cache.p, all.p, walker ? walker.p : nullptr,
+                                     reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)),
                                      POINT{req.x, req.y}, std::chrono::steady_clock::now() + kQueryBudget);
         }
         if (elements.size() > kMaxWireRects) {
@@ -319,6 +460,7 @@ void HelperLoop(HANDLE in, HANDLE out) {
     if (uia) {
         uia->RemoveAllEventHandlers();
     }
+    walker.reset();
     all.reset();
     cache.reset();
     uia.reset();
