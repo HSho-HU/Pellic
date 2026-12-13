@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "ci_env.h"
+#include "core/element_probe.h"
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
 #include "core/settings.h"
@@ -546,6 +547,107 @@ bool ReadAllFileBytes(const std::wstring& path, std::vector<uint8_t>& outBytes) 
     outBytes.resize(static_cast<size_t>(sz));
     ifs.seekg(0, std::ios::beg);
     return static_cast<bool>(ifs.read(reinterpret_cast<char*>(outBytes.data()), sz));
+}
+
+bool NearRect(const RECT& a, const RECT& b, int tol = 3) {
+    return std::abs(a.left - b.left) <= tol && std::abs(a.top - b.top) <= tol &&
+           std::abs(a.right - b.right) <= tol && std::abs(a.bottom - b.bottom) <= tol;
+}
+
+// Element snapping against a real window with child controls (UI Automation, in-process target).
+void TestElementSnapE2E(HINSTANCE hInst) {
+    std::printf("Running TestElementSnapE2E...\n");
+    // PELLIC_FORCE_ELEMENT_TESTS=1 runs this on a session without an input desktop (not in CI).
+    wchar_t force[4]{};
+    const bool forced = ::GetEnvironmentVariableW(L"PELLIC_FORCE_ELEMENT_TESTS", force, 4) == 1 &&
+                        force[0] == L'1' && !pellic_test::IsCiRun();
+    if (!forced && pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("element snap overlay");
+        return;
+    }
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"Pellic_ElementSnapTest";
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    ::RegisterClassW(&wc);
+    HWND win = ::CreateWindowExW(0, wc.lpszClassName, L"snap test", WS_POPUP | WS_VISIBLE, 200, 150, 600, 400,
+                                 nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(win != nullptr);
+    HWND button = ::CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 60, 80, 220, 90,
+                                    win, reinterpret_cast<HMENU>(1), hInst, nullptr);
+    HWND edit = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 320, 200, 240, 120,
+                                  win, reinterpret_cast<HMENU>(2), hInst, nullptr);
+    ASSERT_TRUE(button != nullptr && edit != nullptr);
+    PumpMessages(50);
+
+    RECT winRect{}, buttonRect{};
+    ::GetWindowRect(win, &winRect);
+    ::GetWindowRect(button, &buttonRect);
+
+    const RECT virtualRect{
+        ::GetSystemMetrics(SM_XVIRTUALSCREEN), ::GetSystemMetrics(SM_YVIRTUALSCREEN),
+        ::GetSystemMetrics(SM_XVIRTUALSCREEN) + ::GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        ::GetSystemMetrics(SM_YVIRTUALSCREEN) + ::GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+    pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(
+        virtualRect.right - virtualRect.left, virtualRect.bottom - virtualRect.top);
+    ASSERT_TRUE(!desktop.Empty());
+    std::vector<pellic::WindowSnapRect> windows = {{win, winRect}};
+
+    pellic::CaptureOverlay overlay;
+    bool finished = false;
+    pellic::CaptureResult result{};
+    ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+        finished = true;
+        result = r;
+    }));
+    HWND ov = overlay.Handle();
+    ASSERT_TRUE(ov != nullptr);
+
+    const POINT center{(buttonRect.left + buttonRect.right) / 2, (buttonRect.top + buttonRect.bottom) / 2};
+    const LPARAM lp = MAKELPARAM(center.x - virtualRect.left, center.y - virtualRect.top);
+    auto waitHover = [&](const RECT& want, int timeoutMs) {
+        const ULONGLONG end = ::GetTickCount64() + timeoutMs;
+        while (::GetTickCount64() < end) {
+            ::SendMessageW(ov, WM_MOUSEMOVE, 0, lp);
+            PumpMessages(40);
+            const RECT h = overlay.HoverRect();
+            if (NearRect(h, want)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // The window highlight is shown first, then the element under the cursor.
+    ASSERT_TRUE(waitHover(buttonRect, 6000));
+
+    // Wheel up walks out to the window; wheel down comes back to the element.
+    bool reachedWindow = false;
+    for (int i = 0; i < 8 && !reachedWindow; ++i) {
+        ::SendMessageW(ov, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), MAKELPARAM(center.x, center.y));
+        reachedWindow = NearRect(overlay.HoverRect(), winRect);
+    }
+    ASSERT_TRUE(reachedWindow);
+    for (int i = 0; i < 8; ++i) {
+        ::SendMessageW(ov, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)), MAKELPARAM(center.x, center.y));
+    }
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), buttonRect));
+
+    // A plain click captures the highlighted element.
+    ::SendMessageW(ov, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+    ::SendMessageW(ov, WM_LBUTTONUP, 0, lp);
+    PumpMessages(30);
+    ASSERT_TRUE(finished && result.accepted);
+    ASSERT_TRUE(NearRect(result.screenRect, buttonRect));
+    ASSERT_TRUE(!overlay.IsActive());
+
+    // UI Automation lives in the helper process: this process never maps UIAutomationCore.dll
+    // because of the overlay (the test window's own provider side is not asserted here).
+
+    ::DestroyWindow(win);
+    ::UnregisterClassW(wc.lpszClassName, hInst);
 }
 
 void TestCaptureOverlayLiveE2E(HINSTANCE hInst, const std::filesystem::path& screenshotsDir) {
@@ -1489,10 +1591,13 @@ int main() {
     const std::filesystem::path screenshotsDir = ParseScreenshotsDir();
     const std::filesystem::path tmpDir = GetExeDir() / L"ui_test_tmp";
     pellic::SetStorageDirOverrideForTest(tmpDir.wstring());
+    // Element snapping starts `Pellic.exe --element-probe`; never let it start this test binary.
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
 
     const std::vector<std::wstring> seededPaths = SeedTestJpegs(tmpDir);
 
     TestCaptureOverlayLiveE2E(hInst, screenshotsDir);
+    TestElementSnapE2E(hInst);
     TestGalleryWindowLiveE2E(hInst, seededPaths, screenshotsDir);
     TestEditorWindowLiveE2E(hInst, seededPaths, screenshotsDir);
     TestSettingsWindowLiveE2E(hInst, screenshotsDir);

@@ -962,10 +962,10 @@ try {
     $phaseResults.Add((Sample-IdleMemory -Process $proc -PhaseName "Post-Recording Idle" -Seconds 10))
 
     # 8. Loaded Modules Audit
-    Write-Host "`n--- Loaded Modules Audit (after the recording session) ---"
+    Write-Host "`n--- Loaded Modules Audit (after overlay and recording session) ---"
     $proc.Refresh()
     $loadedModuleNames = @($proc.Modules | ForEach-Object { $_.ModuleName })
-    $forbidden = @("d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "nvwgf2umx.dll", "amdxc64.dll", "WebView2Loader.dll", "mfplat.dll", "mf.dll", "mfcore.dll", "mfreadwrite.dll", "mfsensorgroup.dll", "mfmediaengine.dll", "evr.dll", "msmpeg2vdec.dll", "mfh264enc.dll", "mfh265enc.dll", "igd10iumd64.dll", "igd12umd64.dll", "igdumdim64.dll", "atidxx64.dll", "amdihk64.dll", "nvd3dumx.dll", "nvcuda.dll", "mmdevapi.dll", "audioses.dll")
+    $forbidden = @("d3d9.dll", "d3d10.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "nvwgf2umx.dll", "amdxc64.dll", "WebView2Loader.dll", "mfplat.dll", "mf.dll", "mfcore.dll", "mfreadwrite.dll", "mfsensorgroup.dll", "mfmediaengine.dll", "evr.dll", "msmpeg2vdec.dll", "mfh264enc.dll", "mfh265enc.dll", "igd10iumd64.dll", "igd12umd64.dll", "igdumdim64.dll", "atidxx64.dll", "amdihk64.dll", "nvd3dumx.dll", "nvcuda.dll", "mmdevapi.dll", "audioses.dll", "UIAutomationCore.dll")
     $foundForbidden = @()
     foreach ($mod in $loadedModuleNames) {
         foreach ($bad in $forbidden) {

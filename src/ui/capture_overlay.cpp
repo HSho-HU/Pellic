@@ -29,6 +29,9 @@ constexpr int kLoupeMarginDip = 10;
 constexpr int kLoupeMaskPadPx = 2;
 constexpr int kBorderStripThicknessPx = 3;
 constexpr UINT_PTR kTimerFramePace = 1;
+constexpr UINT kMsgElementResult = WM_APP + 50;
+constexpr int kProbeMoveThresholdPx = 3;
+constexpr int kProbeStaleSlackPx = 12;
 constexpr double kMinFrameIntervalSec = 1.0 / 300.0;
 
 int RectWidth(const RECT& rc) noexcept {
@@ -702,6 +705,10 @@ bool CaptureOverlay::Start(
     timerArmed_ = false;
     anchorScreenPt_ = {};
     hoverRect_ = {};
+    chainHwnd_ = nullptr;
+    chain_.clear();
+    levelsUp_ = 0;
+    probeRequested_ = false;
     dragRect_ = {};
     prevSelLocal_ = {};
     prevBorderOuter_ = {};
@@ -736,6 +743,10 @@ bool CaptureOverlay::Start(
         onFinish_ = nullptr;
         CleanupResources();
         return false;
+    }
+
+    if (elementSnap_ && probe_.Start(hwnd_, kMsgElementResult)) {
+        UpdateHoverAt(cursorScreenPt_);  // issue the first element query for the initial position
     }
 
     ::SetWindowPos(
@@ -865,6 +876,31 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             return 0;
         }
+
+        case kMsgElementResult:
+            if (active_ && !finishing_ && !mouseDown_) {
+                const RECT prevHover = hoverRect_;
+                ApplyElementResult();
+                if (!::EqualRect(&prevHover, &hoverRect_)) {
+                    RequestFrameUpdate();
+                }
+            }
+            return 0;
+
+        case WM_MOUSEWHEEL:
+            // Wheel up = the parent element (ends at the whole window), wheel down = back inward.
+            if (active_ && !finishing_ && !mouseDown_ && chain_.size() > 1) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                if (delta != 0) {
+                    const RECT prevHover = hoverRect_;
+                    levelsUp_ = StepLevelsUp(levelsUp_, static_cast<int>(chain_.size()), delta > 0 ? 1 : -1);
+                    RefreshHoverFromChain();
+                    if (!::EqualRect(&prevHover, &hoverRect_)) {
+                        RequestFrameUpdate();
+                    }
+                }
+            }
+            return 0;
 
         case WM_LBUTTONDOWN: {
             const POINT screenPt = ClampScreenPoint(ClientToScreenPoint(lParam));
@@ -1466,6 +1502,7 @@ void CaptureOverlay::Finish(CaptureResult result) {
     active_ = false;
     mouseDown_ = false;
     dragging_ = false;
+    probe_.Stop();
 
     if (hwnd_ && ::GetCapture() == hwnd_) {
         ::ReleaseCapture();
@@ -1545,21 +1582,92 @@ void CaptureOverlay::CleanupResources() noexcept {
     backBuffer_.Reset();
     windows_.clear();
     windows_.shrink_to_fit();
+    probe_.Stop();
+    chain_.clear();
+    chain_.shrink_to_fit();
+    chainHwnd_ = nullptr;
     notifyHwnd_ = nullptr;
     gdiplusScope_.reset();
 }
 
 void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
-    RECT candidate{};
-    if (FindWindowAtPoint(windows_, screenPt, candidate)) {
-        const RECT clamped = ClampToVirtualRect(candidate);
+    const WindowSnapRect* snap = FindWindowSnapAtPoint(windows_, screenPt);
+    if (snap) {
+        const RECT clamped = ClampToVirtualRect(snap->rect);
         if (RectWidth(clamped) >= kMinSelectionSizePx &&
             RectHeight(clamped) >= kMinSelectionSizePx) {
+            if (elementSnap_ && snap->hwnd && probe_.IsRunning()) {
+                if (chainHwnd_ != snap->hwnd) {
+                    chainHwnd_ = snap->hwnd;
+                    chain_.assign(1, clamped);
+                    levelsUp_ = 0;
+                    probeRequested_ = false;
+                } else {
+                    // Until the new answer arrives show the innermost known rectangle that still
+                    // contains the cursor (the window itself at worst).
+                    while (chain_.size() > 1 && !::PtInRect(&chain_.back(), screenPt)) {
+                        chain_.pop_back();
+                        levelsUp_ = 0;
+                    }
+                }
+                if (!probeRequested_ ||
+                    std::abs(screenPt.x - lastRequestPt_.x) >= kProbeMoveThresholdPx ||
+                    std::abs(screenPt.y - lastRequestPt_.y) >= kProbeMoveThresholdPx) {
+                    probeRequested_ = true;
+                    lastRequestPt_ = screenPt;
+                    probe_.Request(snap->hwnd, screenPt);
+                }
+                RefreshHoverFromChain();
+                return;
+            }
+            chainHwnd_ = nullptr;
+            chain_.clear();
             hoverRect_ = clamped;
             return;
         }
     }
+    chainHwnd_ = nullptr;
+    chain_.clear();
     hoverRect_ = GetMonitorRectAtPoint(screenPt);
+}
+
+void CaptureOverlay::RefreshHoverFromChain() {
+    const RECT rc = RectForLevelsUp(chain_, levelsUp_);
+    if (RectWidth(rc) >= kMinSelectionSizePx && RectHeight(rc) >= kMinSelectionSizePx) {
+        hoverRect_ = rc;
+    }
+}
+
+void CaptureOverlay::ApplyElementResult() {
+    ElementProbeResult res;
+    if (!probe_.TakeResult(res) || !chainHwnd_ || res.hwnd != chainHwnd_ || chain_.empty()) {
+        return;
+    }
+    // chain_[0] is the (clipped) window rectangle this result belongs to.
+    std::vector<RECT> next = BuildElementChain(chain_.front(), res.rects, virtualRect_);
+    if (next.empty()) {
+        return;
+    }
+    // Stale answer for a point the cursor already left: keep what we show.
+    const RECT& leaf = next.back();
+    const bool covers = ::PtInRect(&leaf, cursorScreenPt_) != FALSE;
+    const bool closeEnough = std::abs(cursorScreenPt_.x - res.point.x) <= kProbeStaleSlackPx &&
+                      std::abs(cursorScreenPt_.y - res.point.y) <= kProbeStaleSlackPx;
+    if (!covers && !closeEnough) {
+        return;
+    }
+    if (!covers) {
+        // Near but outside the leaf: keep only the part of the chain that still holds the cursor.
+        while (next.size() > 1 && !::PtInRect(&next.back(), cursorScreenPt_)) {
+            next.pop_back();
+        }
+    }
+    const bool sameLeaf = next.size() == chain_.size() && ::EqualRect(&next.back(), &chain_.back()) != FALSE;
+    chain_ = std::move(next);
+    if (!sameLeaf) {
+        levelsUp_ = 0;
+    }
+    RefreshHoverFromChain();
 }
 
 void CaptureOverlay::UpdateDragRect(POINT screenPt) {

@@ -24,7 +24,7 @@ When Pellic is idle in the system tray:
    - Snapshot all visible top-level windows in Z-order via `CaptureWindowRects()` using `DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS)` while excluding cloaked (`DWMWA_CLOAKED`), invisible, minimized, empty, and Pellic's own windows.
 3. Show `CaptureOverlay` spanning the full virtual desktop (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW`, borderless) displaying the frozen screenshot so the underlying desktop cannot move or react during selection.
 4. Selection interaction:
-   - Hover (before drag): highlight the topmost window under cursor (bright inside, dimmed outside, accent border, concise `W × H` size pill). Single click captures that window immediately.
+   - Hover (before drag): highlight the smallest UI element under the cursor inside the topmost window (see 3.1.1), or the window itself while no element is known (bright inside, dimmed outside, accent border, concise `W × H` size pill). Single click captures the highlighted rectangle immediately. Mouse wheel up/down steps to the parent / back to the child element.
    - Drag (move >= 4px): free-form rectangular selection with live `W × H` pill and corner magnifier loupe. Release captures the rectangle.
    - `Enter` / `Space`: capture the monitor under the cursor.
    - `Esc` / Right-click: cancel capture cleanly.
@@ -34,6 +34,22 @@ When Pellic is idle in the system tray:
    - Save JPEG (quality 92) to `%USERPROFILE%\Pictures\Pellic\Pellic_YYYYMMDD_HHMMSS.jpg` (collision-safe `_01`, `_02` suffix).
    - Copy cropped image to clipboard as `CF_DIB` (standard 24bpp or 32bpp `BI_RGB` DIB compatible with browsers, Discord, Slack, Office, Paint).
    - Show / refresh `GalleryWindow` docked at the bottom-right work area of the active/primary monitor with auto-hide timer (default 7 seconds, paused while hovering, focused, dragging, or pinned).
+
+#### 3.1.1 Element snapping (`src/core/element_snap.*`, `src/core/element_probe.*`)
+- **Source**: UI Automation. It returns bounding rectangles for single-HWND apps (Chrome, Edge, Electron, WPF) where Win32 child windows do not exist, and has proxies for classic controls. `QueryWin32ChildChain` (`ChildWindowFromPointEx`) is the fallback when UI Automation is unavailable or yields nothing.
+- **Overlay exclusion**: `ElementFromPoint` would return the topmost overlay, so the probe starts at the top-level HWND already chosen from the frozen window list (never a Pellic window) with `ElementFromHandle` and descends level by level (`FindAllBuildCache(TreeScope_Children)` with cached `BoundingRectangle`/`IsOffscreen`, one cross-process call per level). The smallest child that contains the point wins, offscreen/empty ones are skipped; depth <= 40 and a 400 ms budget bound each query; connection/transaction timeouts are 150/300 ms (`IUIAutomation6`).
+- **Threading**: `ElementProbe` owns one worker thread with its own MTA apartment. `Request` is latest-wins; results come back as a private message to the overlay (`WM_APP + 50`) and are discarded when the cursor has left the answer. While a query is pending the overlay shows the innermost known rectangle that still contains the cursor, at worst the window rectangle, so hover never waits on UI Automation. A new query is issued when the cursor moved >= 3 px.
+- **Chain**: `BuildElementChain` (pure) clips each raw rectangle to the previous kept one (so to the window and the virtual screen) and drops empty, < 8 px and parent-equal rectangles. The default highlight is the innermost; `StepLevelsUp` (wheel up = parent, down = child) walks the chain up to the window. UI Automation returns physical pixels, equal to virtual-screen coordinates in this per-monitor-v2 process, including monitors with a negative origin.
+- **Memory**: the worker is created with the overlay and `Stop()` (called from `Finish` and `CleanupResources`) joins it after releasing every UI Automation object and calling `CoUninitialize`, which lets `UIAutomationCore.dll` unload. If a cross-process call hangs, `Stop()` waits at most 300 ms and leaves the detached worker to finish alone. `tests/bench_memory.ps1` lists `UIAutomationCore.dll` as forbidden in the tray after a capture.
+- `CaptureOverlay::SetElementSnapEnabled(false)` turns it off (no settings UI yet). `tests/test_ui_e2e.cpp` `TestElementSnapE2E` needs an input desktop; `PELLIC_FORCE_ELEMENT_TESTS=1` forces it locally.
+
+#### 3.1.1 Element snapping (`src/core/element_snap.*`, `src/core/element_probe.*`)
+- **Source**: UI Automation, because it returns bounding rectangles for single-HWND apps (Chrome, Edge, Electron, WPF) that have no Win32 child windows, and has proxies for classic controls. `QueryWin32ChildChain` (`ChildWindowFromPointEx`) is the fallback when the helper is unavailable, times out or finds nothing. Chromium exposes its browser UI (tab strip, toolbar, address bar, page area) but not the web page's inner elements unless the browser's accessibility is on, so inside a page the highlight stops at the page area.
+- **Process isolation**: `UIAutomationCore.dll` never unloads from a process that has talked to another process (measured: it stays mapped after releasing every object, `CoUninitialize` and `CoFreeUnusedLibrariesEx`), and costs ~14 MB working set. So the tray never calls UI Automation: `ElementProbe` starts `Pellic.exe --element-probe` with the first query (only for a real HWND), exchanging one fixed binary request (`hwnd`, `x`, `y`) and one reply (count + `RECT`s) over anonymous pipes (only the two pipe ends are inherited). Closing the pipe ends the helper; a helper that does not reply within 1.5 s (4 s for the first reply) is terminated and the Win32 chain is used for the rest of the overlay. The helper's environment carries `PELLIC_ELEMENT_PROBE_CHILD=1` so a helper never starts a helper (tests point the probe at `Pellic.exe` with `SetElementProbeHelperExeForTest`).
+- **Overlay exclusion**: `ElementFromPoint` would return the topmost overlay, so the helper starts at the top-level HWND already chosen from the frozen window list (never a Pellic window) with `ElementFromHandle` and walks down (`FindAllBuildCache(TreeScope_Children)` with cached `BoundingRectangle`/`IsOffscreen`, one cross-process call per level). Every child that contains the point is followed (stacked sibling panes are common in Chromium; at most 3 per level, 80 calls, 400 ms in total) and the deepest chain wins. A no-op focus-changed handler tells Chromium a UI Automation client is listening.
+- **Threading**: the tray side is one worker thread (no COM). `Request` is latest-wins; the reply is posted to the overlay (`WM_APP + 50`) and discarded when the cursor has left the answer. Until it arrives the overlay shows the innermost known rectangle that still contains the cursor, at worst the window rectangle, so hover never waits on UI Automation. A new query is sent when the cursor moved >= 3 px.
+- **Chain**: `BuildElementChain` (pure) clips each raw rectangle to the previous kept one (so to the window and the virtual screen) and drops empty, < 8 px and parent-equal rectangles. The default highlight is the innermost; `StepLevelsUp` (wheel up = parent, down = child) walks up to the window. UI Automation reports physical pixels, equal to virtual-screen coordinates in this per-monitor-v2 process, including monitors with a negative origin.
+- `CaptureOverlay::SetElementSnapEnabled(false)` turns it off (no settings UI yet). `TestElementSnapE2E` needs an input desktop (`PELLIC_FORCE_ELEMENT_TESTS=1` forces it locally, never in CI); `tests/bench_memory.ps1` lists `UIAutomationCore.dll` as forbidden in the tray.
 
 ### 3.2 Gallery Window (Bottom-Right Workspace)
 - Frameless modern dark popup (`360 x 500` DIPs, rounded corners via DWM, drop shadow).
@@ -139,6 +155,16 @@ When Pellic is idle in the system tray:
 - `struct WindowSnapRect { HWND hwnd; RECT rect; };`
 - `std::vector<WindowSnapRect> CaptureVisibleWindowRects(HWND excludeOwner = nullptr);`
 - `bool FindWindowAtPoint(const std::vector<WindowSnapRect>& rects, POINT pt, RECT& outRect);`
+
+### `src/core/element_snap.h` / `src/core/element_probe.h`
+- Pure: `BuildElementChain`, `ElementBoundsToRect`, `InnermostLevelContaining`, `StepLevelsUp`, `RectForLevelsUp`.
+- `class ElementProbe { Start(notifyHwnd, msg); Request(hwnd, pt); TakeResult(out); Stop(); }`, `QueryWin32ChildChain`.
+- `FindWindowSnapAtPoint` (in `window_snap.h`) returns the topmost entry including its HWND.
+
+### `src/core/element_snap.h` / `src/core/element_probe.h`
+- Pure: `BuildElementChain`, `ElementBoundsToRect`, `InnermostLevelContaining`, `StepLevelsUp`, `RectForLevelsUp`.
+- `class ElementProbe { Start(notifyHwnd, msg); Request(hwnd, pt); TakeResult(out); Stop(); }`, `RunElementProbeHelper()` (the `--element-probe` process), `QueryWin32ChildChain`.
+- `FindWindowSnapAtPoint` (in `window_snap.h`) returns the topmost entry including its HWND.
 
 ### `src/ui/theme.h`
 - Centralized dark color palette, corner radii, spacing constants, GDI+ color/rect/rounded-rect path helpers.

@@ -1,0 +1,62 @@
+#pragma once
+
+#include <windows.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace pellic {
+
+// Background query of the UI elements under a screen point inside one top-level window.
+//
+// The capture overlay is topmost while the user hovers, so IUIAutomation::ElementFromPoint would
+// return the overlay. The probe instead starts at the known target window (ElementFromHandle) and
+// descends through the children that contain the point; the overlay's own process is never a
+// target. Win32 child windows are the fallback when UI Automation is unavailable or yields nothing.
+//
+// UI Automation runs in a short-lived helper process (`Pellic.exe --element-probe`, spawned with the
+// first request, one binary request/reply per hover query over anonymous pipes) because
+// UIAutomationCore.dll never unloads from a process once it has talked to another process; the
+// resident tray must not keep it (or its memory). A worker thread in the tray owns the helper and
+// keeps one request in flight (latest wins). Stop() closes the pipe, so the helper exits at once;
+// a hung helper is terminated after a timeout and the Win32 child-window chain is used instead.
+struct ElementProbeResult {
+    HWND hwnd = nullptr;
+    POINT point{};
+    std::vector<RECT> rects;  // descendants outer -> inner, raw screen pixels, unclipped
+};
+
+class ElementProbe {
+public:
+    ElementProbe();
+    ~ElementProbe();
+    ElementProbe(const ElementProbe&) = delete;
+    ElementProbe& operator=(const ElementProbe&) = delete;
+
+    // `notify` receives `resultMsg` (no parameters) whenever a result is ready.
+    bool Start(HWND notify, UINT resultMsg);
+    void Request(HWND targetWindow, POINT screenPt);
+    bool TakeResult(ElementProbeResult& out);
+    // Joins the worker (waits a bounded time; a stuck cross-process call is left to finish alone).
+    void Stop();
+    bool IsRunning() const noexcept;
+
+    struct State;
+
+private:
+    std::shared_ptr<State> state_;
+};
+
+inline constexpr wchar_t kElementProbeSwitch[] = L"--element-probe";
+
+// Entry point of the helper process (`Pellic.exe --element-probe`): serves requests on stdin/stdout.
+int RunElementProbeHelper();
+
+// Tests run from another executable; they point the probe at the built Pellic.exe.
+void SetElementProbeHelperExeForTest(const std::wstring& exePath);
+
+// Win32-only chain (ChildWindowFromPointEx descent); also used as the fallback inside the worker.
+std::vector<RECT> QueryWin32ChildChain(HWND targetWindow, POINT screenPt);
+
+}  // namespace pellic

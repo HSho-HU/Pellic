@@ -13,6 +13,8 @@
 
 #include "ci_env.h"
 #include "core/bar_placement.h"
+#include "core/element_probe.h"
+#include "core/element_snap.h"
 #include "core/gdiplus_scope.h"
 #include "core/hotkeys.h"
 #include "core/image_buffer.h"
@@ -1947,6 +1949,100 @@ void TestPackagedMode() {
     ASSERT_TRUE(manifest.find(L"Name=\"7D811E17.Pellic\"") != std::wstring::npos);
 }
 
+void TestElementSnapLogic() {
+    std::printf("Running TestElementSnapLogic...\n");
+    const RECT virt{0, 0, 1920, 1080};
+    const RECT win{100, 100, 900, 700};
+
+    // Nested rectangles stay; a rectangle equal to its parent, an empty one and tiny ones are dropped.
+    {
+        const std::vector<RECT> raw = {
+            {100, 100, 900, 700},   // same as the window -> dropped
+            {100, 100, 900, 140},   // title/tab strip
+            {100, 100, 900, 140},   // duplicate of the parent -> dropped
+            {110, 105, 300, 135},   // tab
+            {120, 110, 124, 130},   // 4 px wide -> dropped
+            {200, 200, 200, 300},   // empty -> dropped (and not inside the tab anyway)
+        };
+        const auto chain = pellic::BuildElementChain(win, raw, virt);
+        ASSERT_EQ(chain.size(), size_t{3});
+        ASSERT_TRUE(::EqualRect(&chain[0], &win) != FALSE);
+        const RECT strip{100, 100, 900, 140};
+        const RECT tab{110, 105, 300, 135};
+        ASSERT_TRUE(::EqualRect(&chain[1], &strip) != FALSE);
+        ASSERT_TRUE(::EqualRect(&chain[2], &tab) != FALSE);
+    }
+
+    // Elements reaching outside the window are clipped to it, and to the virtual screen.
+    {
+        const std::vector<RECT> raw = {{50, 150, 1500, 400}};
+        const auto chain = pellic::BuildElementChain(win, raw, virt);
+        ASSERT_EQ(chain.size(), size_t{2});
+        const RECT expected{100, 150, 900, 400};
+        ASSERT_TRUE(::EqualRect(&chain[1], &expected) != FALSE);
+
+        const RECT hang{1800, 900, 2100, 1300};  // window partly off the right/bottom edge
+        const auto c2 = pellic::BuildElementChain(hang, {{1850, 950, 2500, 1200}}, virt);
+        ASSERT_EQ(c2.size(), size_t{2});
+        const RECT w2{1800, 900, 1920, 1080};
+        const RECT e2{1850, 950, 1920, 1080};
+        ASSERT_TRUE(::EqualRect(&c2[0], &w2) != FALSE);
+        ASSERT_TRUE(::EqualRect(&c2[1], &e2) != FALSE);
+    }
+
+    // A window entirely outside the virtual screen gives no chain.
+    ASSERT_TRUE(pellic::BuildElementChain(RECT{3000, 0, 3200, 200}, {}, virt).empty());
+
+    // Multi-monitor with a negative origin (monitor left of and above the primary).
+    {
+        const RECT v{-1920, -300, 1920, 1080};
+        const RECT w{-1800, -200, -200, 500};
+        const auto chain = pellic::BuildElementChain(w, {{-1900, 0, -100, 300}, {-1000, 50, -800, 120}}, v);
+        ASSERT_EQ(chain.size(), size_t{3});
+        const RECT e1{-1800, 0, -200, 300};  // clipped to the window
+        ASSERT_TRUE(::EqualRect(&chain[1], &e1) != FALSE);
+        const RECT e2{-1000, 50, -800, 120};
+        ASSERT_TRUE(::EqualRect(&chain[2], &e2) != FALSE);
+        ASSERT_EQ(pellic::InnermostLevelContaining(chain, POINT{-900, 80}), 2);
+        ASSERT_EQ(pellic::InnermostLevelContaining(chain, POINT{-1500, 400}), 0);
+        ASSERT_EQ(pellic::InnermostLevelContaining(chain, POINT{500, 500}), -1);
+    }
+
+    // UI Automation bounds (physical pixels, double precision) -> RECT.
+    {
+        RECT r{};
+        ASSERT_TRUE(pellic::ElementBoundsToRect(10.4, 20.6, 100.2, 50.0, r));
+        ASSERT_EQ(r.left, 10L);
+        ASSERT_EQ(r.top, 20L);
+        ASSERT_EQ(r.right, 111L);
+        ASSERT_EQ(r.bottom, 71L);
+        ASSERT_TRUE(!pellic::ElementBoundsToRect(0, 0, 0, 10, r));
+        ASSERT_TRUE(!pellic::ElementBoundsToRect(0, 0, 10, -3, r));
+        ASSERT_TRUE(pellic::ElementBoundsToRect(-1920.0, -50.0, 400.0, 300.0, r));
+        ASSERT_EQ(r.left, -1920L);
+        ASSERT_TRUE(!pellic::ElementBoundsToRect(0, 0, 1e300, 10, r));
+    }
+
+    // Wheel stepping: 0 = smallest, clamped at the window and at the smallest element.
+    {
+        const std::vector<RECT> chain = {{0, 0, 100, 100}, {10, 10, 90, 90}, {20, 20, 60, 60}};
+        ASSERT_EQ(pellic::StepLevelsUp(0, 3, 1), 1);
+        ASSERT_EQ(pellic::StepLevelsUp(1, 3, 1), 2);
+        ASSERT_EQ(pellic::StepLevelsUp(2, 3, 1), 2);
+        ASSERT_EQ(pellic::StepLevelsUp(0, 3, -1), 0);
+        ASSERT_EQ(pellic::StepLevelsUp(5, 0, 1), 0);
+        { const RECT got = pellic::RectForLevelsUp(chain, 0); ASSERT_TRUE(::EqualRect(&chain[2], &got) != FALSE); }
+        { const RECT got = pellic::RectForLevelsUp(chain, 1); ASSERT_TRUE(::EqualRect(&chain[1], &got) != FALSE); }
+        { const RECT got = pellic::RectForLevelsUp(chain, 2); ASSERT_TRUE(::EqualRect(&chain[0], &got) != FALSE); }
+        { const RECT got = pellic::RectForLevelsUp(chain, 99); ASSERT_TRUE(::EqualRect(&chain[0], &got) != FALSE); }
+        const RECT none = pellic::RectForLevelsUp({}, 0);
+        ASSERT_TRUE(none.right == 0 && none.bottom == 0);
+    }
+
+    // The Win32 child fallback tolerates a bad window handle.
+    ASSERT_TRUE(pellic::QueryWin32ChildChain(nullptr, POINT{0, 0}).empty());
+}
+
 int main() {
     TestWinUtilsAndTheme();
     TestGdiplusScopeAndMemoryTrim();
@@ -1970,6 +2066,7 @@ int main() {
     TestControlBarPlacement();
     TestRecordOptionsAndArgs();
     TestVideoStorage();
+    TestElementSnapLogic();
 
     std::printf("\nSummary: %d checks, %d failed\n", g_totalChecks, g_failedChecks);
     return (g_failedChecks == 0) ? 0 : 1;
