@@ -1650,7 +1650,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     chain_ = WithDisplayLevel(
                         std::vector<RECT>{clamped}, GetMonitorRectAtPoint(screenPt), virtualRect_);
                     chainHasDisplay_ = chain_.size() > 1;
-                    levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_);
+                    levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx());
                     defaultLevelsUp_ = levelsUp_;
                     probeRequested_ = false;
                 } else {
@@ -1660,11 +1660,11 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     if (chain_.size() > 1) {
                         // Until the new answer arrives keep the known chain; if the rectangle
                         // the wheel settled on no longer holds the cursor, fall back to the
-                        // default for this point (innermost kept region containing it, else
+                        // default for this point (innermost large region containing it, else
                         // the window; never the display).
                         const RECT selected = RectForLevelsUp(chain_, levelsUp_);
                         if (!::PtInRect(&selected, screenPt)) {
-                            levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_);
+                            levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx());
                         }
                     }
                 }
@@ -1690,7 +1690,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                 chain_ = WithDisplayLevel(
                     std::vector<RECT>{clamped}, GetMonitorRectAtPoint(screenPt), virtualRect_);
                 chainHasDisplay_ = chain_.size() > 1;
-                levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_);
+                levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx());
                 defaultLevelsUp_ = levelsUp_;
             } else {
                 // Same window: keep the wheel level while its rectangle still holds the
@@ -1698,7 +1698,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                 RebuildChainDisplayLevel(screenPt);
                 const RECT selected = RectForLevelsUp(chain_, levelsUp_);
                 if (!::PtInRect(&selected, screenPt)) {
-                    levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_);
+                    levelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx());
                 }
             }
             RefreshHoverFromChain();
@@ -1717,6 +1717,14 @@ void CaptureOverlay::RefreshHoverFromChain() {
     if (RectWidth(rc) >= kMinSelectionSizePx && RectHeight(rc) >= kMinSelectionSizePx) {
         hoverRect_ = rc;
     }
+}
+
+int CaptureOverlay::ChainMinSizePx() const noexcept {
+    if (chain_.empty()) {
+        return kMinElementSizeDip;
+    }
+    const size_t windowIdx = (chainHasDisplay_ && chain_.size() > 1) ? size_t{1} : size_t{0};
+    return MinElementSizePx(MonitorDpiAt(chain_[windowIdx]));
 }
 
 void CaptureOverlay::ApplyElementResult() {
@@ -1746,9 +1754,10 @@ void CaptureOverlay::ApplyElementResult() {
     if (!covers && !closeEnough) {
         return;
     }
-    // Default = innermost kept region containing the cursor (over the page: the content area;
-    // over the tabs/toolbar: the whole window). The display level is never the default.
-    const int newDefault = DefaultLevelsUp(next, cursorScreenPt_, nextHasDisplay);
+    // Default = innermost large region containing the cursor (over the page: the content area;
+    // over the tabs/toolbar or a small region only: the whole window). Small levels below the
+    // large ones are wheel-down only. The display level is never the default.
+    const int newDefault = DefaultLevelsUp(next, cursorScreenPt_, nextHasDisplay, minSize);
     bool sameChain = next.size() == chain_.size() && nextHasDisplay == chainHasDisplay_;
     for (size_t i = 0; sameChain && i < next.size(); ++i) {
         sameChain = ::EqualRect(&next[i], &chain_[i]) != FALSE;
@@ -1789,7 +1798,7 @@ void CaptureOverlay::RebuildChainDisplayLevel(POINT screenPt) {
         }
         levelsUp_ = found >= 0
                         ? static_cast<int>(chain_.size()) - 1 - found
-                        : DefaultLevelsUp(chain_, screenPt, chainHasDisplay_);
+                        : DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, ChainMinSizePx());
     }
     levelsUp_ = std::clamp(levelsUp_, 0, static_cast<int>(chain_.size()) - 1);
 }

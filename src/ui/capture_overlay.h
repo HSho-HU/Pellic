@@ -65,6 +65,8 @@ private:
     // Replaces the chain's display level with the monitor rect at screenPt (the cursor can
     // cross to another display over a spanning window), keeping the wheel-selected rectangle.
     void RebuildChainDisplayLevel(POINT screenPt);
+    // Minimum element size (physical px) for the chain's window monitor, for DefaultLevelsUp.
+    int ChainMinSizePx() const noexcept;
     void UpdateDragRect(POINT screenPt);
     RECT ClampToVirtualRect(const RECT& rc) const noexcept;
     RECT GetMonitorRectAtPoint(POINT screenPt) const noexcept;
