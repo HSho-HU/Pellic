@@ -372,4 +372,138 @@ void UpdateStickyTargetAfterWheel(const std::vector<RECT>& chain, POINT pt, bool
     target = StickyTargetForRect(RectForLevelsUp(chain, clamped));
 }
 
+int SnapshotAnchorIndex(const std::vector<ElementRect>& rawInnerRects) {
+    const int last = static_cast<int>(rawInnerRects.size()) - 1;
+    if (last < 0) {
+        return -1;
+    }
+    const auto sameRect = [](const RECT& a, const RECT& b) noexcept {
+        return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+    };
+    int innermostRegion = -1;
+    for (int i = 0; i <= last; ++i) {
+        if (IsRegionElementKind(rawInnerRects[static_cast<size_t>(i)].kind)) {
+            innermostRegion = i;
+        }
+    }
+    if (innermostRegion < 0) {
+        return -1;  // no region below the window: the window is the anchor
+    }
+    if (innermostRegion == last) {
+        // The chain ends at the region itself: anchor at the parent, skipping any
+        // duplicate-rectangle levels (the tray builder drops those too).
+        for (int j = last - 1; j >= 0; --j) {
+            if (!sameRect(rawInnerRects[static_cast<size_t>(j)].rect,
+                          rawInnerRects[static_cast<size_t>(last)].rect)) {
+                return j;
+            }
+        }
+        return -1;
+    }
+    if (!sameRect(rawInnerRects[static_cast<size_t>(innermostRegion)].rect,
+                  rawInnerRects[static_cast<size_t>(last)].rect)) {
+        return innermostRegion;
+    }
+    // The innermost region duplicates the leaf rectangle (MSAA window+client level pairs
+    // for one HWND): its subtree is just the leaf, so anchor at the next region up whose
+    // rectangle actually contains the leaf, or the window when there is none.
+    for (int j = innermostRegion - 1; j >= 0; --j) {
+        const ElementRect& cand = rawInnerRects[static_cast<size_t>(j)];
+        if (IsRegionElementKind(cand.kind) &&
+            !sameRect(cand.rect, rawInnerRects[static_cast<size_t>(last)].rect)) {
+            return j;
+        }
+    }
+    return -1;
+}
+
+namespace {
+
+// Structural validity shared by the snapshot lookups: a bounded preorder tree rooted at a
+// parentless anchor entry. Per-entry rectangle/kind sanity is checked where entries are used.
+bool SnapshotShapeValid(const ElementSnapshot& snapshot) noexcept {
+    const std::vector<SnapshotEntry>& e = snapshot.entries;
+    if (e.empty() || e.size() > kMaxSnapshotEntries || e[0].parent != -1) {
+        return false;
+    }
+    for (size_t i = 1; i < e.size(); ++i) {
+        if (e[i].parent < 0 || e[i].parent >= static_cast<int>(i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SnapshotEntryUsable(const SnapshotEntry& entry) noexcept {
+    return !IsEmpty(entry.rect) && IsSnapElementKind(entry.kind);
+}
+
+// Ancestors below the anchor for entry `idx`, counting parent links (parent indices are
+// validated earlier than the child, so the walk always ends at the anchor).
+int SnapshotDepthBelowAnchor(const std::vector<SnapshotEntry>& entries, int idx) noexcept {
+    int depth = 0;
+    for (int cur = idx; cur > 0; cur = entries[static_cast<size_t>(cur)].parent) {
+        ++depth;
+        if (depth > static_cast<int>(entries.size())) {
+            return -1;  // unreachable with validated parents; never loop forever
+        }
+    }
+    return depth;
+}
+
+bool SnapshotPathUsable(const std::vector<SnapshotEntry>& entries, int idx) noexcept {
+    for (int cur = idx; cur > 0; cur = entries[static_cast<size_t>(cur)].parent) {
+        if (!SnapshotEntryUsable(entries[static_cast<size_t>(cur)])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+int FindSnapshotEntryAt(const ElementSnapshot& snapshot, POINT pt) {
+    if (!SnapshotShapeValid(snapshot)) {
+        return -1;
+    }
+    const std::vector<SnapshotEntry>& entries = snapshot.entries;
+    int bestIdx = -1;
+    int bestDepth = -1;
+    long long bestArea = 0;
+    for (int i = 1; i < static_cast<int>(entries.size()); ++i) {
+        const SnapshotEntry& entry = entries[static_cast<size_t>(i)];
+        if (!SnapshotEntryUsable(entry) || ::PtInRect(&entry.rect, pt) == FALSE) {
+            continue;
+        }
+        const int depth = SnapshotDepthBelowAnchor(entries, i);
+        if (depth < 0 || !SnapshotPathUsable(entries, i)) {
+            continue;
+        }
+        const long long area = static_cast<long long>(RectWidthPx(entry.rect)) * RectHeightPx(entry.rect);
+        if (bestIdx < 0 || depth > bestDepth || (depth == bestDepth && area <= bestArea)) {
+            bestIdx = i;
+            bestDepth = depth;
+            bestArea = area;
+        }
+    }
+    return bestIdx;
+}
+
+ElementChain BuildElementChainFromSnapshot(const RECT& window, const ElementSnapshot& snapshot,
+                                           POINT pt, const RECT& virtualRect, int minSizePx) {
+    const int best = FindSnapshotEntryAt(snapshot, pt);
+    if (best < 0) {
+        return {};
+    }
+    std::vector<ElementRect> raw = snapshot.anchorPath;
+    std::vector<ElementRect> ancestry;
+    for (int cur = best; cur > 0; cur = snapshot.entries[static_cast<size_t>(cur)].parent) {
+        const SnapshotEntry& entry = snapshot.entries[static_cast<size_t>(cur)];
+        ancestry.push_back(ElementRect{entry.rect, entry.kind});
+    }
+    std::reverse(ancestry.begin(), ancestry.end());
+    raw.insert(raw.end(), ancestry.begin(), ancestry.end());
+    return BuildElementChainLevels(window, raw, virtualRect, minSizePx);
+}
+
 }  // namespace pellic

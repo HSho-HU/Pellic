@@ -2616,6 +2616,117 @@ void TestElementSnapLogic() {
         ASSERT_TRUE(!pellic::StickyTargetForRect(RECT{}).active);
     }
 
+    // Snapshot anchor: innermost region, its parent when the chain ends at the region,
+    // or the window (-1) when there is no region below it.
+    {
+        using EK = pellic::ElementKind;
+        const std::vector<pellic::ElementRect> none;
+        ASSERT_EQ(pellic::SnapshotAnchorIndex(none), -1);
+        const std::vector<pellic::ElementRect> justButton{{{0, 0, 80, 40}, EK::Button}};
+        ASSERT_EQ(pellic::SnapshotAnchorIndex(justButton), -1);
+        const std::vector<pellic::ElementRect> justRegion{{{0, 0, 300, 200}, EK::Pane}};
+        ASSERT_EQ(pellic::SnapshotAnchorIndex(justRegion), -1);
+        const std::vector<pellic::ElementRect> regionLeaf{{{0, 0, 900, 700}, EK::Document}, {{10, 10, 400, 400}, EK::Pane}};
+        ASSERT_EQ(pellic::SnapshotAnchorIndex(regionLeaf), 0);  // ends at the region: anchor at its parent
+        const std::vector<pellic::ElementRect> buttonLeaf{{{0, 0, 900, 700}, EK::Document}, {{10, 10, 400, 400}, EK::Pane}, {{20, 20, 100, 60}, EK::Button}};
+        ASSERT_EQ(pellic::SnapshotAnchorIndex(buttonLeaf), 1);  // control leaf: anchor is its region
+        const std::vector<pellic::ElementRect> listShape{{{0, 0, 900, 700}, EK::List}, {{10, 10, 800, 40}, EK::ListItem}, {{12, 12, 200, 38}, EK::Text}};
+        ASSERT_EQ(pellic::SnapshotAnchorIndex(listShape), 0);
+        // MSAA duplicate pair: the button's client level is a Pane with the button's own
+        // rectangle; the anchor must climb to the containing pane, not the duplicate.
+        const std::vector<pellic::ElementRect> dupPair{
+            {{0, 0, 900, 700}, EK::Window}, {{10, 10, 500, 500}, EK::Pane},
+            {{20, 20, 120, 60}, EK::Pane}, {{20, 20, 120, 60}, EK::Button}};
+        ASSERT_EQ(pellic::SnapshotAnchorIndex(dupPair), 1);
+        // Duplicate pair under only the window level: the anchor climbs to it.
+        const std::vector<pellic::ElementRect> dupWindow{
+            {{0, 0, 900, 700}, EK::Window}, {{20, 20, 120, 60}, EK::Pane}, {{20, 20, 120, 60}, EK::Button}};
+        ASSERT_EQ(pellic::SnapshotAnchorIndex(dupWindow), 0);
+    }
+
+    // Snapshot hit-testing and chain building: siblings inside the anchor resolve locally,
+    // the deepest entry wins, and a sticky size picks the same-sized sibling with no probe.
+    {
+        using EK = pellic::ElementKind;
+        using SR = pellic::SnapshotEntry;
+        const RECT pane{110, 190, 500, 600};       // anchor (large region)
+        const RECT btnA{130, 210, 210, 240};       // 80x30 sibling A
+        const RECT btnB{300, 210, 380, 240};       // 80x30 sibling B
+        const RECT textB{310, 218, 370, 232};      // text inside B
+        const RECT wide{120, 300, 490, 340};       // shallower, larger entry also containing its points
+        pellic::ElementSnapshot snap;
+        snap.anchorPath = {{{100, 181, 900, 700}, EK::Document}, {pane, EK::Pane}};
+        snap.entries = {
+            {pane, EK::Pane, -1},
+            {btnA, EK::Button, 0},
+            {btnB, EK::Button, 0},
+            {textB, EK::Text, 2},
+            {wide, EK::Pane, 0},
+            {RECT{125, 305, 215, 335}, EK::Button, 4},  // 90x30 button inside the wide entry
+        };
+        const POINT onA{170, 225};
+        const POINT onB{340, 225};     // inside textB too
+        const POINT onBOnly{305, 215}; // inside btnB only
+        const POINT onGap{250, 400};   // inside the anchor, on no child
+        const POINT onWideBtn{170, 320};
+        const POINT outside{50, 50};
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, onA), 1);
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, onB), 3);      // deepest wins over btnB
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, onBOnly), 2);
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, onWideBtn), 5); // deeper beats the wide entry
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, onGap), -1);
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(snap, outside), -1);
+
+        // Chain for B: window -> document -> pane -> button B -> text (builder rules apply).
+        const auto chainB = pellic::BuildElementChainFromSnapshot(win, snap, onB, virt, 120);
+        ASSERT_EQ(chainB.size(), size_t{5});
+        ASSERT_TRUE(chainB[1].kind == EK::Document && chainB[1].mayBeDefault);
+        ASSERT_TRUE(chainB[2].kind == EK::Pane && chainB[2].mayBeDefault);
+        ASSERT_TRUE(chainB[3].kind == EK::Button && !chainB[3].mayBeDefault);
+        ASSERT_TRUE(::EqualRect(&chainB[3].rect, &btnB) != FALSE);
+        ASSERT_TRUE(chainB[4].kind == EK::Text && ::EqualRect(&chainB[4].rect, &textB) != FALSE);
+        // Default over B is still the pane (controls are wheel-down only)...
+        ASSERT_EQ(pellic::DefaultLevelsUp(chainB, onB), 2);
+        // ...but a sticky target sized like sibling A snaps straight onto B (and its text
+        // level is not closer), exactly the cached-chain resolution the overlay applies.
+        const pellic::StickySizeTarget sizeA = pellic::StickyTargetForRect(btnA);
+        ASSERT_EQ(pellic::ClosestLevelsUpToSize(chainB, onB, sizeA.width, sizeA.height), 1);
+        { const RECT got = pellic::RectForLevelsUp(chainB, pellic::ClosestLevelsUpToSize(chainB, onB, sizeA.width, sizeA.height)); ASSERT_TRUE(::EqualRect(&got, &btnB) != FALSE); }
+        ASSERT_EQ(pellic::ResolveLevelsUp(chainB, onB, false, 120, sizeA), 1);
+        // No entry below the anchor at the gap/outside points: no provisional chain.
+        ASSERT_TRUE(pellic::BuildElementChainFromSnapshot(win, snap, onGap, virt, 120).empty());
+        ASSERT_TRUE(pellic::BuildElementChainFromSnapshot(win, snap, outside, virt, 120).empty());
+
+        // Window anchor (empty anchor path): children hang directly below the window level.
+        pellic::ElementSnapshot winSnap;
+        winSnap.entries = {{win, EK::Window, -1}, {btnA, EK::Button, 0}, {btnB, EK::Button, 0}};
+        const auto winChain = pellic::BuildElementChainFromSnapshot(win, winSnap, onBOnly, virt, 120);
+        ASSERT_EQ(winChain.size(), size_t{2});
+        ASSERT_TRUE(winChain[0].kind == EK::Window && ::EqualRect(&winChain[1].rect, &btnB) != FALSE);
+
+        // Malformed snapshots never resolve: empty, non-parentless anchor, a parent that
+        // is not earlier than its child, and an unknown-kind entry on the winning path.
+        pellic::ElementSnapshot empty;
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(empty, onA), -1);
+        pellic::ElementSnapshot badAnchor = snap;
+        badAnchor.entries[0].parent = 0;
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(badAnchor, onA), -1);
+        pellic::ElementSnapshot badParent = snap;
+        badParent.entries[2].parent = 2;
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(badParent, onA), -1);
+        pellic::ElementSnapshot badKind = snap;
+        badKind.entries[1].kind = EK::Unknown;
+        ASSERT_EQ(pellic::FindSnapshotEntryAt(badKind, onA), -1);
+        ASSERT_TRUE(pellic::BuildElementChainFromSnapshot(win, badKind, onA, virt, 120).empty());
+
+        // A sibling within the near-duplicate band of the anchor is dropped by the builder,
+        // leaving the anchor chain (window -> document -> pane) rather than a sliver level.
+        pellic::ElementSnapshot dupSnap = snap;
+        dupSnap.entries[1] = SR{RECT{112, 192, 498, 598}, EK::Button, 0};
+        const auto dupChain = pellic::BuildElementChainFromSnapshot(win, dupSnap, POINT{200, 250}, virt, 120);
+        ASSERT_EQ(dupChain.size(), size_t{3});
+    }
+
     // The Win32 child fallback tolerates a bad window handle.
     ASSERT_TRUE(pellic::QueryWin32ChildChain(nullptr, POINT{0, 0}).empty());
 }

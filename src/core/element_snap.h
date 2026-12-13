@@ -279,4 +279,42 @@ void UpdateStickyTargetAfterWheel(const ElementChain& chain, POINT pt, bool hasD
 void UpdateStickyTargetAfterWheel(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel,
                                   int minSizePx, int newLevelsUp, StickySizeTarget& target);
 
+// Snapshot of one anchor subtree, carried with a probe answer so the overlay can resolve
+// moves between sibling controls locally while the next real probe answer is in flight.
+// The anchor is the innermost region level of the answer's raw chain whose rectangle
+// differs from the leaf's (MSAA window+client duplicate pairs share one rectangle), or
+// that region's parent when the chain ends at the region itself (so the region's siblings
+// are included), or the window when no such region exists. Entries form a tree in preorder:
+// entries[0] is the anchor (parent -1) and every other entry's parent is an earlier index.
+// Rectangles are raw screen pixels. A snapshot lives only while the overlay is open.
+inline constexpr size_t kMaxSnapshotEntries = 384;
+
+struct SnapshotEntry {
+    RECT rect{};
+    ElementKind kind = ElementKind::Unknown;
+    int parent = -1;
+};
+
+struct ElementSnapshot {
+    // Raw answer chain outer -> anchor (empty when the anchor is the window itself).
+    std::vector<ElementRect> anchorPath;
+    std::vector<SnapshotEntry> entries;
+};
+
+// Index into a raw inner chain of the snapshot anchor level, or -1 for the window anchor.
+int SnapshotAnchorIndex(const std::vector<ElementRect>& rawInnerRects);
+
+// Deepest entry below the anchor whose rectangle contains pt, or -1 when none does (or the
+// snapshot is malformed: wrong entry count, anchor not parentless, a parent index that is
+// not earlier than its child, or an empty/unknown-kind entry on the winning path). Depth
+// (ancestors below the anchor) wins first, then the smaller rectangle, then the later entry.
+int FindSnapshotEntryAt(const ElementSnapshot& snapshot, POINT pt);
+
+// Window chain (no display level) for pt from a snapshot: the anchor path plus the winning
+// entry's ancestry below the anchor, run through BuildElementChainLevels like a probe answer.
+// Empty when no entry below the anchor contains pt or the snapshot is malformed.
+ElementChain BuildElementChainFromSnapshot(const RECT& window, const ElementSnapshot& snapshot,
+                                           POINT pt, const RECT& virtualRect,
+                                           int minSizePx = kMinElementSizeDip);
+
 }  // namespace pellic
