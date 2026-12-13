@@ -146,3 +146,18 @@ begin
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('autostart') then
     SetLaunchAtStartupSetting;
 end;
+
+{ The app's own settings window can also create the Run value, so remove it on uninstall whenever
+  it points at this installation, not only when the installer task created it. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  RunKey, Value: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RunKey := 'Software\Microsoft\Windows\CurrentVersion\Run';
+    if RegQueryStringValue(HKCU, RunKey, '{#RunValueName}', Value) and
+       (Pos(Lowercase(ExpandConstant('{app}')), Lowercase(Value)) > 0) then
+      RegDeleteValue(HKCU, RunKey, '{#RunValueName}');
+  end;
+end;

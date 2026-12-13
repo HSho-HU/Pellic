@@ -85,11 +85,7 @@ The uninstaller never deletes captures or settings.
 
 ### Portable mode
 
-If a file named `portable` (no extension) exists next to `Pellic.exe`, Pellic keeps its settings and thumbnail cache in a `data` folder beside the executable. The portable zip ships with this file. Delete it to switch back to the standard profile. Captures still go to `Pictures\Pellic`, and the one-time migration below is skipped. "Start with Windows" still works and points at the current location of the executable.
-
-### Migrating from the previous name
-
-Pellic was previously named ScreenX. On first launch of a standard install it moves `Pictures\ScreenX` to `Pictures\Pellic` (a same-volume rename; an existing `Pictures\Pellic` wins and nothing is deleted), copies `%LOCALAPPDATA%\ScreenX\settings.ini` if no new settings exist, and re-registers autostart under the new name. The old folders are left in place.
+If a file named `portable` (no extension) exists next to `Pellic.exe`, Pellic keeps its settings and thumbnail cache in a `data` folder beside the executable. The portable zip ships with this file. Delete it to switch back to the standard profile. Captures still go to `Pictures\Pellic`. "Start with Windows" still works and points at the current location of the executable.
 
 ## Build from source
 
@@ -119,5 +115,4 @@ Pellic は Windows 向けの軽量なスクリーンショットツールです�
 
 - ダウンロード: [Releases](../../releases) からインストーラー（管理者権限不要）またはポータブル版 zip を入手します。
 - ポータブル版: `Pellic.exe` と同じフォルダに拡張子なしの `portable` ファイルがあると、設定とサムネイルキャッシュを同じ場所の `data` フォルダに保存します。キャプチャは常に `Pictures\Pellic` です。
-- 旧名 ScreenX のデータ（`Pictures\ScreenX`、設定、自動起動）は、標準インストールの初回起動時に自動で引き継がれます。
 - ビルド方法・ショートカット・データの保存先は上の英語セクションを参照してください。
