@@ -18,7 +18,7 @@ When Pellic is idle in the system tray:
 ## 3. Core Flows
 
 ### 3.1 Capture Flow (`PrintScreen`)
-1. `WH_KEYBOARD_LL` intercepts un-modified `VK_SNAPSHOT` key-down (consumes the key so Windows Snipping Tool does not steal it) and posts `WM_APP_START_CAPTURE` to the coordinator window.
+1. `WH_KEYBOARD_LL` intercepts un-modified `VK_SNAPSHOT` key-down (consumes the key so the built-in Windows capture does not take it) and posts `WM_APP_START_CAPTURE` to the coordinator window.
 2. Immediately on capture start (before showing any overlay):
    - Snapshot the entire virtual desktop (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`, `SM_CXVIRTUALSCREEN`, `SM_CYVIRTUALSCREEN`) into an `ImageBuffer` (32bpp top-down BGRA DIB) using `BitBlt(..., SRCCOPY | CAPTUREBLT)`.
    - Snapshot all visible top-level windows in Z-order via `CaptureWindowRects()` using `DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS)` while excluding cloaked (`DWMWA_CLOAKED`), invisible, minimized, empty, and Pellic's own windows.
