@@ -9,7 +9,7 @@
 The version is read from `project(Pellic VERSION x.y.z)` in CMakeLists.txt and becomes x.y.z.0
 (the Store reserves the fourth part; PELLIC_BUILD_NUMBER is ignored). The layout is staged in
 <BuildDir>\msix\layout: Pellic.exe, AppxManifest.xml (from packaging\msix\AppxManifest.xml.in) and
-packaging\msix\Assets. makeappx.exe (Windows SDK) validates the manifest while packing, and the
+packaging\msix\Assets, indexed into resources.pri by makepri.exe. makeappx.exe (Windows SDK) validates the manifest while packing, and the
 package is unpacked again to compare its file list with the layout. Nothing is installed or signed.
 #>
 [CmdletBinding()]
@@ -73,6 +73,8 @@ if (-not $makeappx) {
     }
 }
 if (-not $makeappx) { throw 'makeappx.exe not found (install the Windows 10/11 SDK)' }
+$makepri = Join-Path (Split-Path -Parent $makeappx) 'makepri.exe'
+if (-not (Test-Path -LiteralPath $makepri)) { throw "makepri.exe not found next to $makeappx" }
 
 # --- Layout -------------------------------------------------------------------------------------
 $layout = Join-Path $buildDirFull 'msix\layout'
@@ -90,6 +92,15 @@ $template = Get-Content -LiteralPath (Join-Path $root 'packaging\msix\AppxManife
 $manifest = $template.Replace('@PELLIC_MSIX_VERSION@', $msixVersion)
 if ($manifest -match '@[A-Z_]+@') { throw "Unreplaced placeholder in manifest: $($Matches[0])" }
 [IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'), $manifest, (New-Object Text.UTF8Encoding($false)))
+
+# --- resources.pri: lets Windows pick the scale-/targetsize-qualified logos listed in the manifest
+$priConfig = Join-Path $buildDirFull 'msix\priconfig.xml'
+$priFile = Join-Path $layout 'resources.pri'
+if (Test-Path -LiteralPath $priConfig) { Remove-Item -LiteralPath $priConfig }
+& $makepri createconfig /cf $priConfig /dq ja-JP /o
+if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed with exit code $LASTEXITCODE" }
+& $makepri new /pr $layout /cf $priConfig /mn (Join-Path $layout 'AppxManifest.xml') /of $priFile /o
+if ($LASTEXITCODE -ne 0) { throw "makepri new failed with exit code $LASTEXITCODE" }
 
 # --- Pack and validate --------------------------------------------------------------------------
 New-Item -ItemType Directory -Force -Path $outDirFull | Out-Null
