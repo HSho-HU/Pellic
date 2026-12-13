@@ -83,6 +83,44 @@ target_link_libraries(pellic_core
         advapi32
 )
 
+# Screen recorder (runs only in the short-lived `--record-session` / `--video-thumb` child
+# processes). Media Foundation and Direct3D/DXGI are delay-loaded so the resident tray process
+# never maps them.
+add_library(pellic_recorder STATIC
+    src/recorder/audio_capture.cpp
+    src/recorder/desktop_capture.cpp
+    src/recorder/encoder_enum.cpp
+    src/recorder/gif_writer.cpp
+    src/recorder/media_probe.cpp
+    src/recorder/mf_writer.cpp
+    src/recorder/recorder_engine.cpp
+    src/recorder/session_ui.cpp
+)
+
+target_link_libraries(pellic_recorder
+    PUBLIC
+        pellic_core
+        mfplat
+        mf
+        mfreadwrite
+        mfuuid
+        d3d11
+        dxgi
+        delayimp
+        ksuser
+)
+
+if(MSVC)
+    target_link_options(pellic_recorder
+        INTERFACE
+            /DELAYLOAD:mfplat.dll
+            /DELAYLOAD:mf.dll
+            /DELAYLOAD:mfreadwrite.dll
+            /DELAYLOAD:d3d11.dll
+            /DELAYLOAD:dxgi.dll
+    )
+endif()
+
 add_executable(Pellic WIN32
     src/app.cpp
     src/main.cpp
@@ -97,6 +135,7 @@ target_include_directories(Pellic
 target_link_libraries(Pellic
     PRIVATE
         pellic_core
+        pellic_recorder
 )
 
 if(MSVC)

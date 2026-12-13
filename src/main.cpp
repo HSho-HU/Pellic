@@ -9,6 +9,8 @@
 #include <string_view>
 
 #include "app.h"
+#include "core/record_args.h"
+#include "recorder/session_ui.h"
 
 namespace {
 
@@ -113,6 +115,26 @@ int WINAPI wWinMain(
     icc.dwSize = sizeof(icc);
     icc.dwICC = ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES;
     ::InitCommonControlsEx(&icc);
+
+    // Helper processes (screen recorder session, video poster extraction) never start the tray
+    // application, so they do not take the single-instance lock.
+    {
+        int argc = 0;
+        std::unique_ptr<wchar_t*, LocalFreeDeleter> argv(::CommandLineToArgvW(::GetCommandLineW(), &argc));
+        for (int i = 1; argv && i < argc; ++i) {
+            const std::wstring_view arg(argv.get()[i]);
+            if (arg.starts_with(pellic::kRecordSessionSwitch)) {
+                const auto sessionArgs = pellic::ParseRecordArgs(arg.substr(std::wstring_view(pellic::kRecordSessionSwitch).size()));
+                if (!sessionArgs) {
+                    return pellic::kRecordExitFailed;
+                }
+                return pellic::RunRecordSession(hInstance, *sessionArgs);
+            }
+            if (arg.starts_with(pellic::kVideoThumbSwitch)) {
+                return pellic::RunVideoThumbHelper(arg.substr(std::wstring_view(pellic::kVideoThumbSwitch).size()));
+            }
+        }
+    }
 
     const pellic::AppOptions options = ParseCommandLineOptions();
     pellic::PellicApp app;
