@@ -37,6 +37,7 @@ add_library(pellic_core STATIC
     src/core/package_identity.cpp
     src/core/portable.cpp
     src/core/image_buffer.cpp
+    src/core/image_format.cpp
     src/core/record_args.cpp
     src/core/record_options.cpp
     src/core/settings.cpp

@@ -579,12 +579,12 @@ ImageBuffer ImageBuffer::LoadThumbnail(const std::wstring& path, int maxWidth, i
     return LoadThumbnailWithGdiplus(path, maxWidth, maxHeight);
 }
 
-bool ImageBuffer::SaveAsJpeg(const std::wstring& path, int quality) const {
-    if (Empty() || path.empty()) {
-        return false;
-    }
+namespace {
 
-    const ULONG clampedQuality = static_cast<ULONG>(std::clamp(quality, 1, 100));
+// Encodes to a temp file next to the destination, then renames over it, so a failed or
+// interrupted save never leaves a truncated file at the destination path.
+bool SaveEncodedToFile(const ImageBuffer& buf, const wchar_t* mimeType, INT pixelFormat,
+                       Gdiplus::EncoderParameters* encoderParams, const std::wstring& path) {
     const std::wstring tmpPath = path + L".tmp";
 
     bool savedTmp = false;
@@ -594,30 +594,22 @@ bool ImageBuffer::SaveAsJpeg(const std::wstring& path, int quality) const {
             return false;
         }
 
-        CLSID jpegClsid{};
-        if (!GetEncoderClsid(L"image/jpeg", jpegClsid)) {
+        CLSID encoderClsid{};
+        if (!GetEncoderClsid(mimeType, encoderClsid)) {
             return false;
         }
 
         Gdiplus::Bitmap bmp(
-            width_,
-            height_,
-            stride_,
-            PixelFormat32bppRGB,
-            const_cast<uint8_t*>(pixels_));
+            buf.Width(),
+            buf.Height(),
+            buf.Stride(),
+            pixelFormat,
+            const_cast<uint8_t*>(buf.Pixels()));
         if (bmp.GetLastStatus() != Gdiplus::Ok) {
             return false;
         }
 
-        ULONG qualityValue = clampedQuality;
-        Gdiplus::EncoderParameters encoderParams{};
-        encoderParams.Count = 1;
-        encoderParams.Parameter[0].Guid = Gdiplus::EncoderQuality;
-        encoderParams.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
-        encoderParams.Parameter[0].NumberOfValues = 1;
-        encoderParams.Parameter[0].Value = &qualityValue;
-
-        savedTmp = (bmp.Save(tmpPath.c_str(), &jpegClsid, &encoderParams) == Gdiplus::Ok);
+        savedTmp = (bmp.Save(tmpPath.c_str(), &encoderClsid, encoderParams) == Gdiplus::Ok);
     }
 
     if (!savedTmp) {
@@ -631,6 +623,37 @@ bool ImageBuffer::SaveAsJpeg(const std::wstring& path, int quality) const {
     }
 
     return true;
+}
+
+}  // namespace
+
+bool ImageBuffer::SaveAsJpeg(const std::wstring& path, int quality) const {
+    if (Empty() || path.empty()) {
+        return false;
+    }
+
+    ULONG qualityValue = static_cast<ULONG>(std::clamp(quality, 1, 100));
+    Gdiplus::EncoderParameters encoderParams{};
+    encoderParams.Count = 1;
+    encoderParams.Parameter[0].Guid = Gdiplus::EncoderQuality;
+    encoderParams.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+    encoderParams.Parameter[0].NumberOfValues = 1;
+    encoderParams.Parameter[0].Value = &qualityValue;
+
+    return SaveEncodedToFile(*this, L"image/jpeg", PixelFormat32bppRGB, &encoderParams, path);
+}
+
+bool ImageBuffer::SaveAsPng(const std::wstring& path) const {
+    if (Empty() || path.empty()) {
+        return false;
+    }
+
+    // 32bppARGB keeps the alpha channel; PNG is lossless, so pixels round-trip exactly.
+    return SaveEncodedToFile(*this, L"image/png", PixelFormat32bppARGB, nullptr, path);
+}
+
+bool ImageBuffer::SaveAs(const std::wstring& path, ImageFormat format) const {
+    return format == ImageFormat::Png ? SaveAsPng(path) : SaveAsJpeg(path, 92);
 }
 
 ImageBuffer ImageBuffer::Crop(const RECT& localRect) const {

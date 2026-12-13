@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "core/image_format.h"
+
 namespace pellic {
 
 struct CaptureItem {
@@ -27,7 +29,9 @@ std::wstring GetVideosPellicDir();
 // Pellic_YYYYMMDD_HHMMSS<ext> in the videos folder, collision-safe (`_01`, `_02`, ...).
 std::wstring GenerateNewVideoPath(const std::wstring& extension);
 bool IsVideoPath(const std::wstring& path);
-std::wstring GenerateNewCapturePath(const std::wstring& suffix = L"");
+// Pellic_YYYYMMDD_HHMMSS<suffix><ext> in the pictures folder, collision-safe (`_01`, `_02`, ...).
+// The extension follows `format` (.jpg for Jpeg, .png for Png) so the saved data always matches it.
+std::wstring GenerateNewCapturePath(const std::wstring& suffix = L"", ImageFormat format = ImageFormat::Jpeg);
 // Every supported image in the capture folder plus every recording (.mp4, .gif) in the videos
 // folder is listed, newest first. Listing every image keeps captures saved under the previous
 // product name visible in the gallery after the migration.

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "core/image_format.h"
 #include "util/win_utils.h"
 
 namespace pellic {
@@ -33,6 +34,10 @@ public:
 
     ImageBuffer Clone() const;
     bool SaveAsJpeg(const std::wstring& path, int quality = 92) const;
+    bool SaveAsPng(const std::wstring& path) const;
+    // Saves in the given format (JPEG quality 92 for Jpeg); the caller picks a path whose
+    // extension matches the format, e.g. via GenerateNewCapturePath or ImageFormatForPath.
+    bool SaveAs(const std::wstring& path, ImageFormat format) const;
     ImageBuffer Crop(const RECT& localRect) const;
     ImageBuffer CropAndStitchMonitors(
         const RECT& virtualRect,

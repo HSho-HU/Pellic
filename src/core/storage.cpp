@@ -178,7 +178,7 @@ std::wstring GenerateNewVideoPath(const std::wstring& extension) {
     return candidate;
 }
 
-std::wstring GenerateNewCapturePath(const std::wstring& suffix) {
+std::wstring GenerateNewCapturePath(const std::wstring& suffix, ImageFormat format) {
     const std::wstring dir = GetPicturesPellicDir();
 
     SYSTEMTIME st{};
@@ -197,7 +197,8 @@ std::wstring GenerateNewCapturePath(const std::wstring& suffix) {
         static_cast<unsigned>(st.wSecond));
 
     const std::wstring stem = std::wstring(timestamp) + suffix;
-    std::wstring candidate = JoinPath(dir, stem + L".jpg");
+    const wchar_t* extension = ImageFormatExtension(format);
+    std::wstring candidate = JoinPath(dir, stem + extension);
     if (!FileExists(candidate)) {
         return candidate;
     }
@@ -205,7 +206,7 @@ std::wstring GenerateNewCapturePath(const std::wstring& suffix) {
     for (int i = 1; i <= 999; ++i) {
         wchar_t seq[16]{};
         std::swprintf(seq, std::size(seq), L"_%02d", i);
-        candidate = JoinPath(dir, stem + seq + L".jpg");
+        candidate = JoinPath(dir, stem + seq + extension);
         if (!FileExists(candidate)) {
             return candidate;
         }
