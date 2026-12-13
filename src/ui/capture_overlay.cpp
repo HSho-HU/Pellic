@@ -1781,9 +1781,12 @@ bool CaptureOverlay::TryApplySnapshot(POINT screenPt) {
     ElementChain full = WithDisplayLevel(windowChain, GetMonitorRectAtPoint(screenPt), virtualRect_);
     chainHasDisplay_ = full.size() > windowChain.size();
     chain_ = std::move(full);
+    // The snapshot chain's own default (before any sticky override), so the next probe
+    // answer's comparison in ApplyElementResult stays meaningful.
+    defaultLevelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, minSize);
     levelsUp_ = stickyTarget_.active
                     ? ResolveLevelsUp(chain_, screenPt, chainHasDisplay_, minSize, stickyTarget_)
-                    : DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, minSize);
+                    : defaultLevelsUp_;
     return true;
 }
 
