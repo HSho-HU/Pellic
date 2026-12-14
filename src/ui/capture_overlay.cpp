@@ -732,6 +732,8 @@ bool CaptureOverlay::Start(
     defaultLevelsUp_ = 0;
     snapshot_ = ElementSnapshot{};
     snapshotHwnd_ = nullptr;
+    prefetchCache_.Clear();
+    prefetchRequested_ = false;
     probeRequested_ = false;
     highlightHold_ = false;
     holdTimerArmed_ = false;
@@ -1790,6 +1792,10 @@ void CaptureOverlay::CleanupResources() noexcept {
     snapshot_.entries.shrink_to_fit();
     snapshot_.anchorPath.shrink_to_fit();
     snapshotHwnd_ = nullptr;
+    // Prefetch cache lives only for the capture (the frozen screenshot it describes
+    // dies with the overlay); freeing it here keeps idle tray RAM unchanged.
+    prefetchCache_.Clear();
+    prefetchRequested_ = false;
     // stickyTarget_ is kept: the wheel target carries over to the next capture.
     chainHwnd_ = nullptr;
     notifyHwnd_ = nullptr;
@@ -1823,6 +1829,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
             if (probePath) {
                 bool windowChanged = false;
                 bool prevInner = false;
+                bool resolvedFromPrefetch = false;
                 if (chainHwnd_ != snap->hwnd) {
                     const int prevOuterLevels = (chainHasDisplay_ && chain_.size() > 1) ? 2 : 1;
                     prevInner = chainHwnd_ != nullptr && !chain_.empty() &&
@@ -1839,6 +1846,19 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                     defaultLevelsUp_ = levelsUp_;
                     ApplyStickySelection(screenPt);  // the target also applies across windows
                     probeRequested_ = false;
+                    // Prefetched whole-window snapshot for this window (collected in the
+                    // background after the first answer): resolve the chain locally right
+                    // here, exactly like a same-window snapshot move -- sticky targets,
+                    // the snap_small_elements cut-off and the display level included --
+                    // so crossing into the window needs no transition hold. The
+                    // confirming probe request below still goes out as usual. On a miss
+                    // the snapshot stays adopted: later points in this window may hit it
+                    // (and the confirming answer replaces it when it collects its own).
+                    if (const PrefetchedWindowSnapshot* prefetched = prefetchCache_.Find(snap->hwnd)) {
+                        snapshot_ = prefetched->snapshot;
+                        snapshotHwnd_ = snap->hwnd;
+                        resolvedFromPrefetch = TryApplySnapshot(screenPt);
+                    }
                 } else if (!TryApplySnapshot(screenPt)) {
                     // Same window, no local snapshot hit: the display level follows the
                     // monitor under the cursor (a window can span displays) before the
@@ -1879,7 +1899,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                 // itself is hidden, so nothing is painted at all. A window sticky target needs
                 // no hold: the window level it selects is already final in the local chain.
                 const bool stickySize = stickyTarget_.active && stickyTarget_.kind != StickyTargetKind::Window;
-                if (revealed_ && windowChanged && (prevInner || stickySize)) {
+                if (revealed_ && windowChanged && !resolvedFromPrefetch && (prevInner || stickySize)) {
                     BeginHighlightHold(kWindowTransitionHoldMs);
                 }
                 RefreshHoverFromChain();
@@ -2010,7 +2030,33 @@ int CaptureOverlay::ChainMinSizePx() const noexcept {
 
 bool CaptureOverlay::ApplyElementResult() {
     ElementProbeResult res;
-    if (!probe_.TakeResult(res) || !chainHwnd_ || res.hwnd != chainHwnd_ || chain_.empty()) {
+    if (!probe_.TakeResult(res)) {
+        return false;
+    }
+    if (res.isPrefetchEnd) {
+        return false;  // batch terminator: nothing to paint, the cache already holds its windows
+    }
+    if (res.isPrefetch) {
+        // Background whole-window snapshot: cache it per HWND for the rest of the
+        // capture (anchor-only results the Win32 fill could not complete are dropped
+        // by the cache's entry floor and their window keeps the normal probe path).
+        if (res.hwnd && res.snapshot.entries.size() >= 2) {
+            prefetchCache_.Put(res.hwnd, res.windowRect, res.snapshot);
+        }
+        // The cursor already crossed into this window before its snapshot landed and
+        // no snapshot is held for it yet: adopt it and resolve locally right now.
+        if (res.hwnd && res.hwnd == chainHwnd_ && snapshotHwnd_ != res.hwnd &&
+            res.snapshot.entries.size() >= 2 && !chain_.empty()) {
+            snapshot_ = res.snapshot;
+            snapshotHwnd_ = res.hwnd;
+            if (TryApplySnapshot(cursorScreenPt_)) {
+                RefreshHoverFromChain();
+                return true;
+            }
+        }
+        return false;
+    }
+    if (!chainHwnd_ || res.hwnd != chainHwnd_ || chain_.empty()) {
         return false;
     }
     // The window rectangle this result belongs to sits below the display level when present.
@@ -2054,6 +2100,12 @@ bool CaptureOverlay::ApplyElementResult() {
     if (res.snapshot.entries.size() >= 2) {
         snapshot_ = std::move(res.snapshot);
         snapshotHwnd_ = chainHwnd_;
+        // A visited window's anchor snapshot also seeds the prefetch cache (only when
+        // the background collection has no whole-window entry for it yet), so crossing
+        // back into this window later can resolve instantly too.
+        if (!prefetchCache_.Contains(chainHwnd_)) {
+            prefetchCache_.Put(chainHwnd_, windowRect, snapshot_);
+        }
     }
     if (stickyTarget_.active) {
         ApplyStickySelection(cursorScreenPt_);
@@ -2064,11 +2116,21 @@ bool CaptureOverlay::ApplyElementResult() {
     // An applied answer reveals the highlight: for the deferred initial reveal this is
     // the first probe-resolved level the user sees (never the window level before it);
     // after a window transition it is the new window's resolved level.
+    const bool firstAnswer = !firstProbeAnswerApplied_;
     firstProbeAnswerApplied_ = true;
     ClearHighlightHold();
     RefreshHoverFromChain();
     if (awaitingReveal_) {
         RevealOverlay();
+    }
+    if (firstAnswer && !prefetchRequested_) {
+        // The reveal path is unchanged (the first answer above was served first and
+        // revealed the overlay); only now does the background collection of the other
+        // visible windows start, nearest first. One batch per capture: a real probe
+        // request preempts it in the helper, and windows it never reaches (or times
+        // out on) keep the normal probe path on entry.
+        prefetchRequested_ = true;
+        probe_.RequestPrefetch(windows_, cursorScreenPt_, chainHwnd_);
     }
     return true;
 }

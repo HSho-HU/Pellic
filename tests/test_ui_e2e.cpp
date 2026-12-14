@@ -1442,6 +1442,307 @@ void TestElementProbeReplyTimeout(HINSTANCE hInst) {
     ::UnregisterClassW(wc.lpszClassName, hInst);
 }
 
+// Prefetch e2e: (a) with a fake helper, a real request preempts a slow prefetch batch
+// and a hung prefetch window falls back to the normal Win32 path; (b) with the real
+// helper, crossing from one real window into a second resolves instantly (synchronous
+// SendMessage, no pumping, no transition hold) from the prefetched whole-window
+// snapshot while the confirming probe request still goes out.
+void TestElementPrefetchE2E(HINSTANCE hInst) {
+    std::printf("Running TestElementPrefetchE2E...\n");
+    wchar_t force[4]{};
+    const bool forced = ::GetEnvironmentVariableW(L"PELLIC_FORCE_ELEMENT_TESTS", force, 4) == 1 &&
+                        force[0] == L'1' && !pellic_test::IsCiRun();
+    if (!forced && pellic_test::SkipInteractive()) {
+        pellic_test::ReportSkip("element prefetch");
+        return;
+    }
+    const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
+    ASSERT_TRUE(::GetFileAttributesW(fakeExe.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = ::DefWindowProcW;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"Pellic_PrefetchTest";
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    ::RegisterClassW(&wc);
+
+    auto makeWin = [&](int x, int y, const wchar_t* title) {
+        HWND w = ::CreateWindowExW(0, wc.lpszClassName, title, WS_POPUP | WS_VISIBLE, x, y, 800, 560, nullptr,
+                                   nullptr, hInst, nullptr);
+        ASSERT_TRUE(w != nullptr);
+        HWND pane = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 100, 100, 600, 360, w,
+                                      reinterpret_cast<HMENU>(2), hInst, nullptr);
+        ASSERT_TRUE(pane != nullptr);
+        HWND button = ::CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 20, 20, 100, 40,
+                                        w, reinterpret_cast<HMENU>(1), hInst, nullptr);
+        ASSERT_TRUE(button != nullptr);
+        return w;
+    };
+    HWND winA = makeWin(100, 60, L"prefetch A");
+    HWND winB = makeWin(1020, 60, L"prefetch B");
+    HWND msgWnd = ::CreateWindowExW(0, wc.lpszClassName, L"msg", WS_POPUP, -3000, -3000, 10, 10, nullptr, nullptr,
+                                    hInst, nullptr);
+    ASSERT_TRUE(msgWnd != nullptr);
+    PumpMessages(50);
+    RECT rectA{}, rectB{};
+    ::GetWindowRect(winA, &rectA);
+    ::GetWindowRect(winB, &rectB);
+    const POINT ptA{rectA.left + 300, rectA.top + 300};
+    const POINT ptB{rectB.left + 300, rectB.top + 300};
+    RECT buttonBRect{};
+    {
+        // The button is the smallest child window (the other child is the large pane).
+        long long bestArea = -1;
+        for (HWND c = ::GetWindow(winB, GW_CHILD); c; c = ::GetWindow(c, GW_HWNDNEXT)) {
+            RECT rc{};
+            if (::GetWindowRect(c, &rc) == FALSE) {
+                continue;
+            }
+            const long long area = static_cast<long long>(rc.right - rc.left) * (rc.bottom - rc.top);
+            if (bestArea < 0 || area < bestArea) {
+                bestArea = area;
+                buttonBRect = rc;
+            }
+        }
+        ASSERT_TRUE(bestArea > 0);
+    }
+    const POINT ptBButton{(buttonBRect.left + buttonBRect.right) / 2, (buttonBRect.top + buttonBRect.bottom) / 2};
+    const std::vector<pellic::ElementRect> win32B = pellic::QueryWin32ChildChain(winB, ptBButton);
+    ASSERT_TRUE(!win32B.empty() && NearRect(win32B.back().rect, buttonBRect));
+
+    // --- (a1) preemption: a real request lands while the batch is still collecting ---
+    {
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"prefetch-slow");
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        pellic::ElementProbe probe;
+        ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+        auto takeReal = [&](HWND want, DWORD budgetMs, pellic::ElementProbeResult& out) {
+            const ULONGLONG end = ::GetTickCount64() + budgetMs;
+            while (::GetTickCount64() < end) {
+                PumpMessages(10);
+                pellic::ElementProbeResult r;
+                if (probe.TakeResult(r) && !r.isPrefetch && !r.isPrefetchEnd && r.hwnd == want) {
+                    out = std::move(r);
+                    return true;
+                }
+            }
+            return false;
+        };
+        pellic::ElementProbeResult res;
+        probe.Request(winA, ptA);
+        ASSERT_TRUE(takeReal(winA, 4000, res));
+        const HWND fake1 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB101));
+        const HWND fake2 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB202));
+        const HWND fake3 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB303));
+        // Ordered by the probe: fake1 (nearest), fake2, fake3; winA excluded.
+        probe.RequestPrefetch({{winA, rectA},
+                               {fake3, RECT{900, 60, 1200, 300}},
+                               {fake1, RECT{rectA.right + 40, rectA.top, rectA.right + 340, rectA.top + 300}},
+                               {fake2, RECT{rectA.right + 400, rectA.top, rectA.right + 700, rectA.top + 300}}},
+                              ptA, winA);
+        PumpMessages(300);  // the batch is in flight (fake sleeping on its first window)
+        const ULONGLONG t0 = ::GetTickCount64();
+        probe.Request(winB, ptB);  // preempts: the batch sleeps 700 ms per window (2100 ms total)
+        ASSERT_TRUE(takeReal(winB, 4000, res));
+        const ULONGLONG elapsed = ::GetTickCount64() - t0;
+        std::printf("  preempt: real answer in %llu ms (full batch would be ~2100 ms)\n",
+                    static_cast<unsigned long long>(elapsed));
+        ASSERT_TRUE(elapsed < 1600);
+        ASSERT_TRUE(res.hwnd == winB);
+        // The batch was abandoned: no further prefetch frames for the skipped windows.
+        const ULONGLONG drainEnd = ::GetTickCount64() + 400;
+        while (::GetTickCount64() < drainEnd) {
+            PumpMessages(10);
+            pellic::ElementProbeResult r;
+            if (probe.TakeResult(r)) {
+                ASSERT_TRUE(!r.isPrefetch || (r.hwnd == fake1));
+            }
+        }
+        probe.Stop();
+    }
+
+    // --- (a2) hung prefetch window: real request times out into the Win32 fallback ---
+    {
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"prefetch-hang");
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        pellic::ElementProbe probe;
+        ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+        auto takeReal = [&](HWND want, DWORD budgetMs, pellic::ElementProbeResult& out) {
+            const ULONGLONG end = ::GetTickCount64() + budgetMs;
+            while (::GetTickCount64() < end) {
+                PumpMessages(10);
+                pellic::ElementProbeResult r;
+                if (probe.TakeResult(r) && !r.isPrefetch && !r.isPrefetchEnd && r.hwnd == want) {
+                    out = std::move(r);
+                    return true;
+                }
+            }
+            return false;
+        };
+        pellic::ElementProbeResult res;
+        probe.Request(winA, ptA);
+        ASSERT_TRUE(takeReal(winA, 4000, res));
+        probe.RequestPrefetch({{winB, rectB}}, ptA, winA);
+        PumpMessages(200);  // batch started; the fake now sleeps 30 s on its first window
+        const ULONGLONG t0 = ::GetTickCount64();
+        probe.Request(winB, ptBButton);
+        ASSERT_TRUE(takeReal(winB, 8000, res));
+        const ULONGLONG elapsed = ::GetTickCount64() - t0;
+        std::printf("  hang fallback: Win32 answer in %llu ms\n", static_cast<unsigned long long>(elapsed));
+        ASSERT_TRUE(elapsed < 7000);
+        ASSERT_TRUE(res.hwnd == winB && !res.elements.empty() && NearRect(res.elements.back().rect, buttonBRect));
+        probe.Stop();
+    }
+    ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
+    pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
+
+    // --- (b) real helper + overlay: instant cross-window resolution from the cache ---
+    {
+        const RECT virtualRect{
+            ::GetSystemMetrics(SM_XVIRTUALSCREEN), ::GetSystemMetrics(SM_YVIRTUALSCREEN),
+            ::GetSystemMetrics(SM_XVIRTUALSCREEN) + ::GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            ::GetSystemMetrics(SM_YVIRTUALSCREEN) + ::GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+        pellic::ImageBuffer desktop = pellic::ImageBuffer::Create(virtualRect.right - virtualRect.left,
+                                                                  virtualRect.bottom - virtualRect.top);
+        ASSERT_TRUE(!desktop.Empty());
+        // Large pane rects (children at +100,+100 size 600x360) and the pane-button points.
+        RECT paneARect{}, paneBRect{};
+        {
+            // The large pane is the largest child window (the other child is the button).
+            auto largestChildRect = [](HWND w) {
+                RECT best{};
+                long long bestArea = -1;
+                for (HWND c = ::GetWindow(w, GW_CHILD); c; c = ::GetWindow(c, GW_HWNDNEXT)) {
+                    RECT rc{};
+                    if (::GetWindowRect(c, &rc) == FALSE) {
+                        continue;
+                    }
+                    const long long area = static_cast<long long>(rc.right - rc.left) * (rc.bottom - rc.top);
+                    if (area > bestArea) {
+                        bestArea = area;
+                        best = rc;
+                    }
+                }
+                return best;
+            };
+            paneARect = largestChildRect(winA);
+            paneBRect = largestChildRect(winB);
+            ASSERT_TRUE(paneARect.right > paneARect.left && paneBRect.right > paneBRect.left);
+        }
+        const POINT onPaneB{paneBRect.left + 400, paneBRect.top + 250};
+        const POINT onPaneA{paneARect.left + 400, paneARect.top + 250};
+
+        pellic::CaptureOverlay overlay;
+        overlay.SetInitialCursorPointForTest(onPaneA);
+        bool finished = false;
+        pellic::CaptureResult result{};
+        const std::vector<pellic::WindowSnapRect> windows = {{winA, rectA}, {winB, rectB}};
+        ASSERT_TRUE(overlay.Start(hInst, nullptr, desktop, virtualRect, windows,
+                                  [&](pellic::CaptureResult r) { finished = true; result = r; }));
+        HWND ov = overlay.Handle();
+        ASSERT_TRUE(ov != nullptr);
+        // Foreign topmost covers (as in TestElementSnapE2E): anchored probe paths only.
+        HWND coverA = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"coverA",
+                                        WS_POPUP | WS_VISIBLE, rectA.left, rectA.top, rectA.right - rectA.left,
+                                        rectA.bottom - rectA.top, nullptr, nullptr, hInst, nullptr);
+        HWND coverB = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"coverB",
+                                        WS_POPUP | WS_VISIBLE, rectB.left, rectB.top, rectB.right - rectB.left,
+                                        rectB.bottom - rectB.top, nullptr, nullptr, hInst, nullptr);
+        ASSERT_TRUE(coverA && coverB);
+        ::SetWindowPos(coverA, HWND_TOPMOST, rectA.left, rectA.top, rectA.right - rectA.left,
+                       rectA.bottom - rectA.top, SWP_SHOWWINDOW);
+        ::SetWindowPos(coverB, HWND_TOPMOST, rectB.left, rectB.top, rectB.right - rectB.left,
+                       rectB.bottom - rectB.top, SWP_SHOWWINDOW);
+        PumpMessages(50);
+
+        // First answer for A (this also triggers the background prefetch of B). The
+        // point is re-sent like waitHover in TestElementSnapE2E: the hidden-poll timer
+        // tracks the physical cursor, which is not ours to command in this harness.
+        // Re-sending the same point issues no new probe request (below the 3 px move
+        // threshold), so it cannot preempt the background batch either.
+        auto holdPointA = [&]() {
+            ::SendMessageW(ov, WM_MOUSEMOVE, 0,
+                           MAKELPARAM(onPaneA.x - virtualRect.left, onPaneA.y - virtualRect.top));
+        };
+        bool firstOk = false;
+        {
+            const ULONGLONG end = ::GetTickCount64() + 10000;
+            while (::GetTickCount64() < end && !firstOk) {
+                holdPointA();
+                PumpMessages(40);
+                firstOk = NearRect(overlay.HoverRect(), paneARect);
+            }
+        }
+        if (!firstOk) {
+            const RECT hov = overlay.HoverRect();
+            std::printf("  paneA=%ld,%ld %ldx%ld paneB=%ld,%ld %ldx%ld\n",
+                        static_cast<long>(paneARect.left), static_cast<long>(paneARect.top),
+                        static_cast<long>(paneARect.right - paneARect.left),
+                        static_cast<long>(paneARect.bottom - paneARect.top),
+                        static_cast<long>(paneBRect.left), static_cast<long>(paneBRect.top),
+                        static_cast<long>(paneBRect.right - paneBRect.left),
+                        static_cast<long>(paneBRect.bottom - paneBRect.top));
+            std::printf("  firstOk timeout: hover=%ld,%ld %ldx%ld revealed=%d prefetchedA=%d windows=%d\n",
+                        static_cast<long>(hov.left), static_cast<long>(hov.top),
+                        static_cast<long>(hov.right - hov.left), static_cast<long>(hov.bottom - hov.top),
+                        overlay.IsRevealedForTest() ? 1 : 0, overlay.PrefetchedForTest(winA) ? 1 : 0,
+                        static_cast<int>(overlay.PrefetchedWindowCountForTest()));
+        }
+        ASSERT_TRUE(firstOk);
+        // Wait for B's whole-window snapshot to land in the cache.
+        bool prefetchedB = false;
+        {
+            const ULONGLONG end = ::GetTickCount64() + 10000;
+            while (::GetTickCount64() < end && !prefetchedB) {
+                holdPointA();
+                PumpMessages(40);
+                prefetchedB = overlay.PrefetchedForTest(winB);
+            }
+        }
+        std::printf("  prefetchedB=%d cachedWindows=%d\n", prefetchedB ? 1 : 0,
+                    static_cast<int>(overlay.PrefetchedWindowCountForTest()));
+        ASSERT_TRUE(prefetchedB);
+        // Stay settled on A's pane (an inner level), so the cross-window move would
+        // normally take the 150 ms transition hold.
+        {
+            const ULONGLONG end = ::GetTickCount64() + 5000;
+            while (::GetTickCount64() < end && !NearRect(overlay.HoverRect(), paneARect)) {
+                holdPointA();
+                PumpMessages(40);
+            }
+        }
+        ASSERT_TRUE(NearRect(overlay.HoverRect(), paneARect));
+        // Synchronous cross-window move, no pumping: the highlight must already be B's
+        // pane (prefetch cache hit, no hold -- HoverRect is empty during a hold).
+        ::SendMessageW(ov, WM_MOUSEMOVE, 0,
+                       MAKELPARAM(onPaneB.x - virtualRect.left, onPaneB.y - virtualRect.top));
+        ASSERT_TRUE(NearRect(overlay.HoverRect(), paneBRect));
+        PumpMessages(200);
+        ::SendMessageW(ov, WM_MOUSEMOVE, 0,
+                       MAKELPARAM(onPaneB.x - virtualRect.left, onPaneB.y - virtualRect.top));
+        ASSERT_TRUE(NearRect(overlay.HoverRect(), paneBRect));
+        // Over B's small button (outside the pane) the default is B's whole window,
+        // still resolved locally from the prefetched snapshot with no pumping.
+        ::SendMessageW(ov, WM_MOUSEMOVE, 0,
+                       MAKELPARAM(ptBButton.x - virtualRect.left, ptBButton.y - virtualRect.top));
+        ASSERT_TRUE(NearRect(overlay.HoverRect(), rectB));
+
+        ::DestroyWindow(coverA);
+        ::DestroyWindow(coverB);
+        overlay.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finished && !result.accepted);
+        ASSERT_TRUE(!overlay.IsActive());
+        // Cache freed at capture end (idle RAM rule).
+        ASSERT_TRUE(!overlay.PrefetchedForTest(winB));
+    }
+
+    ::DestroyWindow(msgWnd);
+    ::DestroyWindow(winA);
+    ::DestroyWindow(winB);
+    ::UnregisterClassW(wc.lpszClassName, hInst);
+}
+
 void TestCaptureOverlayLiveE2E(HINSTANCE hInst, const std::filesystem::path& screenshotsDir) {
     std::printf("Running TestCaptureOverlayLiveE2E...\n");
     const RECT virtualRect{0, 0, 1280, 720};
@@ -2834,6 +3135,7 @@ int main() {
     TestCaptureOverlayLiveE2E(hInst, screenshotsDir);
     TestElementSnapE2E(hInst);
     TestElementProbeReplyTimeout(hInst);
+    TestElementPrefetchE2E(hInst);
     TestGalleryWindowLiveE2E(hInst, seededPaths, screenshotsDir);
     TestEditorWindowLiveE2E(hInst, seededPaths, screenshotsDir);
     TestSettingsWindowLiveE2E(hInst, screenshotsDir);

@@ -74,6 +74,10 @@ public:
     // True once the element-probe worker session exists (tests prove the off and
     // window-only levels never start one).
     bool ProbeRunningForTest() const noexcept { return probe_.IsRunning(); }
+    // Prefetch cache state (tests prove a window change resolves instantly from a
+    // prefetched snapshot and that the cache is empty with regions off).
+    bool PrefetchedForTest(HWND hwnd) const noexcept { return prefetchCache_.Contains(hwnd); }
+    size_t PrefetchedWindowCountForTest() const noexcept { return prefetchCache_.WindowCount(); }
     // One-shot initial cursor point for tests (the real cursor may sit on another
     // desktop in the harness); the next Start uses it instead of GetCursorPos.
     void SetInitialCursorPointForTest(POINT pt) noexcept { initialCursorOverrideForTest_ = pt; }
@@ -207,6 +211,14 @@ private:
     // the next answer is in flight); cleared with the chain, never kept past the overlay.
     ElementSnapshot snapshot_;
     HWND snapshotHwnd_ = nullptr;
+    // Per-HWND whole-window prefetch cache for this capture (background snapshots of
+    // the other visible windows, collected after the first probe answer). A window
+    // change that hits the cache resolves its chain instantly in UpdateHoverAt, so it
+    // needs no transition hold; the confirming probe request still goes out. Freed in
+    // CleanupResources, so idle tray RAM never carries it. Only used on the probe
+    // path (snap_regions on; with regions off there is no helper and no cache use).
+    PrefetchSnapshotCache prefetchCache_;
+    bool prefetchRequested_ = false;
 
     bool active_ = false;
     bool finishing_ = false;

@@ -17,6 +17,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <queue>
 #include <string>
 #include <thread>
 
@@ -51,7 +52,7 @@ constexpr uint32_t kWireReplyPrefetchEnd = 2;
 // alone real requests. The tray additionally abandons waiting for a batch that makes
 // no progress for kPrefetchNoProgressTimeout (a hung app inside the helper).
 constexpr auto kPrefetchWindowBudget = std::chrono::milliseconds(450);
-constexpr auto kPrefetchNoProgressTimeout = std::chrono::milliseconds(1500);
+constexpr auto kPrefetchNoProgressTimeout = std::chrono::milliseconds(5000);
 constexpr auto kPrefetchAbsoluteTimeout = std::chrono::milliseconds(15000);
 // Whole-query budget across all descent levels. One cross-process cache build can take
 // ~650 ms by itself (plain Win32 windows), so a 400 ms budget aborted the descent before
@@ -1625,10 +1626,13 @@ struct ElementProbe::State {
     };
     std::optional<PendingRequest> pending;
     std::optional<PendingPrefetch> pendingPrefetch;
+    // Deliveries queue here (not a single slot): a prefetch frame and the batch
+    // terminator can land back-to-back, and a single slot would silently drop the
+    // snapshot when the terminator overwrites it before the overlay pumps.
+    std::queue<ElementProbeResult> results;
     // Set from RequestPrefetch until the worker takes the batch (or drops it with a
     // dead/absent helper), so duplicate batch requests cannot queue behind a running one.
     std::atomic<bool> prefetchRequested{false};
-    std::optional<ElementProbeResult> result;
     std::atomic<bool> stop{false};
     bool done = false;
     HWND notify = nullptr;
@@ -1905,7 +1909,10 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
     HelperSession session;
     FrameReader reader;
     bool helperTried = false;
-    bool prefetchActive = false;
+    // A batch was sent whose terminator frame has not been read yet. Late frames
+    // (after a watchdog abandonment or a preemption) are still drained while idle
+    // below and demultiplexed during real reads; the overlay caches them as usual.
+    bool framesOutstanding = false;
     HWND lastHwnd = nullptr;
 
     const auto ensureHelper = [&]() {
@@ -1921,7 +1928,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
     const auto closeHelper = [&]() {
         session.Close();
         reader.Reset(nullptr);
-        prefetchActive = false;
+        framesOutstanding = false;
     };
     const auto deliver = [&](ElementProbeResult res) {
         HWND notify = nullptr;
@@ -1931,7 +1938,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             if (st->stop.load()) {
                 return;
             }
-            st->result = std::move(res);
+            st->results.push(std::move(res));
             notify = st->notify;
             msg = st->resultMsg;
         }
@@ -1957,7 +1964,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         deliver(std::move(res));
     };
     const auto deliverEndFrame = [&]() {
-        prefetchActive = false;
+        framesOutstanding = false;
         ElementProbeResult res;
         res.isPrefetchEnd = true;
         deliver(std::move(res));
@@ -2083,18 +2090,21 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             closeHelper();
             return;
         }
-        prefetchActive = true;
+        framesOutstanding = true;
         auto lastProgress = std::chrono::steady_clock::now();
         const auto absoluteDeadline = lastProgress + kPrefetchAbsoluteTimeout;
         while (!st->stop.load()) {
             const auto now = std::chrono::steady_clock::now();
             if (now >= absoluteDeadline || now - lastProgress >= kPrefetchNoProgressTimeout) {
-                prefetchActive = false;  // abandoned; see the comment above
-                return;
+                return;  // abandoned waiting; framesOutstanding keeps the idle drain on it
             }
             {
-                std::lock_guard<std::mutex> lock(st->mutex);
-                if (auto req = takeRealLocked()) {
+                std::optional<ElementProbe::State::PendingRequest> req;
+                {
+                    std::lock_guard<std::mutex> lock(st->mutex);
+                    req = takeRealLocked();
+                }  // performReal re-locks the mutex in deliver(); never call it under the lock
+                if (req) {
                     performReal(*req);  // preemption: the real answer goes first
                     return;
                 }
@@ -2134,11 +2144,22 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
     for (;;) {
         std::optional<ElementProbe::State::PendingRequest> realReq;
         std::optional<ElementProbe::State::PendingPrefetch> batch;
+        bool drain = false;
         {
             std::unique_lock<std::mutex> lock(st->mutex);
-            st->cv.wait(lock, [&] {
-                return st->stop.load() || st->pending.has_value() || st->pendingPrefetch.has_value();
-            });
+            // With a batch's frames still outstanding (abandoned by the watchdog or
+            // preempted) the wait is bounded so late frames drain even while idle;
+            // real/prefetch requests still wake it immediately. Without outstanding
+            // frames the worker sleeps until signalled (no idle polling).
+            if (framesOutstanding) {
+                st->cv.wait_for(lock, std::chrono::milliseconds(30), [&] {
+                    return st->stop.load() || st->pending.has_value() || st->pendingPrefetch.has_value();
+                });
+            } else {
+                st->cv.wait(lock, [&] {
+                    return st->stop.load() || st->pending.has_value() || st->pendingPrefetch.has_value();
+                });
+            }
             if (st->stop.load()) {
                 break;
             }
@@ -2148,12 +2169,33 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 batch = std::move(*st->pendingPrefetch);
                 st->pendingPrefetch.reset();
                 st->prefetchRequested.store(false);
+            } else if (framesOutstanding) {
+                drain = true;
             }
         }
         if (realReq) {
             performReal(*realReq);
         } else if (batch) {
             performPrefetch(std::move(*batch));
+        } else if (drain) {
+            HelperFrame frame;
+            const FrameReadStatus status =
+                ReadNextFrame(reader, *st, std::chrono::steady_clock::now() + std::chrono::milliseconds(30), frame);
+            if (status == FrameReadStatus::Failed) {
+                closeHelper();
+            } else if (status == FrameReadStatus::Frame) {
+                if (frame.tag == kWireReplyPrefetch) {
+                    deliverPrefetchFrame(frame);
+                } else if (frame.tag == kWireReplyPrefetchEnd) {
+                    deliverEndFrame();
+                } else {
+                    ElementProbeResult res;
+                    res.hwnd = frame.hwnd;
+                    res.elements = std::move(frame.elements);
+                    res.snapshot = std::move(frame.snapshot);
+                    deliver(std::move(res));
+                }
+            }
         }
     }
 
@@ -2276,11 +2318,11 @@ bool ElementProbe::TakeResult(ElementProbeResult& out) {
         return false;
     }
     std::lock_guard<std::mutex> lock(state_->mutex);
-    if (!state_->result) {
+    if (state_->results.empty()) {
         return false;
     }
-    out = std::move(*state_->result);
-    state_->result.reset();
+    out = std::move(state_->results.front());
+    state_->results.pop();
     return true;
 }
 
