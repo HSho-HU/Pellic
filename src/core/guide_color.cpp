@@ -13,6 +13,13 @@ constexpr COLORREF Rgb(int r, int g, int b) noexcept {
     return static_cast<COLORREF>(r | (g << 8) | (b << 16));
 }
 
+constexpr COLORREF kDefaultBlue = Rgb(0x3B, 0x82, 0xF6);
+constexpr COLORREF kPresetRed = Rgb(0xEF, 0x44, 0x44);
+constexpr COLORREF kPresetGreen = Rgb(0x22, 0xC5, 0x5E);
+constexpr COLORREF kPresetYellow = Rgb(0xEA, 0xB3, 0x08);
+constexpr COLORREF kPresetPink = Rgb(0xEC, 0x48, 0x99);
+constexpr COLORREF kPresetWhite = Rgb(0xFF, 0xFF, 0xFF);
+
 constexpr int kHoverBlendPercent = 18;   // 0x3B82F6 -> ~0x60A5FA
 constexpr int kDarkLiftPercent = 40;
 constexpr int kDarkLumaLimit = 80;       // 0..255; below this the accent is lifted
@@ -24,7 +31,16 @@ int Luma(COLORREF c) noexcept {
 }  // namespace
 
 const char* GuideColorModeIniValue(GuideColorMode mode) noexcept {
-    return mode == GuideColorMode::System ? "system" : "default";
+    switch (mode) {
+        case GuideColorMode::System: return "system";
+        case GuideColorMode::Red: return "red";
+        case GuideColorMode::Green: return "green";
+        case GuideColorMode::Yellow: return "yellow";
+        case GuideColorMode::Pink: return "pink";
+        case GuideColorMode::White: return "white";
+        case GuideColorMode::Default: break;
+    }
+    return "default";
 }
 
 bool ParseGuideColorMode(std::string_view text, GuideColorMode& out) noexcept {
@@ -43,11 +59,45 @@ bool ParseGuideColorMode(std::string_view text, GuideColorMode& out) noexcept {
         out = GuideColorMode::System;
         return true;
     }
+    if (lower == "red") {
+        out = GuideColorMode::Red;
+        return true;
+    }
+    if (lower == "green") {
+        out = GuideColorMode::Green;
+        return true;
+    }
+    if (lower == "yellow") {
+        out = GuideColorMode::Yellow;
+        return true;
+    }
+    if (lower == "pink") {
+        out = GuideColorMode::Pink;
+        return true;
+    }
+    if (lower == "white") {
+        out = GuideColorMode::White;
+        return true;
+    }
     return false;
 }
 
+COLORREF GuideColorPresetAccent(GuideColorMode mode) noexcept {
+    switch (mode) {
+        case GuideColorMode::Red: return kPresetRed;
+        case GuideColorMode::Green: return kPresetGreen;
+        case GuideColorMode::Yellow: return kPresetYellow;
+        case GuideColorMode::Pink: return kPresetPink;
+        case GuideColorMode::White: return kPresetWhite;
+        case GuideColorMode::Default:
+        case GuideColorMode::System:
+            break;
+    }
+    return kDefaultBlue;
+}
+
 GuideColors DefaultGuideColors() noexcept {
-    return GuideColors{Rgb(0x3B, 0x82, 0xF6), Rgb(0x60, 0xA5, 0xFA)};
+    return GuideColors{kDefaultBlue, Rgb(0x60, 0xA5, 0xFA)};
 }
 
 COLORREF ColorRefFromAbgr(uint32_t abgr) noexcept {
@@ -74,8 +124,11 @@ GuideColors GuideColorsFromAccent(COLORREF accent) noexcept {
 }
 
 GuideColors ResolveGuideColors(GuideColorMode mode) noexcept {
-    if (mode != GuideColorMode::System) {
+    if (mode == GuideColorMode::Default) {
         return DefaultGuideColors();
+    }
+    if (mode != GuideColorMode::System) {
+        return GuideColorsFromAccent(GuideColorPresetAccent(mode));
     }
     DWORD value = 0;
     DWORD size = sizeof(value);
