@@ -299,7 +299,15 @@ StickySizeTarget StickyTargetForRect(const RECT& rc) noexcept {
 }
 
 StickySizeTarget SanitizeStickySizeTarget(const StickySizeTarget& target) noexcept {
-    if (!target.active || target.width <= 0 || target.height <= 0) {
+    if (!target.active) {
+        return StickySizeTarget{};
+    }
+    if (target.kind == StickyTargetKind::Window) {
+        // The size is informational only; keep positive sides, drop garbage to 0.
+        return StickySizeTarget{true, target.width > 0 ? target.width : 0,
+                                target.height > 0 ? target.height : 0, StickyTargetKind::Window};
+    }
+    if (target.kind != StickyTargetKind::Size || target.width <= 0 || target.height <= 0) {
         return StickySizeTarget{};
     }
     return target;
@@ -339,7 +347,19 @@ int ClosestLevelsUpToSize(const ElementChain& chain, int targetWidth, int target
 
 int ResolveLevelsUp(const ElementChain& chain, POINT pt, bool hasDisplayLevel, int minSizePx,
                     const StickySizeTarget& target) {
-    if (target.active) {
+    if (target.active && target.kind == StickyTargetKind::Window) {
+        // The outermost (first) Window-kind entry is the top-level window; it wins at
+        // every point inside it, whatever inner level is closer in size. No such entry
+        // containing pt (display-only chain, point outside the window): the default.
+        for (size_t i = 0; i < chain.size(); ++i) {
+            if (chain[i].kind == ElementKind::Window) {
+                if (::PtInRect(&chain[i].rect, pt) != FALSE) {
+                    return static_cast<int>(chain.size()) - 1 - static_cast<int>(i);
+                }
+                break;
+            }
+        }
+    } else if (target.active) {
         const int closest = ClosestLevelsUpToSize(chain, pt, target.width, target.height);
         if (closest >= 0) {
             return closest;
@@ -350,7 +370,16 @@ int ResolveLevelsUp(const ElementChain& chain, POINT pt, bool hasDisplayLevel, i
 
 int ResolveLevelsUp(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel, int minSizePx,
                     const StickySizeTarget& target) {
-    if (target.active) {
+    if (target.active && target.kind == StickyTargetKind::Window) {
+        if (!chain.empty()) {
+            // Rectangle-only chains carry no kinds: the window sits at index 1 below a
+            // display level, else at index 0 (the same position DefaultLevelsUp uses).
+            const int windowIdx = (hasDisplayLevel && chain.size() > 1) ? 1 : 0;
+            if (::PtInRect(&chain[static_cast<size_t>(windowIdx)], pt) != FALSE) {
+                return static_cast<int>(chain.size()) - 1 - windowIdx;
+            }
+        }
+    } else if (target.active) {
         const int closest = ClosestLevelsUpToSize(chain, pt, target.width, target.height);
         if (closest >= 0) {
             return closest;
@@ -370,7 +399,20 @@ void UpdateStickyTargetAfterWheel(const ElementChain& chain, POINT pt, bool hasD
         target = StickySizeTarget{};  // wheeled back to the default at this point
         return;
     }
-    target = StickyTargetForRect(RectForLevelsUp(chain, clamped));
+    const size_t idx = chain.size() - 1 - static_cast<size_t>(clamped);
+    const ElementLevel& level = chain[idx];
+    target = StickyTargetForRect(level.rect);
+    // The window level is the first Window-kind entry (directly below the display
+    // level when present): remember "window", not this window's size, so the choice
+    // follows the window level on every later point and window.
+    for (size_t i = 0; i < chain.size(); ++i) {
+        if (chain[i].kind == ElementKind::Window) {
+            if (idx == i) {
+                target.kind = StickyTargetKind::Window;
+            }
+            break;
+        }
+    }
 }
 
 void UpdateStickyTargetAfterWheel(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel,
@@ -385,6 +427,13 @@ void UpdateStickyTargetAfterWheel(const std::vector<RECT>& chain, POINT pt, bool
         return;
     }
     target = StickyTargetForRect(RectForLevelsUp(chain, clamped));
+    // Rectangle-only chains: the window level is the one below a display level (index
+    // 1) or the outermost level (index 0); wheeling onto it sets a Window target.
+    const int idx = static_cast<int>(chain.size()) - 1 - clamped;
+    const int windowIdx = (hasDisplayLevel && chain.size() > 1) ? 1 : 0;
+    if (idx == windowIdx) {
+        target.kind = StickyTargetKind::Window;
+    }
 }
 
 int SnapshotAnchorIndex(const std::vector<ElementRect>& rawInnerRects) {

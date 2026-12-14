@@ -1391,6 +1391,26 @@ void TestSettingsPersistence() {
     ASSERT_TRUE(!loadedInvalid.stickySnapTarget.active);
     ASSERT_EQ(loadedInvalid.stickySnapTarget.width, 0);
 
+    // Sticky window target round-trip (snap_sticky_window=1), size kept informationally;
+    // a window target with no size at all also round-trips, and clearing drops the kind.
+    third.stickySnapTarget = pellic::StickySizeTarget{true, 320, 200, pellic::StickyTargetKind::Window};
+    ASSERT_TRUE(pellic::SaveSettings(third));
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(got.stickySnapTarget.active);
+      ASSERT_TRUE(got.stickySnapTarget.kind == pellic::StickyTargetKind::Window);
+      ASSERT_EQ(got.stickySnapTarget.width, 320);
+      ASSERT_EQ(got.stickySnapTarget.height, 200); }
+    third.stickySnapTarget = pellic::StickySizeTarget{true, 0, 0, pellic::StickyTargetKind::Window};
+    ASSERT_TRUE(pellic::SaveSettings(third));
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(got.stickySnapTarget.active);
+      ASSERT_TRUE(got.stickySnapTarget.kind == pellic::StickyTargetKind::Window); }
+    third.stickySnapTarget = pellic::StickySizeTarget{};
+    ASSERT_TRUE(pellic::SaveSettings(third));
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(!got.stickySnapTarget.active);
+      ASSERT_TRUE(got.stickySnapTarget.kind == pellic::StickyTargetKind::Size); }
+
     // Missing or garbage snap values on disk fall back to the defaults (small on, no target).
     const auto writeIni = [&](const char* text) {
         std::ofstream out(settingsPath, std::ios::binary | std::ios::trunc);
@@ -1430,8 +1450,27 @@ void TestSettingsPersistence() {
     { const pellic::AppSettings got = pellic::LoadSettings();
       ASSERT_TRUE(!got.snapSmallElements);
       ASSERT_TRUE(got.stickySnapTarget.active);
+      ASSERT_TRUE(got.stickySnapTarget.kind == pellic::StickyTargetKind::Size);  // legacy file, no window key
       ASSERT_EQ(got.stickySnapTarget.width, 111);
       ASSERT_EQ(got.stickySnapTarget.height, 222); }
+    // Window target on disk: kind wins, a size is not required.
+    writeIni("snap_sticky_active=1\r\nsnap_sticky_window=1\r\n");
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(got.stickySnapTarget.active);
+      ASSERT_TRUE(got.stickySnapTarget.kind == pellic::StickyTargetKind::Window); }
+    writeIni("snap_sticky_active=1\r\nsnap_sticky_window=1\r\nsnap_sticky_width=0\r\nsnap_sticky_height=200\r\n");
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(got.stickySnapTarget.active);
+      ASSERT_TRUE(got.stickySnapTarget.kind == pellic::StickyTargetKind::Window); }
+    // Garbage window value keeps the size target; window=1 while inactive stays inactive.
+    writeIni("snap_sticky_active=1\r\nsnap_sticky_width=111\r\nsnap_sticky_height=222\r\nsnap_sticky_window=banana\r\n");
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(got.stickySnapTarget.active);
+      ASSERT_TRUE(got.stickySnapTarget.kind == pellic::StickyTargetKind::Size); }
+    writeIni("snap_sticky_active=0\r\nsnap_sticky_window=1\r\nsnap_sticky_width=111\r\nsnap_sticky_height=222\r\n");
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(!got.stickySnapTarget.active);
+      ASSERT_TRUE(got.stickySnapTarget.kind == pellic::StickyTargetKind::Size); }
 
     pellic::SetSettingsPathOverrideForTest(L"");
 }
@@ -2805,6 +2844,129 @@ void TestElementSnapLogic() {
         ASSERT_TRUE(!pellic::StickyTargetForRect(RECT{}).active);
     }
 
+    // Sticky window target: wheeling onto the Window level remembers "window", not a
+    // size, so every later point selects that chain's Window level -- even where an
+    // inner region matches the first window's size exactly (the size trap).
+    {
+        using EK = pellic::ElementKind;
+        const RECT virtBig{0, 0, 4000, 2000};
+        const RECT mon1{0, 0, 1920, 1080};
+        const RECT win1{100, 100, 1100, 800};     // 1000x700
+        const RECT pane1{150, 150, 950, 700};     // 800x550, large region
+        const RECT btn1{200, 200, 300, 240};      // 100x40 control
+        const std::vector<pellic::ElementRect> raw1 = {{pane1, EK::Pane}, {btn1, EK::Button}};
+        const pellic::ElementChain chain1 = pellic::WithDisplayLevel(
+            pellic::BuildElementChainLevels(win1, raw1, virt, 120, true), mon1, virt);
+        ASSERT_EQ(chain1.size(), size_t{4});  // display, window, pane, button
+        const POINT pt1{250, 220};            // on the button; default is the pane
+        ASSERT_EQ(pellic::DefaultLevelsUp(chain1, pt1, true, 120), 1);
+
+        // Wheel up onto the window: a window target (size kept informationally).
+        pellic::StickySizeTarget target;
+        pellic::UpdateStickyTargetAfterWheel(chain1, pt1, true, 120, 2, target);
+        ASSERT_TRUE(target.active);
+        ASSERT_TRUE(target.kind == pellic::StickyTargetKind::Window);
+        ASSERT_EQ(target.width, 1000);
+        ASSERT_EQ(target.height, 700);
+        // Wheel up again onto the display: a size target again, as before.
+        pellic::UpdateStickyTargetAfterWheel(chain1, pt1, true, 120, 3, target);
+        ASSERT_TRUE(target.active);
+        ASSERT_TRUE(target.kind == pellic::StickyTargetKind::Size);
+        ASSERT_EQ(target.width, 1920);
+        // Wheel back down onto the window: window target again.
+        pellic::UpdateStickyTargetAfterWheel(chain1, pt1, true, 120, 2, target);
+        ASSERT_TRUE(target.kind == pellic::StickyTargetKind::Window);
+        const pellic::StickySizeTarget windowTarget = target;
+
+        // Another, larger window whose pane is exactly the first window's size: a size
+        // target would snap to the pane, the window target must select the window.
+        const RECT mon2{1920, 0, 3840, 1080};
+        const RECT win2{2000, 100, 3600, 1000};   // 1600x900
+        const RECT pane2{2100, 200, 3100, 900};   // 1000x700, exactly win1's size
+        const RECT btn2{2200, 300, 2300, 340};
+        const std::vector<pellic::ElementRect> raw2 = {{pane2, EK::Pane}, {btn2, EK::Button}};
+        const pellic::ElementChain chain2 = pellic::WithDisplayLevel(
+            pellic::BuildElementChainLevels(win2, raw2, virtBig, 120, true), mon2, virtBig);
+        ASSERT_EQ(chain2.size(), size_t{4});
+        const POINT pt2{2250, 320};
+        const pellic::StickySizeTarget sizeTrap = pellic::StickyTargetForRect(win1);
+        ASSERT_EQ(pellic::ResolveLevelsUp(chain2, pt2, true, 120, sizeTrap), 1);  // the pane (exact size)
+        ASSERT_EQ(pellic::ResolveLevelsUp(chain2, pt2, true, 120, windowTarget), 2);
+        { const RECT got = pellic::RectForLevelsUp(chain2, pellic::ResolveLevelsUp(chain2, pt2, true, 120, windowTarget)); ASSERT_TRUE(::EqualRect(&got, &win2) != FALSE); }
+
+        // Clearing unchanged: wheeling down onto the default (the pane) clears it, and
+        // landing on the window where the window IS the default clears it too.
+        pellic::StickySizeTarget clearing = windowTarget;
+        pellic::UpdateStickyTargetAfterWheel(chain2, pt2, true, 120,
+                                             pellic::DefaultLevelsUp(chain2, pt2, true, 120), clearing);
+        ASSERT_TRUE(!clearing.active);
+        const POINT ptToolbar{3400, 950};  // in win2, outside pane2: default is the window
+        ASSERT_EQ(pellic::DefaultLevelsUp(chain2, ptToolbar, true, 120), 2);
+        clearing = windowTarget;
+        pellic::UpdateStickyTargetAfterWheel(chain2, ptToolbar, true, 120, 2, clearing);
+        ASSERT_TRUE(!clearing.active);
+
+        // Levels below the window keep size targets: wheel down to the button from the
+        // pane default, and down to the pane where the window is the default.
+        pellic::UpdateStickyTargetAfterWheel(chain1, pt1, true, 120, 0, target);
+        ASSERT_TRUE(target.active);
+        ASSERT_TRUE(target.kind == pellic::StickyTargetKind::Size);
+        ASSERT_EQ(target.width, 100);
+        ASSERT_EQ(target.height, 40);
+        const POINT ptBare{1050, 750};  // in win1, outside pane1: default is the window
+        pellic::UpdateStickyTargetAfterWheel(chain1, ptBare, true, 120, 1, target);
+        ASSERT_TRUE(target.active);
+        ASSERT_TRUE(target.kind == pellic::StickyTargetKind::Size);
+        ASSERT_EQ(target.width, 800);
+        ASSERT_EQ(target.height, 550);
+
+        // Fallbacks: a display-only chain and a point outside the window level resolve
+        // exactly like the default rule.
+        const pellic::ElementChain displayOnly{{mon1, EK::Display, false}};
+        ASSERT_EQ(pellic::ResolveLevelsUp(displayOnly, pt1, true, 120, windowTarget),
+                  pellic::DefaultLevelsUp(displayOnly, pt1, true, 120));
+        const POINT ptOutsideWin{3700, 1000};  // in mon2, outside win2
+        ASSERT_EQ(pellic::ResolveLevelsUp(chain2, ptOutsideWin, true, 120, windowTarget),
+                  pellic::DefaultLevelsUp(chain2, ptOutsideWin, true, 120));
+
+        // Window-only chain (snap_regions off shape) and small-elements-off chain:
+        // the window target still selects the window level, and wheeling onto it in
+        // the small-off chain sets a window target.
+        const pellic::ElementChain winOnly = pellic::WithDisplayLevel(
+            pellic::ElementChain{{win2, EK::Window, true}}, mon2, virtBig);
+        ASSERT_EQ(pellic::ResolveLevelsUp(winOnly, pt2, true, 120, windowTarget), 0);  // innermost = the window
+        { const RECT got = pellic::RectForLevelsUp(winOnly, pellic::ResolveLevelsUp(winOnly, pt2, true, 120, windowTarget)); ASSERT_TRUE(::EqualRect(&got, &win2) != FALSE); }
+        const pellic::ElementChain smallOff = pellic::WithDisplayLevel(
+            pellic::BuildElementChainLevels(win2, raw2, virtBig, 120, false), mon2, virtBig);
+        ASSERT_EQ(smallOff.size(), size_t{3});  // display, window, pane (button cut off)
+        ASSERT_EQ(pellic::ResolveLevelsUp(smallOff, pt2, true, 120, windowTarget), 1);
+        pellic::StickySizeTarget smallOffTarget;
+        pellic::UpdateStickyTargetAfterWheel(smallOff, pt2, true, 120, 1, smallOffTarget);
+        ASSERT_TRUE(smallOffTarget.active);
+        ASSERT_TRUE(smallOffTarget.kind == pellic::StickyTargetKind::Window);
+
+        // Rectangle-only chains: the window level is the position below the display,
+        // and wheeling onto it sets a window target there too.
+        const std::vector<RECT> rectChain1{mon1, win1, pane1};
+        pellic::StickySizeTarget rectTarget;
+        pellic::UpdateStickyTargetAfterWheel(rectChain1, pt1, true, 120, 1, rectTarget);
+        ASSERT_TRUE(rectTarget.active);
+        ASSERT_TRUE(rectTarget.kind == pellic::StickyTargetKind::Window);
+        const std::vector<RECT> rectChain2{mon2, win2, pane2};
+        ASSERT_EQ(pellic::ResolveLevelsUp(rectChain2, pt2, true, 120, rectTarget), 1);
+        { const RECT got = pellic::RectForLevelsUp(rectChain2, pellic::ResolveLevelsUp(rectChain2, pt2, true, 120, rectTarget)); ASSERT_TRUE(::EqualRect(&got, &win2) != FALSE); }
+        ASSERT_EQ(pellic::ResolveLevelsUp(rectChain2, ptOutsideWin, true, 120, rectTarget),
+                  pellic::DefaultLevelsUp(rectChain2, ptOutsideWin, true, 120));
+
+        // Sanitizing: a window target needs no size (garbage sides drop to 0), an
+        // inactive one drops entirely.
+        { const auto got = pellic::SanitizeStickySizeTarget(pellic::StickySizeTarget{true, 0, 0, pellic::StickyTargetKind::Window});
+          ASSERT_TRUE(got.active && got.kind == pellic::StickyTargetKind::Window); }
+        { const auto got = pellic::SanitizeStickySizeTarget(pellic::StickySizeTarget{true, -5, -1, pellic::StickyTargetKind::Window});
+          ASSERT_TRUE(got.active && got.width == 0 && got.height == 0); }
+        ASSERT_TRUE(!pellic::SanitizeStickySizeTarget(pellic::StickySizeTarget{false, 0, 0, pellic::StickyTargetKind::Window}).active);
+    }
+
     // Snapshot anchor: innermost region, its parent when the chain ends at the region,
     // or the window (-1) when there is no region below it.
     {
@@ -2882,6 +3044,14 @@ void TestElementSnapLogic() {
         ASSERT_EQ(pellic::ClosestLevelsUpToSize(chainB, onB, sizeA.width, sizeA.height), 1);
         { const RECT got = pellic::RectForLevelsUp(chainB, pellic::ClosestLevelsUpToSize(chainB, onB, sizeA.width, sizeA.height)); ASSERT_TRUE(::EqualRect(&got, &btnB) != FALSE); }
         ASSERT_EQ(pellic::ResolveLevelsUp(chainB, onB, false, 120, sizeA), 1);
+        // A window target resolves on the snapshot chain too (the TryApplySnapshot path):
+        // the chain's Window level wins over the same-sized sibling button.
+        { const pellic::StickySizeTarget winTarget{true, 0, 0, pellic::StickyTargetKind::Window};
+          ASSERT_EQ(pellic::ResolveLevelsUp(chainB, onB, false, 120, winTarget), 4);
+          { const RECT got = pellic::RectForLevelsUp(chainB, pellic::ResolveLevelsUp(chainB, onB, false, 120, winTarget)); ASSERT_TRUE(::EqualRect(&got, &win) != FALSE); }
+          pellic::StickySizeTarget wheeled;
+          pellic::UpdateStickyTargetAfterWheel(chainB, onB, false, 120, 4, wheeled);
+          ASSERT_TRUE(wheeled.active && wheeled.kind == pellic::StickyTargetKind::Window); }
         // With small elements off the snapshot chain stops at the anchor pane: the button
         // and text entries drop out, and a sticky button-size target resolves to the pane
         // (the closest allowed level) instead of snapping onto the sibling button.

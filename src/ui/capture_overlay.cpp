@@ -45,7 +45,7 @@ constexpr UINT kRevealCapMs = 3000;
 // While the overlay is hidden it receives no mouse messages, so the real cursor is
 // polled on a timer and the hover point re-resolved when the cursor physically moves.
 constexpr UINT kHiddenPollMs = 20;
-// Across a window change (sticky size or an inner previous highlight), keep the highlight
+// Across a window change (sticky target or an inner previous highlight), keep the highlight
 // suppressed for at most this long waiting for the new window's first answer; warm probe
 // round trips measured 47-94 ms here, so normal movement is not delayed.
 constexpr UINT kWindowTransitionHoldMs = 150;
@@ -1049,9 +1049,10 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 if (delta != 0) {
                     const RECT prevHover = hoverRect_;
                     levelsUp_ = StepLevelsUp(levelsUp_, static_cast<int>(chain_.size()), delta > 0 ? 1 : -1);
-                    // Remember the wheel-chosen size (cleared when wheeling back to the
-                    // default level at the cursor), so later hover points keep a similar
-                    // size without more wheel input.
+                    // Remember the wheel choice (cleared when wheeling back to the
+                    // default level at the cursor): a window target when the wheel
+                    // lands on the Window level, a size target otherwise, so later
+                    // hover points keep that level kind/size without more wheel input.
                     UpdateStickyTargetAfterWheel(chain_, cursorScreenPt_, chainHasDisplay_,
                                                  ChainMinSizePx(), levelsUp_, stickyTarget_);
                     RefreshHoverFromChain();
@@ -1789,7 +1790,7 @@ void CaptureOverlay::CleanupResources() noexcept {
     snapshot_.entries.shrink_to_fit();
     snapshot_.anchorPath.shrink_to_fit();
     snapshotHwnd_ = nullptr;
-    // stickyTarget_ is kept: the wheel size carries over to the next capture.
+    // stickyTarget_ is kept: the wheel target carries over to the next capture.
     chainHwnd_ = nullptr;
     notifyHwnd_ = nullptr;
     gdiplusScope_.reset();
@@ -1872,7 +1873,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                 }
                 // No-jump transition hold: across a window change the highlight stays
                 // suppressed briefly when the previous highlight was an inner level or a
-                // sticky size is active (the new window's window-level flash would jump
+                // sticky target is active (the new window's window-level flash would jump
                 // again); BeginHighlightHold never extends an already-running hold. The
                 // initial wait needs no hold: while awaiting the first reveal the window
                 // itself is hidden, so nothing is painted at all.
@@ -1903,7 +1904,7 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
             } else {
                 // Same window: keep the wheel level while its rectangle still holds the
                 // cursor (the display level follows the monitor, as on the probe path),
-                // unless a sticky size target picks the closest level here.
+                // unless a sticky target resolves the level here (window or closest size).
                 RebuildChainDisplayLevel(screenPt);
                 if (stickyTarget_.active) {
                     ApplyStickySelection(screenPt);
@@ -1986,8 +1987,9 @@ bool CaptureOverlay::TryApplySnapshot(POINT screenPt) {
     ElementChain full = WithDisplayLevel(windowChain, GetMonitorRectAtPoint(screenPt), virtualRect_);
     chainHasDisplay_ = full.size() > windowChain.size();
     chain_ = std::move(full);
-    // The snapshot chain's own default (before any sticky override), so the next probe
-    // answer's comparison in ApplyElementResult stays meaningful.
+    // The snapshot chain's own default (before any sticky override -- a window target
+    // resolves to this chain's Window level here too), so the next probe answer's
+    // comparison in ApplyElementResult stays meaningful.
     defaultLevelsUp_ = DefaultLevelsUp(chain_, screenPt, chainHasDisplay_, minSize);
     levelsUp_ = stickyTarget_.active
                     ? ResolveLevelsUp(chain_, screenPt, chainHasDisplay_, minSize, stickyTarget_)
@@ -2035,7 +2037,8 @@ bool CaptureOverlay::ApplyElementResult() {
     // Default = innermost large region containing the cursor (over the page: the content area;
     // over the tabs/toolbar or a small region only: the whole window). Small levels and
     // individual controls below the large ones are wheel-down only. The display level is
-    // never the default. With a sticky wheel size, the level closest to the target wins.
+    // never the default. With a sticky wheel target, the window level (window target)
+    // or the level closest to the target size (size target) wins.
     const int newDefault = DefaultLevelsUp(next, cursorScreenPt_, nextHasDisplay, minSize);
     bool sameChain = next.size() == chain_.size() && nextHasDisplay == chainHasDisplay_;
     for (size_t i = 0; sameChain && i < next.size(); ++i) {

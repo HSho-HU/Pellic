@@ -244,24 +244,42 @@ int StepLevelsUp(int levelsUp, int chainSize, int delta);
 RECT RectForLevelsUp(const std::vector<RECT>& chain, int levelsUp);
 RECT RectForLevelsUp(const ElementChain& chain, int levelsUp);
 
-// Sticky wheel size: once the user wheels to a level that is not the default at that
-// point, the size of the wheel-chosen rectangle is remembered as a target. At every
-// later hover point (and when a new probe result arrives) the selection is the chain
-// level containing the cursor whose size is closest to the target, comparing width
-// and height on a log scale (so 2x and 1/2x are equidistant); ties prefer the inner
-// level. The target survives leaving the rectangle, the window and the display; it is
+// Sticky wheel target: once the user wheels to a level that is not the default at that
+// point, that choice is remembered. There are two kinds:
+// - Size: at every later hover point (and when a new probe result arrives) the selection
+//   is the chain level containing the cursor whose size is closest to the remembered
+//   size, comparing width and height on a log scale (so 2x and 1/2x are equidistant);
+//   ties prefer the inner level.
+// - Window: when the wheel lands on the Window level (the ElementKind::Window entry,
+//   directly below the Display level when present), every later hover point selects
+//   that chain's Window level regardless of size, so a large inner region of another
+//   window that happens to be closer in size never wins. Fallback when a chain has no
+//   Window level containing the point (a display-only chain, or the point outside the
+//   window level): the default rule, exactly as with no target. The desktop has no
+//   chain at all (the overlay shows the whole display) and a taskbar chain carries its
+//   rect as the Window level, which is also its default, so neither changes.
+// The target survives leaving the rectangle, the window and the display; it is
 // kept across captures while the tray runs, and cleared only when a wheel step lands
 // back on the default level at the wheel point. Without a target, ResolveLevelsUp is the default rule above.
+// width/height keep the size of the rectangle the wheel landed on in both kinds (for
+// Window they are informational only and may be 0, e.g. a persisted window target).
+enum class StickyTargetKind : int {
+    Size = 0,
+    Window = 1,
+};
+
 struct StickySizeTarget {
     bool active = false;
     int width = 0;
     int height = 0;
+    StickyTargetKind kind = StickyTargetKind::Size;
 };
 
 StickySizeTarget StickyTargetForRect(const RECT& rc) noexcept;
 
-// The target usable for resolution and persistence: inactive unless active with both sides
-// positive (persisted values that are missing or garbage sanitize to none).
+// The target usable for resolution and persistence: inactive unless active; a Size
+// target also needs both sides positive, while a Window target is kept even with a
+// zero size (persisted values that are missing or garbage sanitize to none).
 StickySizeTarget SanitizeStickySizeTarget(const StickySizeTarget& target) noexcept;
 
 // |log(w/targetW)| + |log(h/targetH)|; a huge value when any side is not positive.
@@ -276,15 +294,20 @@ int ClosestLevelsUpToSize(const ElementChain& chain, POINT pt, int targetWidth, 
 int ClosestLevelsUpToSize(const std::vector<RECT>& chain, int targetWidth, int targetHeight);
 int ClosestLevelsUpToSize(const ElementChain& chain, int targetWidth, int targetHeight);
 
-// Sticky resolution: the closest level to the target when one is active, else the
-// default level for pt.
+// Sticky resolution: a Window target selects the chain's Window level (typed chains:
+// the first ElementKind::Window entry containing pt; rectangle-only chains: the level
+// at the window position, index 1 below a display level else 0, containing pt), a
+// Size target selects the closest level to its size, and otherwise (no target, or no
+// Window level containing pt) the default level for pt applies.
 int ResolveLevelsUp(const ElementChain& chain, POINT pt, bool hasDisplayLevel, int minSizePx,
                     const StickySizeTarget& target);
 int ResolveLevelsUp(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel, int minSizePx,
                     const StickySizeTarget& target);
 
 // Applies the wheel outcome to the target: cleared when newLevelsUp equals the default
-// level at pt, otherwise set to the size of the level newLevelsUp now selects.
+// level at pt, otherwise set from the level newLevelsUp now selects -- a Window
+// target when that level is the Window level, a Size target for every other level
+// (inner levels and the Display level included).
 void UpdateStickyTargetAfterWheel(const ElementChain& chain, POINT pt, bool hasDisplayLevel,
                                   int minSizePx, int newLevelsUp, StickySizeTarget& target);
 void UpdateStickyTargetAfterWheel(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel,

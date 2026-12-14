@@ -21,7 +21,7 @@ struct AppSettings {
     bool snapEnabled = true;  // master snap toggle: off = no window/element highlight at all, drag-select only
     bool snapRegions = true;  // element-region snapping via the probe helper (needs snapEnabled)
     bool snapSmallElements = true;  // wheel reaches small regions/controls below the default (needs snapRegions)
-    StickySizeTarget stickySnapTarget{};  // last wheel-chosen snap size, kept across restarts
+    StickySizeTarget stickySnapTarget{};  // last wheel-chosen snap target (size or window), kept across restarts
     HotkeySet hotkeys = HotkeySet::Defaults();  // global shortcuts (settings window)
     RecordOptions record;                       // last choices made in the recording bar
 };

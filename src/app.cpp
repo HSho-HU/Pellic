@@ -913,7 +913,8 @@ void PellicApp::ApplySnapSettingsToOverlay() {
 void PellicApp::PersistStickySnapTargetIfChanged() {
     const StickySizeTarget current = SanitizeStickySizeTarget(captureOverlay_.StickySnapTarget());
     const StickySizeTarget saved = SanitizeStickySizeTarget(settings_.stickySnapTarget);
-    if (current.active == saved.active && current.width == saved.width && current.height == saved.height) {
+    if (current.active == saved.active && current.width == saved.width && current.height == saved.height &&
+        current.kind == saved.kind) {
         return;
     }
     settings_.stickySnapTarget = current;
@@ -922,7 +923,7 @@ void PellicApp::PersistStickySnapTargetIfChanged() {
 
 void PellicApp::OnCaptureFinished(CaptureResult result) {
     // The capture is over (accepted, cancelled or a recording region): persist a changed
-    // sticky wheel size once here, never per wheel tick or mouse move.
+    // sticky wheel target (size or window) once here, never per wheel tick or mouse move.
     PersistStickySnapTargetIfChanged();
 
     ImageBuffer localFrozen = std::move(frozenScreen_);

@@ -479,6 +479,7 @@ AppSettings LoadSettings() {
     bool stickyActive = false;
     int stickyWidth = 0;
     int stickyHeight = 0;
+    bool stickyWindow = false;
     while (!view.empty()) {
         const size_t nl = view.find('\n');
         std::string_view line = (nl == std::string_view::npos) ? view : view.substr(0, nl);
@@ -544,6 +545,10 @@ AppSettings LoadSettings() {
             if (const auto parsed = ParseIntValue(val)) {
                 stickyHeight = *parsed;
             }
+        } else if (key == "snap_sticky_window") {
+            if (const auto parsed = ParseBoolValue(val)) {
+                stickyWindow = *parsed;
+            }
         } else if (key == "rec_resolution") {
             ParseResolutionPreset(val, settings.record.resolution);
         } else if (key == "rec_fps") {
@@ -577,9 +582,11 @@ AppSettings LoadSettings() {
         }
     }
 
-    // Missing or garbage sticky values (inactive, non-positive or unparseable size) keep no target.
-    settings.stickySnapTarget =
-        SanitizeStickySizeTarget(StickySizeTarget{stickyActive, stickyWidth, stickyHeight});
+    // Missing or garbage sticky values keep no target; a window target (snap_sticky_window=1)
+    // needs no size, and legacy files without the key stay size targets.
+    settings.stickySnapTarget = SanitizeStickySizeTarget(StickySizeTarget{
+        stickyActive, stickyWidth, stickyHeight,
+        stickyWindow ? StickyTargetKind::Window : StickyTargetKind::Size});
     settings.hotkeys = SanitizeHotkeySet(loadedHotkeys);
     return settings;
 }
@@ -621,7 +628,8 @@ bool SaveSettings(const AppSettings& settings) {
     payload += std::to_string(sticky.width);
     payload += "\r\nsnap_sticky_height=";
     payload += std::to_string(sticky.height);
-    payload += "\r\n";
+    payload += "\r\nsnap_sticky_window=";
+    payload += (sticky.active && sticky.kind == StickyTargetKind::Window) ? "1\r\n" : "0\r\n";
     const HotkeySet hotkeys = SanitizeHotkeySet(settings.hotkeys);
     for (int i = 0; i < kHotkeyActionCount; ++i) {
         const HotkeyAction action = HotkeyActionAt(i);

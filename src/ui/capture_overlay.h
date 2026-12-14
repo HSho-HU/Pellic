@@ -52,7 +52,8 @@ public:
     // Must be called before Start().
     void SetSnapSmallElementsEnabled(bool enabled) noexcept { snapSmallElements_ = enabled; }
 
-    // Sticky wheel size loaded from settings (sanitized). Must be called before Start();
+    // Sticky wheel target loaded from settings (sanitized; a size target or a window
+    // target that always reselects the Window level). Must be called before Start();
     // the value also survives captures, so later Starts keep it unless reset here.
     void SetStickySnapTarget(const StickySizeTarget& target) noexcept {
         stickyTarget_ = SanitizeStickySizeTarget(target);
@@ -104,8 +105,9 @@ private:
     void ArmRevealTimers();
     void DisarmRevealTimers() noexcept;
     void RefreshHoverFromChain();
-    // When a sticky wheel-size target is active, selects the chain level at screenPt
-    // whose size is closest (log scale) to the target; otherwise leaves levelsUp_ alone.
+    // When a sticky wheel target is active, resolves screenPt through it (the Window
+    // level for a window target, the closest-sized level for a size target, the
+    // default where neither applies); otherwise leaves levelsUp_ alone.
     void ApplyStickySelection(POINT screenPt);
     // Resolves screenPt against the last probe answer's snapshot (sibling controls inside
     // its anchor) and, on a hit below the anchor, provisionally replaces the chain so the
@@ -196,8 +198,10 @@ private:
     bool probeRequested_ = false;
     int levelsUp_ = 0;        // 0 = smallest kept element, larger = parent (wheel)
     int defaultLevelsUp_ = 0; // level chosen by the last probe answer (window for a small leaf)
-    // Sticky wheel size: set by wheeling away from the default level, kept across
-    // captures, cleared when a wheel step lands back on the default level (see element_snap.h).
+    // Sticky wheel target: set by wheeling away from the default level (a window
+    // target when the wheel lands on the Window level, a size target otherwise),
+    // kept across captures, cleared when a wheel step lands back on the default
+    // level (see element_snap.h).
     StickySizeTarget stickyTarget_;
     // Last probe answer's anchor snapshot for chainHwnd_ (local sibling hit-testing while
     // the next answer is in flight); cleared with the chain, never kept past the overlay.
