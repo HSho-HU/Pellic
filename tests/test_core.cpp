@@ -1314,6 +1314,8 @@ void TestSettingsPersistence() {
     ASSERT_TRUE(!defaults.captureElevatedApps);
     ASSERT_EQ(defaults.galleryAutoHideMs, 7000u);
     ASSERT_TRUE(!defaults.launchAtStartup);
+    ASSERT_TRUE(defaults.snapSmallElements);  // default on: current behaviour
+    ASSERT_TRUE(!defaults.stickySnapTarget.active);
 
     pellic::AppSettings custom;
     custom.captureElevatedApps = true;
@@ -1337,6 +1339,64 @@ void TestSettingsPersistence() {
     ASSERT_TRUE(!loadedSecond.captureElevatedApps);
     ASSERT_EQ(loadedSecond.galleryAutoHideMs, 10000u);
     ASSERT_TRUE(!loadedSecond.launchAtStartup);
+
+    // Snap settings round-trip: small elements off plus a persisted sticky size, then cleared.
+    pellic::AppSettings third;
+    third.snapSmallElements = false;
+    third.stickySnapTarget = pellic::StickySizeTarget{true, 320, 200};
+    ASSERT_TRUE(pellic::SaveSettings(third));
+    const pellic::AppSettings loadedThird = pellic::LoadSettings();
+    ASSERT_TRUE(!loadedThird.snapSmallElements);
+    ASSERT_TRUE(loadedThird.stickySnapTarget.active);
+    ASSERT_EQ(loadedThird.stickySnapTarget.width, 320);
+    ASSERT_EQ(loadedThird.stickySnapTarget.height, 200);
+
+    third.snapSmallElements = true;
+    third.stickySnapTarget = pellic::StickySizeTarget{};
+    ASSERT_TRUE(pellic::SaveSettings(third));
+    const pellic::AppSettings loadedCleared = pellic::LoadSettings();
+    ASSERT_TRUE(loadedCleared.snapSmallElements);
+    ASSERT_TRUE(!loadedCleared.stickySnapTarget.active);
+    ASSERT_EQ(loadedCleared.stickySnapTarget.width, 0);
+    ASSERT_EQ(loadedCleared.stickySnapTarget.height, 0);
+
+    // An invalid in-memory target (active with a zero side, or dimensions while inactive)
+    // saves as none.
+    third.stickySnapTarget = pellic::StickySizeTarget{true, 0, 200};
+    ASSERT_TRUE(pellic::SaveSettings(third));
+    ASSERT_TRUE(!pellic::LoadSettings().stickySnapTarget.active);
+    third.stickySnapTarget = pellic::StickySizeTarget{false, 320, 200};
+    ASSERT_TRUE(pellic::SaveSettings(third));
+    const pellic::AppSettings loadedInvalid = pellic::LoadSettings();
+    ASSERT_TRUE(!loadedInvalid.stickySnapTarget.active);
+    ASSERT_EQ(loadedInvalid.stickySnapTarget.width, 0);
+
+    // Missing or garbage snap values on disk fall back to the defaults (small on, no target).
+    const auto writeIni = [&](const char* text) {
+        std::ofstream out(settingsPath, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out << text;
+    };
+    writeIni("");
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(got.snapSmallElements && !got.stickySnapTarget.active); }
+    writeIni("snap_small_elements=banana\r\nsnap_sticky_active=banana\r\nsnap_sticky_width=12x3\r\nsnap_sticky_height=-5\r\n");
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(got.snapSmallElements && !got.stickySnapTarget.active); }
+    writeIni("snap_sticky_active=1\r\nsnap_sticky_width=0\r\nsnap_sticky_height=200\r\n");
+    ASSERT_TRUE(!pellic::LoadSettings().stickySnapTarget.active);
+    writeIni("snap_sticky_active=1\r\nsnap_sticky_width=200\r\n");
+    ASSERT_TRUE(!pellic::LoadSettings().stickySnapTarget.active);
+    writeIni("snap_sticky_active=0\r\nsnap_sticky_width=200\r\nsnap_sticky_height=200\r\n");
+    ASSERT_TRUE(!pellic::LoadSettings().stickySnapTarget.active);
+    writeIni("snap_sticky_active=1\r\nsnap_sticky_width=99999999999999999999\r\nsnap_sticky_height=200\r\n");
+    ASSERT_TRUE(!pellic::LoadSettings().stickySnapTarget.active);
+    writeIni("snap_small_elements=0\r\nsnap_sticky_active=1\r\nsnap_sticky_width=111\r\nsnap_sticky_height=222\r\n");
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(!got.snapSmallElements);
+      ASSERT_TRUE(got.stickySnapTarget.active);
+      ASSERT_EQ(got.stickySnapTarget.width, 111);
+      ASSERT_EQ(got.stickySnapTarget.height, 222); }
 
     pellic::SetSettingsPathOverrideForTest(L"");
 }

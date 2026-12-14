@@ -203,6 +203,20 @@ std::optional<uint32_t> ParseUint32Value(std::string_view value) noexcept {
     return parsed;
 }
 
+std::optional<int> ParseIntValue(std::string_view value) noexcept {
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    int parsed = 0;
+    const char* begin = value.data();
+    const char* end = begin + value.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, parsed, 10);
+    if (ec != std::errc{} || ptr != end) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
 bool WriteAllBytes(HANDLE file, const void* data, size_t size) noexcept {
     const auto* bytes = static_cast<const unsigned char*>(data);
     size_t offset = 0;
@@ -462,6 +476,9 @@ AppSettings LoadSettings() {
     }
 
     HotkeySet loadedHotkeys = HotkeySet::Defaults();
+    bool stickyActive = false;
+    int stickyWidth = 0;
+    int stickyHeight = 0;
     while (!view.empty()) {
         const size_t nl = view.find('\n');
         std::string_view line = (nl == std::string_view::npos) ? view : view.substr(0, nl);
@@ -499,6 +516,22 @@ AppSettings LoadSettings() {
         } else if (key == "image_format") {
             // Unknown or missing values keep the JPEG default.
             ParseImageFormat(val, settings.imageFormat);
+        } else if (key == "snap_small_elements") {
+            if (const auto parsed = ParseBoolValue(val)) {
+                settings.snapSmallElements = *parsed;
+            }
+        } else if (key == "snap_sticky_active") {
+            if (const auto parsed = ParseBoolValue(val)) {
+                stickyActive = *parsed;
+            }
+        } else if (key == "snap_sticky_width") {
+            if (const auto parsed = ParseIntValue(val)) {
+                stickyWidth = *parsed;
+            }
+        } else if (key == "snap_sticky_height") {
+            if (const auto parsed = ParseIntValue(val)) {
+                stickyHeight = *parsed;
+            }
         } else if (key == "rec_resolution") {
             ParseResolutionPreset(val, settings.record.resolution);
         } else if (key == "rec_fps") {
@@ -532,6 +565,9 @@ AppSettings LoadSettings() {
         }
     }
 
+    // Missing or garbage sticky values (inactive, non-positive or unparseable size) keep no target.
+    settings.stickySnapTarget =
+        SanitizeStickySizeTarget(StickySizeTarget{stickyActive, stickyWidth, stickyHeight});
     settings.hotkeys = SanitizeHotkeySet(loadedHotkeys);
     return settings;
 }
@@ -558,6 +594,15 @@ bool SaveSettings(const AppSettings& settings) {
     payload += settings.launchAtStartup ? "1\r\n" : "0\r\n";
     payload += "image_format=";
     payload += ImageFormatIniValue(settings.imageFormat);
+    payload += "\r\nsnap_small_elements=";
+    payload += settings.snapSmallElements ? "1\r\n" : "0\r\n";
+    const StickySizeTarget sticky = SanitizeStickySizeTarget(settings.stickySnapTarget);
+    payload += "snap_sticky_active=";
+    payload += sticky.active ? "1\r\n" : "0\r\n";
+    payload += "snap_sticky_width=";
+    payload += std::to_string(sticky.width);
+    payload += "\r\nsnap_sticky_height=";
+    payload += std::to_string(sticky.height);
     payload += "\r\n";
     const HotkeySet hotkeys = SanitizeHotkeySet(settings.hotkeys);
     for (int i = 0; i < kHotkeyActionCount; ++i) {
