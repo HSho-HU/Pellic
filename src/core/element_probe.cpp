@@ -32,6 +32,27 @@ constexpr uint32_t kWireMagic = 0x31454C50;  // "PLE1"
 // WireRequest.reserved flag: collect and send a snapshot even for an unchanged anchor
 // (the tray dropped its snapshot, or the point missed it).
 constexpr uint32_t kWireRequestWantSnapshot = 1;
+// WireRequest.reserved flag: prefetch batch instead of a point query. The fixed
+// request is followed by a uint32 count and that many WirePrefetchWindow entries;
+// x/y carry the cursor point the tray ordered the batch from. The helper answers
+// with tagged prefetch frames (below) from its prefetch thread, never blocking the
+// request loop: a real request arriving mid-batch cancels the remaining windows.
+constexpr uint32_t kWireRequestPrefetchBatch = 2;
+// WireReplyHeader.reserved tags which frame this is (the reply pipe is a stream of
+// tagged frames because prefetch frames can land between a real request and its
+// answer): 0 = a real query answer, 1 = one prefetched window snapshot,
+// 2 = prefetch batch terminator (also sent when a batch was cancelled early).
+constexpr uint32_t kWireReplyReal = 0;
+constexpr uint32_t kWireReplyPrefetch = 1;
+constexpr uint32_t kWireReplyPrefetchEnd = 2;
+// Per-window prefetch budget in the helper: a window whose whole-window walk does not
+// finish inside it is sent with whatever entries were collected (often only the
+// anchor, which the tray then ignores or Win32-fills) and never stalls the batch, let
+// alone real requests. The tray additionally abandons waiting for a batch that makes
+// no progress for kPrefetchNoProgressTimeout (a hung app inside the helper).
+constexpr auto kPrefetchWindowBudget = std::chrono::milliseconds(450);
+constexpr auto kPrefetchNoProgressTimeout = std::chrono::milliseconds(1500);
+constexpr auto kPrefetchAbsoluteTimeout = std::chrono::milliseconds(15000);
 // Whole-query budget across all descent levels. One cross-process cache build can take
 // ~650 ms by itself (plain Win32 windows), so a 400 ms budget aborted the descent before
 // level 2 and no smaller ancestor was ever sent. Keep it under the tray's reply timeout
@@ -72,11 +93,20 @@ struct WireElement {
 
 // Reply: header, then the chain entries, then the snapshot entries (preorder, entry 0 is
 // the anchor). anchorIndex is the chain index of the anchor level, or -1 for the window.
+// reserved is the frame tag (kWireReply*); hwnd is the frame's target window (0 on the
+// batch terminator).
 struct WireReplyHeader {
     uint32_t chainCount = 0;
     uint32_t snapshotCount = 0;
     int32_t anchorIndex = -1;
     uint32_t reserved = 0;
+    uint64_t hwnd = 0;
+};
+
+// One prefetch work item after a batch request header: the frozen window to collect.
+struct WirePrefetchWindow {
+    uint64_t hwnd = 0;
+    RECT rc{};
 };
 
 struct WireSnapshotElement {
@@ -691,15 +721,19 @@ RECT SnapshotNeighbourhood(POINT pt, const RECT& anchorRect) {
     return hood;
 }
 
+// `hood` bounds the walk (the 600 px neighbourhood for an anchor snapshot, the whole
+// window for prefetch), `capEntries` bounds the entry count, and `cancel` (prefetch
+// only) abandons the walk at the next deadline check when a real request preempts it.
 void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheRequest* cache,
-                           IUIAutomationCondition* all, const RECT& anchorRect, POINT pt,
-                           std::chrono::steady_clock::time_point deadline,
+                           IUIAutomationCondition* all, const RECT& anchorRect, const RECT& hood,
+                           POINT pt, std::chrono::steady_clock::time_point deadline,
+                           size_t capEntries, const std::atomic<bool>* cancel,
                            std::vector<SnapshotEntry>& entries) {
-    const RECT hood = SnapshotNeighbourhood(pt, anchorRect);
+    const auto cancelled = [&] { return cancel && cancel->load(); };
     const std::function<void(IUIAutomationElement*, int, int)> visit =
         [&](IUIAutomationElement* cur, int parentIdx, int depth) {
-            if (depth >= kSnapshotMaxDepth || entries.size() >= kMaxSnapshotEntries ||
-                std::chrono::steady_clock::now() >= deadline) {
+            if (depth >= kSnapshotMaxDepth || entries.size() >= capEntries ||
+                std::chrono::steady_clock::now() >= deadline || cancelled()) {
                 return;
             }
             ComPtr<IUIAutomationElementArray> kids;
@@ -718,7 +752,7 @@ void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheReq
             };
             std::vector<Hit> hits;
             for (int i = 0; i < count; ++i) {
-                if ((i & 15) == 0 && std::chrono::steady_clock::now() >= deadline) {
+                if ((i & 15) == 0 && (std::chrono::steady_clock::now() >= deadline || cancelled())) {
                     break;
                 }
                 ComPtr<IUIAutomationElement> kid;
@@ -747,7 +781,7 @@ void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheReq
                 return RectArea(a.er.rect) < RectArea(b.er.rect);
             });
             for (Hit& h : hits) {
-                if (entries.size() >= kMaxSnapshotEntries) {
+                if (entries.size() >= capEntries) {
                     return;
                 }
                 const int idx = static_cast<int>(entries.size());
@@ -763,14 +797,15 @@ void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheReq
     visit(anchorEl, 0, 0);
 }
 
-void CollectSnapshotViaMsaa(IAccessible* anchorAcc, const RECT& anchorRect, POINT pt,
-                            std::chrono::steady_clock::time_point deadline,
+void CollectSnapshotViaMsaa(IAccessible* anchorAcc, const RECT& anchorRect, const RECT& hood,
+                            POINT pt, std::chrono::steady_clock::time_point deadline,
+                            size_t capEntries, const std::atomic<bool>* cancel,
                             std::vector<SnapshotEntry>& entries) {
-    const RECT hood = SnapshotNeighbourhood(pt, anchorRect);
+    const auto cancelled = [&] { return cancel && cancel->load(); };
     const std::function<void(IAccessible*, int, int)> visit =
         [&](IAccessible* acc, int parentIdx, int depth) {
-            if (depth >= kSnapshotMaxDepth || entries.size() >= kMaxSnapshotEntries ||
-                std::chrono::steady_clock::now() >= deadline) {
+            if (depth >= kSnapshotMaxDepth || entries.size() >= capEntries ||
+                std::chrono::steady_clock::now() >= deadline || cancelled()) {
                 return;
             }
             long count = 0;
@@ -790,7 +825,7 @@ void CollectSnapshotViaMsaa(IAccessible* anchorAcc, const RECT& anchorRect, POIN
             for (long i = 1; i <= count; ++i) {
                 // Each accChild call is cross-process and can block for tens of ms on a
                 // slow provider; stop scanning at the deadline instead of after it.
-                if (std::chrono::steady_clock::now() >= deadline) {
+                if (std::chrono::steady_clock::now() >= deadline || cancelled()) {
                     break;
                 }
                 // get_accChild takes the child VARIANT (VT_I4 id) and returns the child
@@ -858,7 +893,7 @@ void CollectSnapshotViaMsaa(IAccessible* anchorAcc, const RECT& anchorRect, POIN
                 return RectArea(a.rc) < RectArea(b.rc);
             });
             for (Hit& h : hits) {
-                if (entries.size() >= kMaxSnapshotEntries) {
+                if (entries.size() >= capEntries) {
                     return;
                 }
                 const int idx = static_cast<int>(entries.size());
@@ -987,21 +1022,25 @@ ElementSnapshot CollectSnapshot(const ChainCandidate* winner, IUIAutomationEleme
         return snap;  // anchor only: protects the tray's reply timeout on slow chains
     }
     const auto snapDeadline = (std::min)(now + kSnapshotBudget, hardDeadline);
+    const RECT hood = SnapshotNeighbourhood(pt, anchorRect);
     bool triedMsaaAnchor = false;
     if (winner && anchorIdx >= 0 && anchorIdx < static_cast<int>(winner->uiaElements.size()) &&
         winner->uiaElements[static_cast<size_t>(anchorIdx)] && cache && all) {
         CollectSnapshotViaUia(winner->uiaElements[static_cast<size_t>(anchorIdx)].p, cache, all,
-                              anchorRect, pt, snapDeadline, snap.entries);
+                              anchorRect, hood, pt, snapDeadline, kMaxSnapshotEntries, nullptr,
+                              snap.entries);
     } else if (winner && anchorIdx >= 0 && anchorIdx < static_cast<int>(winner->msaaElements.size()) &&
                winner->msaaElements[static_cast<size_t>(anchorIdx)]) {
         triedMsaaAnchor = true;
-        CollectSnapshotViaMsaa(winner->msaaElements[static_cast<size_t>(anchorIdx)].p, anchorRect, pt,
-                               snapDeadline, snap.entries);
+        CollectSnapshotViaMsaa(winner->msaaElements[static_cast<size_t>(anchorIdx)].p, anchorRect,
+                               hood, pt, snapDeadline, kMaxSnapshotEntries, nullptr, snap.entries);
     } else if (anchorIdx < 0 && winner && !winner->msaaElements.empty() && winner->msaaElements[0]) {
         triedMsaaAnchor = true;
-        CollectSnapshotViaMsaa(winner->msaaElements[0].p, anchorRect, pt, snapDeadline, snap.entries);
+        CollectSnapshotViaMsaa(winner->msaaElements[0].p, anchorRect, hood, pt, snapDeadline,
+                               kMaxSnapshotEntries, nullptr, snap.entries);
     } else if (root && cache && all) {
-        CollectSnapshotViaUia(root, cache, all, anchorRect, pt, snapDeadline, snap.entries);
+        CollectSnapshotViaUia(root, cache, all, anchorRect, hood, pt, snapDeadline,
+                              kMaxSnapshotEntries, nullptr, snap.entries);
     }
     // Generic OLEACC anchor objects (classic Win32 panes) often enumerate no children at
     // all. When the MSAA walk found nothing below the anchor, retry from the UIA window
@@ -1011,7 +1050,8 @@ ElementSnapshot CollectSnapshot(const ChainCandidate* winner, IUIAutomationEleme
         const auto fbNow = std::chrono::steady_clock::now();
         if (fbNow < hardDeadline) {
             const auto fbDeadline = (std::min)(fbNow + kSnapshotBudget, hardDeadline);
-            CollectSnapshotViaUia(root, cache, all, anchorRect, pt, fbDeadline, snap.entries);
+            CollectSnapshotViaUia(root, cache, all, anchorRect, hood, pt, fbDeadline,
+                                  kMaxSnapshotEntries, nullptr, snap.entries);
         }
     }
     return snap;
@@ -1162,40 +1202,186 @@ bool WriteExact(HANDLE h, const void* buf, DWORD size) {
     return true;
 }
 
-void HelperLoop(HANDLE in, HANDLE out) {
-    const bool comOk = SUCCEEDED(::CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+// One helper-side UIA session on the calling thread (its own MTA apartment): the
+// request loop and the prefetch thread each own one, created through separate
+// CUIAutomation instances, so a prefetch walk never shares cache requests with a real
+// query. `comOk` tells the owner to CoUninitialize when the session dies.
+struct UiaSession {
+    bool comOk = false;
     ComPtr<IUIAutomation> uia;
     ComPtr<IUIAutomationCacheRequest> cache;
     ComPtr<IUIAutomationCondition> all;
     ComPtr<IUIAutomationTreeWalker> walker;
-    if (comOk &&
-        SUCCEEDED(::CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
-                                     __uuidof(IUIAutomation), reinterpret_cast<void**>(uia.put()))) &&
-        uia) {
-        ComPtr<IUIAutomation6> uia6;
-        if (SUCCEEDED(uia->QueryInterface(__uuidof(IUIAutomation6), reinterpret_cast<void**>(uia6.put()))) && uia6) {
-            uia6->put_ConnectionTimeout(150);
-            uia6->put_TransactionTimeout(300);
+
+    bool Usable() const { return uia && cache && all; }
+};
+
+void InitUiaSession(UiaSession& s) {
+    s.comOk = SUCCEEDED(::CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+    if (!s.comOk ||
+        FAILED(::CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                                  __uuidof(IUIAutomation), reinterpret_cast<void**>(s.uia.put()))) ||
+        !s.uia) {
+        s.uia.reset();
+        return;
+    }
+    ComPtr<IUIAutomation6> uia6;
+    if (SUCCEEDED(s.uia->QueryInterface(__uuidof(IUIAutomation6), reinterpret_cast<void**>(uia6.put()))) && uia6) {
+        uia6->put_ConnectionTimeout(150);
+        uia6->put_TransactionTimeout(300);
+    }
+    if (FAILED(s.uia->CreateCacheRequest(s.cache.put())) || !s.cache ||
+        FAILED(s.uia->CreateTrueCondition(s.all.put())) || !s.all) {
+        s.cache.reset();
+        s.all.reset();
+        s.uia.reset();
+        return;
+    }
+    s.cache->AddProperty(UIA_BoundingRectanglePropertyId);
+    s.cache->AddProperty(UIA_IsOffscreenPropertyId);
+    s.cache->AddProperty(UIA_ControlTypePropertyId);
+    s.cache->AddProperty(UIA_NativeWindowHandlePropertyId);
+    // The parent-walk walker (a true condition traverses every element); a failed
+    // walker only disables the cheap ElementFromPoint path.
+    s.uia->CreateTreeWalker(s.all.p, s.walker.put());
+    if (auto* handler = new (std::nothrow) NoopFocusHandler()) {
+        s.uia->AddFocusChangedEventHandler(nullptr, handler);
+        handler->Release();
+    }
+}
+
+void ReleaseUiaSession(UiaSession& s) {
+    if (s.uia) {
+        s.uia->RemoveAllEventHandlers();
+    }
+    s.walker.reset();
+    s.all.reset();
+    s.cache.reset();
+    s.uia.reset();
+    if (s.comOk) {
+        ::CoUninitialize();
+        s.comOk = false;
+    }
+}
+
+// Serializes tagged reply frames onto the reply pipe: the request loop writes real
+// answers while the prefetch thread writes snapshot frames, and a frame must never
+// interleave byte-wise with another.
+struct OutFrames {
+    HANDLE out = nullptr;
+    std::mutex mutex;
+
+    // One frame: header (tag + target HWND), chain entries, snapshot entries. The
+    // snapshot is truncated to the tag's entry cap; a real answer whose anchor fell
+    // outside the truncated chain sends no snapshot (the tray keeps its previous one).
+    bool Write(uint32_t tag, HWND hwnd, const std::vector<ElementRect>& chain,
+               const ElementSnapshot& snapshotIn, int32_t anchorIndex) {
+        ElementSnapshot snapshot = snapshotIn;
+        const size_t cap = tag == kWireReplyPrefetch ? kMaxPrefetchSnapshotEntries : kMaxSnapshotEntries;
+        if (snapshot.entries.size() > cap) {
+            snapshot.entries.resize(cap);
         }
-        if (FAILED(uia->CreateCacheRequest(cache.put())) || !cache ||
-            FAILED(uia->CreateTrueCondition(all.put())) || !all) {
-            cache.reset();
-            all.reset();
-            uia.reset();
-        } else {
-            cache->AddProperty(UIA_BoundingRectanglePropertyId);
-            cache->AddProperty(UIA_IsOffscreenPropertyId);
-            cache->AddProperty(UIA_ControlTypePropertyId);
-            cache->AddProperty(UIA_NativeWindowHandlePropertyId);
-            // The parent-walk walker (a true condition traverses every element); a
-            // failed walker only disables the cheap ElementFromPoint path.
-            uia->CreateTreeWalker(all.p, walker.put());
-            if (auto* handler = new (std::nothrow) NoopFocusHandler()) {
-                uia->AddFocusChangedEventHandler(nullptr, handler);
-                handler->Release();
-            }
+        if (tag == kWireReplyReal && anchorIndex >= static_cast<int32_t>(chain.size())) {
+            snapshot.entries.clear();
+        }
+        std::vector<WireElement> wire(chain.size());
+        for (size_t i = 0; i < chain.size(); ++i) {
+            wire[i].rc = chain[i].rect;
+            wire[i].kind = static_cast<int32_t>(chain[i].kind);
+        }
+        std::vector<WireSnapshotElement> snapWire(snapshot.entries.size());
+        for (size_t i = 0; i < snapshot.entries.size(); ++i) {
+            snapWire[i].rc = snapshot.entries[i].rect;
+            snapWire[i].kind = static_cast<int32_t>(snapshot.entries[i].kind);
+            snapWire[i].parent = snapshot.entries[i].parent;
+        }
+        WireReplyHeader header;
+        header.chainCount = static_cast<uint32_t>(wire.size());
+        header.snapshotCount = static_cast<uint32_t>(snapWire.size());
+        header.anchorIndex = anchorIndex;
+        header.reserved = tag;
+        header.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+        std::lock_guard<std::mutex> lock(mutex);
+        return WriteExact(out, &header, sizeof(header)) &&
+               (wire.empty() ||
+                WriteExact(out, wire.data(), static_cast<DWORD>(wire.size() * sizeof(WireElement)))) &&
+               (snapWire.empty() ||
+                WriteExact(out, snapWire.data(),
+                           static_cast<DWORD>(snapWire.size() * sizeof(WireSnapshotElement))));
+    }
+};
+
+struct PrefetchJob {
+    HWND hwnd = nullptr;
+    RECT rect{};
+};
+
+// Whole-window snapshot for one prefetched window: anchor entry = the (frozen) window
+// rect, then a full-window walk (hood = the window, cursor clamped inside it for the
+// nearest-first child order) under the per-window budget and the entry cap. UIA first;
+// when it enumerates nothing below the anchor (generic OLEACC windows), MSAA from the
+// window's client object. Partial results (deadline/cancel) keep the preorder entries
+// collected so far; the tray Win32-fills an anchor-only result or drops it.
+ElementSnapshot CollectPrefetchWindow(const UiaSession& s, const PrefetchJob& job, POINT cursorPt,
+                                      std::chrono::steady_clock::time_point deadline,
+                                      const std::atomic<bool>* cancel) {
+    ElementSnapshot snap;
+    snap.entries.push_back(SnapshotEntry{job.rect, ElementKind::Window, -1});
+    if (RectArea(job.rect) <= 0) {
+        return snap;
+    }
+    const POINT clampedPt{(std::max)(cursorPt.x, job.rect.left), (std::max)(cursorPt.y, job.rect.top)};
+    const POINT insidePt{(std::min)(clampedPt.x, job.rect.right - 1), (std::min)(clampedPt.y, job.rect.bottom - 1)};
+    if (s.Usable()) {
+        ComPtr<IUIAutomationElement> root;
+        if (SUCCEEDED(s.uia->ElementFromHandle(job.hwnd, root.put())) && root) {
+            CollectSnapshotViaUia(root.p, s.cache.p, s.all.p, job.rect, job.rect, insidePt, deadline,
+                                  kMaxPrefetchSnapshotEntries, cancel, snap.entries);
         }
     }
+    if (snap.entries.size() < 2 && !(cancel && cancel->load()) &&
+        std::chrono::steady_clock::now() < deadline) {
+        ComPtr<IAccessible> acc;
+        if (SUCCEEDED(::AccessibleObjectFromWindow(job.hwnd, static_cast<DWORD>(OBJID_CLIENT),
+                                                   __uuidof(IAccessible),
+                                                   reinterpret_cast<void**>(acc.put()))) &&
+            acc) {
+            CollectSnapshotViaMsaa(acc.p, job.rect, job.rect, insidePt, deadline,
+                                   kMaxPrefetchSnapshotEntries, cancel, snap.entries);
+        }
+    }
+    return snap;
+}
+
+void PrefetchMain(std::shared_ptr<OutFrames> frames, std::vector<PrefetchJob> jobs, POINT cursorPt,
+                  const std::atomic<bool>* cancel) {
+    UiaSession session;
+    InitUiaSession(session);
+    const std::vector<ElementRect> noChain;
+    for (const PrefetchJob& job : jobs) {
+        if (cancel && cancel->load()) {
+            break;
+        }
+        ElementSnapshot snap = CollectPrefetchWindow(
+            session, job, cursorPt, std::chrono::steady_clock::now() + kPrefetchWindowBudget, cancel);
+        if (!frames->Write(kWireReplyPrefetch, job.hwnd, noChain, snap, -1)) {
+            break;  // tray gone: the request loop sees EOF and exits too
+        }
+        if (cancel && cancel->load()) {
+            break;  // preempted mid-batch: terminator still goes out below
+        }
+    }
+    frames->Write(kWireReplyPrefetchEnd, nullptr, noChain, ElementSnapshot{}, -1);
+    ReleaseUiaSession(session);
+}
+
+void HelperLoop(HANDLE in, HANDLE out) {
+    UiaSession session;
+    InitUiaSession(session);
+    auto frames = std::make_shared<OutFrames>();
+    frames->out = out;
+    std::atomic<bool> cancelPrefetch{false};
+    std::thread prefetchThread;
     bool pointPathUseless = false;
     AnchorCacheKey lastSent;
     for (;;) {
@@ -1203,9 +1389,43 @@ void HelperLoop(HANDLE in, HANDLE out) {
         if (!ReadExact(in, &req, sizeof(req)) || req.magic != kWireMagic) {
             break;  // parent closed the pipe (or is gone)
         }
+        if ((req.reserved & kWireRequestPrefetchBatch) != 0) {
+            uint32_t count = 0;
+            if (!ReadExact(in, &count, sizeof(count)) || count > kMaxPrefetchedWindows) {
+                break;
+            }
+            std::vector<WirePrefetchWindow> wire(count);
+            if (count > 0 && !ReadExact(in, wire.data(), static_cast<DWORD>(count * sizeof(WirePrefetchWindow)))) {
+                break;
+            }
+            // A new batch supersedes any still-running one: cancel and join it (the
+            // join is bounded by the walkers' deadline/cancel checks) before spawning.
+            cancelPrefetch.store(true);
+            if (prefetchThread.joinable()) {
+                prefetchThread.join();
+            }
+            cancelPrefetch.store(false);
+            std::vector<PrefetchJob> jobs;
+            jobs.reserve(wire.size());
+            for (const WirePrefetchWindow& w : wire) {
+                jobs.push_back(PrefetchJob{reinterpret_cast<HWND>(static_cast<uintptr_t>(w.hwnd)), w.rc});
+            }
+            try {
+                prefetchThread = std::thread(PrefetchMain, frames, std::move(jobs),
+                                             POINT{req.x, req.y}, &cancelPrefetch);
+            } catch (...) {
+                break;
+            }
+            continue;  // frames arrive asynchronously; the loop keeps serving real requests
+        }
+        // A real request preempts any running prefetch batch immediately: the walk
+        // stops at its next deadline/cancel check and the remaining windows are
+        // abandoned (the prefetch thread still sends its terminator frame).
+        cancelPrefetch.store(true);
         UiaQueryResult query;
-        if (uia && cache && all) {
-            query = QueryUiaChain(uia.p, cache.p, all.p, walker ? walker.p : nullptr,
+        if (session.Usable()) {
+            query = QueryUiaChain(session.uia.p, session.cache.p, session.all.p,
+                                  session.walker ? session.walker.p : nullptr,
                                   reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)),
                                   POINT{req.x, req.y}, std::chrono::steady_clock::now() + kQueryBudget,
                                   pointPathUseless, lastSent.valid ? &lastSent : nullptr,
@@ -1226,47 +1446,17 @@ void HelperLoop(HANDLE in, HANDLE out) {
         if (elements.size() > kMaxWireRects) {
             elements.resize(kMaxWireRects);
         }
-        std::vector<WireElement> wire(elements.size());
-        for (size_t i = 0; i < elements.size(); ++i) {
-            wire[i].rc = elements[i].rect;
-            wire[i].kind = static_cast<int32_t>(elements[i].kind);
-        }
-        std::vector<SnapshotEntry>& snapEntries = query.snapshot.entries;
-        if (snapEntries.size() > kMaxSnapshotEntries) {
-            snapEntries.resize(kMaxSnapshotEntries);
-        }
-        if (anchorIndex >= static_cast<int>(elements.size())) {
-            snapEntries.clear();  // anchor fell outside the truncated chain: no usable snapshot
-        }
-        std::vector<WireSnapshotElement> snapWire(snapEntries.size());
-        for (size_t i = 0; i < snapEntries.size(); ++i) {
-            snapWire[i].rc = snapEntries[i].rect;
-            snapWire[i].kind = static_cast<int32_t>(snapEntries[i].kind);
-            snapWire[i].parent = snapEntries[i].parent;
-        }
-        WireReplyHeader header;
-        header.chainCount = static_cast<uint32_t>(wire.size());
-        header.snapshotCount = static_cast<uint32_t>(snapWire.size());
-        header.anchorIndex = anchorIndex;
-        if (!WriteExact(out, &header, sizeof(header)) ||
-            (!wire.empty() &&
-             !WriteExact(out, wire.data(), static_cast<DWORD>(wire.size() * sizeof(WireElement)))) ||
-            (!snapWire.empty() &&
-             !WriteExact(out, snapWire.data(), static_cast<DWORD>(snapWire.size() * sizeof(WireSnapshotElement))))) {
+        if (!frames->Write(kWireReplyReal, reinterpret_cast<HWND>(static_cast<uintptr_t>(req.hwnd)),
+                           elements, query.snapshot, anchorIndex)) {
             break;
         }
     }
 
-    if (uia) {
-        uia->RemoveAllEventHandlers();
+    cancelPrefetch.store(true);
+    if (prefetchThread.joinable()) {
+        prefetchThread.join();
     }
-    walker.reset();
-    all.reset();
-    cache.reset();
-    uia.reset();
-    if (comOk) {
-        ::CoUninitialize();
-    }
+    ReleaseUiaSession(session);
 }
 
 // ---- tray side: helper process session -------------------------------------------------------
@@ -1429,7 +1619,15 @@ struct ElementProbe::State {
         POINT pt{};
         bool wantSnapshot = false;
     };
+    struct PendingPrefetch {
+        std::vector<WindowSnapRect> windows;
+        POINT pt{};
+    };
     std::optional<PendingRequest> pending;
+    std::optional<PendingPrefetch> pendingPrefetch;
+    // Set from RequestPrefetch until the worker takes the batch (or drops it with a
+    // dead/absent helper), so duplicate batch requests cannot queue behind a running one.
+    std::atomic<bool> prefetchRequested{false};
     std::optional<ElementProbeResult> result;
     std::atomic<bool> stop{false};
     bool done = false;
@@ -1439,131 +1637,156 @@ struct ElementProbe::State {
 
 namespace {
 
-// Reads exactly `size` bytes with a deadline. The previous PeekNamedPipe + Sleep(1) poll
-// quantized every reply to the 15.6 ms timer tick (~7-14 ms measured overhead per answer);
-// an overlapped read wakes the instant the helper's bytes land instead. The handle must be
-// opened FILE_FLAG_OVERLAPPED (the named reply pipe in SpawnHelper): on a synchronous
-// handle ReadFile ignores the OVERLAPPED and blocks past the deadline, the stop flag and
-// CancelIoEx, so a hung helper would wedge the worker forever.
-bool ReadWithTimeout(HANDLE h, void* buf, DWORD size, ElementProbe::State& st,
-                     std::chrono::milliseconds timeout) {
-    if (size == 0) {
-        return true;
-    }
-    HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ev) {
-        return false;
-    }
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    auto* p = static_cast<uint8_t*>(buf);
-    DWORD total = 0;
-    bool ok = false;
-    while (total < size) {
-        DWORD got = 0;
-        ::ResetEvent(ev);
-        OVERLAPPED ov{};
-        ov.hEvent = ev;
-        const BOOL rd = ::ReadFile(h, p + total, size - total, &got, &ov);
-        if (!rd) {
-            if (::GetLastError() != ERROR_IO_PENDING) {
-                break;
-            }
-            bool completed = false;
-            while (!completed) {
-                const auto now = std::chrono::steady_clock::now();
-                if (st.stop.load() || now >= deadline) {
-                    ::CancelIoEx(h, &ov);
-                    ::WaitForSingleObject(ev, 100);
-                    break;
-                }
-                const long long remaining =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-                const DWORD waitMs = static_cast<DWORD>((std::min)(remaining, 20LL));
-                const DWORD dw = ::WaitForSingleObject(ev, waitMs);
-                if (dw == WAIT_OBJECT_0) {
-                    completed = true;
-                } else if (dw != WAIT_TIMEOUT) {
-                    break;
-                }
-            }
-            if (!completed || !::GetOverlappedResult(h, &ov, &got, TRUE)) {
-                break;
-            }
-        }
-        if (got == 0) {
-            break;
-        }
-        total += got;
-    }
-    ok = total == size;
-    ::CloseHandle(ev);
-    return ok;
-}
-
-struct HelperReply {
+// One decoded reply frame from the helper's tagged frame stream.
+struct HelperFrame {
+    uint32_t tag = kWireReplyReal;
+    HWND hwnd = nullptr;
     std::vector<ElementRect> elements;
     ElementSnapshot snapshot;
+    int32_t anchorIndex = -1;
 };
 
-// One round trip; nullopt when the helper failed (it is closed by the caller).
-std::optional<HelperReply> AskHelper(HelperSession& s, ElementProbe::State& st, HWND hwnd, POINT pt,
-                                     bool wantSnapshot) {
-    WireRequest req;
-    req.reserved = wantSnapshot ? kWireRequestWantSnapshot : 0;
-    req.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
-    req.x = pt.x;
-    req.y = pt.y;
-    if (!WriteExact(s.toChild, &req, sizeof(req))) {
-        return std::nullopt;
+// Buffered reader for the overlapped reply pipe. Frames arrive as a stream (a real
+// answer, prefetch snapshots and the batch terminator interleaved by tag), possibly
+// split across reads, so bytes accumulate here and whole frames are cut out as they
+// complete. FillSlice is one overlapped read waited on for a short slice: an
+// overlapped read wakes the instant bytes land (no 15.6 ms timer-tick quantization,
+// measured ~7-14 ms per answer with polling), while the short slice lets the caller
+// poll its deadline/stop/pending flags between reads. The handle must be opened
+// FILE_FLAG_OVERLAPPED (SpawnHelper): on a synchronous handle ReadFile ignores the
+// OVERLAPPED and blocks past every deadline, so a hung helper would wedge the worker.
+class FrameReader {
+public:
+    void Reset(HANDLE h) {
+        handle_ = h;
+        buffer_.clear();
     }
-    const auto timeout = s.firstReplyDone ? kReplyTimeout : kFirstReplyTimeout;
-    WireReplyHeader header;
-    if (!ReadWithTimeout(s.fromChild, &header, sizeof(header), st, timeout) ||
-        header.chainCount > kMaxWireRects || header.snapshotCount > kMaxSnapshotEntries) {
-        return std::nullopt;
-    }
-    std::vector<WireElement> wire(header.chainCount);
-    if (header.chainCount > 0 &&
-        !ReadWithTimeout(s.fromChild, wire.data(),
-                         static_cast<DWORD>(header.chainCount * sizeof(WireElement)), st, kReplyTimeout)) {
-        return std::nullopt;
-    }
-    std::vector<WireSnapshotElement> snapWire(header.snapshotCount);
-    if (header.snapshotCount > 0 &&
-        !ReadWithTimeout(s.fromChild, snapWire.data(),
-                         static_cast<DWORD>(header.snapshotCount * sizeof(WireSnapshotElement)), st,
-                         kReplyTimeout)) {
-        return std::nullopt;
-    }
-    s.firstReplyDone = true;
-    HelperReply reply;
-    reply.elements.reserve(header.chainCount);
-    for (const WireElement& w : wire) {
-        reply.elements.push_back(ElementRect{w.rc, KindFromWire(w.kind)});
-    }
-    // Rebuild the snapshot (anchor path is the chain prefix up to the anchor); drop it
-    // whole when the wire shape is not a preorder tree under a parentless anchor.
-    if (header.snapshotCount > 0 && header.anchorIndex >= -1 &&
-        (header.anchorIndex < 0 || header.anchorIndex < static_cast<int>(reply.elements.size()))) {
-        bool shapeOk = !snapWire.empty() && snapWire[0].parent == -1;
-        for (size_t i = 1; shapeOk && i < snapWire.size(); ++i) {
-            shapeOk = snapWire[i].parent >= 0 && snapWire[i].parent < static_cast<int>(i);
+
+    // Appends whatever arrives within `sliceMs`; false on slice expiry, stop, or EOF.
+    bool FillSlice(ElementProbe::State& st, int sliceMs) {
+        if (!handle_ || st.stop.load()) {
+            return false;
         }
-        if (shapeOk) {
-            ElementSnapshot& snap = reply.snapshot;
-            if (header.anchorIndex >= 0) {
-                snap.anchorPath.assign(reply.elements.begin(),
-                                       reply.elements.begin() + header.anchorIndex + 1);
+        HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) {
+            return false;
+        }
+        uint8_t tmp[16384];
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
+        DWORD got = 0;
+        const BOOL rd = ::ReadFile(handle_, tmp, sizeof(tmp), &got, &ov);
+        bool appended = false;
+        if (rd) {
+            appended = got > 0;
+            if (got > 0) {
+                buffer_.insert(buffer_.end(), tmp, tmp + got);
             }
-            snap.entries.reserve(snapWire.size());
-            for (const WireSnapshotElement& w : snapWire) {
-                snap.entries.push_back(
-                    SnapshotEntry{w.rc, KindFromWire(w.kind), static_cast<int>(w.parent)});
+        } else if (::GetLastError() == ERROR_IO_PENDING) {
+            if (::WaitForSingleObject(ev, static_cast<DWORD>(sliceMs)) == WAIT_OBJECT_0 &&
+                ::GetOverlappedResult(handle_, &ov, &got, TRUE) && got > 0) {
+                buffer_.insert(buffer_.end(), tmp, tmp + got);
+                appended = true;
+            } else {
+                ::CancelIoEx(handle_, &ov);
+                ::WaitForSingleObject(ev, 100);
             }
         }
+        ::CloseHandle(ev);
+        return appended;
     }
-    return reply;
+
+    // The next complete frame, or nullopt when the buffer holds only a prefix of one.
+    // *malformed is set when a header violates the wire caps for its tag (the stream
+    // is desynchronized; the caller closes the helper).
+    std::optional<HelperFrame> TryExtract(bool& malformed) {
+        malformed = false;
+        if (buffer_.size() < sizeof(WireReplyHeader)) {
+            return std::nullopt;
+        }
+        WireReplyHeader header;
+        std::memcpy(&header, buffer_.data(), sizeof(header));
+        const size_t snapCap = header.reserved == kWireReplyPrefetch
+                                   ? kMaxPrefetchSnapshotEntries
+                                   : kMaxSnapshotEntries;
+        if (header.reserved > kWireReplyPrefetchEnd || header.chainCount > kMaxWireRects ||
+            header.snapshotCount > snapCap ||
+            (header.reserved == kWireReplyPrefetchEnd && (header.chainCount > 0 || header.snapshotCount > 0))) {
+            malformed = true;
+            return std::nullopt;
+        }
+        const size_t frameSize = sizeof(WireReplyHeader) +
+                                 header.chainCount * sizeof(WireElement) +
+                                 header.snapshotCount * sizeof(WireSnapshotElement);
+        if (buffer_.size() < frameSize) {
+            return std::nullopt;
+        }
+        const auto* wire = reinterpret_cast<const WireElement*>(buffer_.data() + sizeof(WireReplyHeader));
+        const auto* snapWire =
+            reinterpret_cast<const WireSnapshotElement*>(buffer_.data() + sizeof(WireReplyHeader) +
+                                                         header.chainCount * sizeof(WireElement));
+        HelperFrame frame;
+        frame.tag = header.reserved;
+        frame.hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(header.hwnd));
+        frame.anchorIndex = header.anchorIndex;
+        frame.elements.reserve(header.chainCount);
+        for (uint32_t i = 0; i < header.chainCount; ++i) {
+            frame.elements.push_back(ElementRect{wire[i].rc, KindFromWire(wire[i].kind)});
+        }
+        // Rebuild the snapshot (anchor path is the chain prefix up to the anchor);
+        // drop it whole when the wire shape is not a preorder tree under a
+        // parentless anchor.
+        if (header.snapshotCount > 0 && header.anchorIndex >= -1 &&
+            (header.anchorIndex < 0 || header.anchorIndex < static_cast<int>(frame.elements.size()))) {
+            bool shapeOk = snapWire[0].parent == -1;
+            for (uint32_t i = 1; shapeOk && i < header.snapshotCount; ++i) {
+                shapeOk = snapWire[i].parent >= 0 && snapWire[i].parent < static_cast<int>(i);
+            }
+            if (shapeOk) {
+                ElementSnapshot& snap = frame.snapshot;
+                if (header.anchorIndex >= 0) {
+                    snap.anchorPath.assign(frame.elements.begin(),
+                                           frame.elements.begin() + header.anchorIndex + 1);
+                }
+                snap.entries.reserve(header.snapshotCount);
+                for (uint32_t i = 0; i < header.snapshotCount; ++i) {
+                    snap.entries.push_back(SnapshotEntry{snapWire[i].rc, KindFromWire(snapWire[i].kind),
+                                                         static_cast<int>(snapWire[i].parent)});
+                }
+            }
+        }
+        buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(frameSize));
+        return frame;
+    }
+
+private:
+    HANDLE handle_ = nullptr;
+    std::vector<uint8_t> buffer_;
+};
+
+enum class FrameReadStatus { Frame, Timeout, Failed };
+
+// Waits until `deadline` for the next complete frame (any tag; demultiplexing is the
+// caller's job). Failed covers stop, EOF, a malformed header and a dead pipe.
+FrameReadStatus ReadNextFrame(FrameReader& reader, ElementProbe::State& st,
+                              std::chrono::steady_clock::time_point deadline, HelperFrame& out) {
+    while (!st.stop.load()) {
+        bool malformed = false;
+        if (auto frame = reader.TryExtract(malformed)) {
+            out = std::move(*frame);
+            return FrameReadStatus::Frame;
+        }
+        if (malformed) {
+            return FrameReadStatus::Failed;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return FrameReadStatus::Timeout;
+        }
+        reader.FillSlice(st, 10);
+    }
+    return FrameReadStatus::Failed;
 }
+
 
 // Tray-side snapshot for the Win32 fallback path (helper dead or UIA empty): the anchor
 // child's descendant windows near the point, so classic dialogs stay instant even then.
@@ -1572,12 +1795,13 @@ struct Win32SnapshotCtx {
     HWND anchor = nullptr;
     RECT hood{};
     ElementSnapshot* snap = nullptr;
+    size_t capEntries = kMaxSnapshotEntries;
     std::vector<std::pair<HWND, int>> byHwnd;
 };
 
 BOOL CALLBACK Win32SnapshotEnumCb(HWND h, LPARAM lp) {
     auto* ctx = reinterpret_cast<Win32SnapshotCtx*>(lp);
-    if (ctx->snap->entries.size() >= kMaxSnapshotEntries) {
+    if (ctx->snap->entries.size() >= ctx->capEntries) {
         return FALSE;
     }
     if (!::IsWindowVisible(h)) {
@@ -1657,87 +1881,55 @@ ElementSnapshot BuildWin32Snapshot(HWND target, POINT pt, const std::vector<Elem
     return snap;
 }
 
+// Whole-window Win32 snapshot for the prefetch path: the window itself as anchor and
+// every visible descendant window inside it (EnumChildWindows is preorder, so parents
+// precede children), capped at the prefetch entry cap. Used when the helper's snapshot
+// for a window stayed anchor-only (classic Win32 windows UIA/MSAA enumerate poorly).
+ElementSnapshot BuildWin32WindowSnapshot(HWND target, const RECT& windowRect) {
+    ElementSnapshot snap;
+    if (!target || !::IsWindow(target) || RectArea(windowRect) <= 0) {
+        return snap;
+    }
+    snap.entries.push_back(SnapshotEntry{windowRect, ElementKind::Window, -1});
+    Win32SnapshotCtx ctx;
+    ctx.anchor = target;
+    ctx.hood = windowRect;
+    ctx.snap = &snap;
+    ctx.capEntries = kMaxPrefetchSnapshotEntries;
+    ctx.byHwnd.push_back({target, 0});
+    ::EnumChildWindows(target, Win32SnapshotEnumCb, reinterpret_cast<LPARAM>(&ctx));
+    return snap;
+}
+
 void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
     HelperSession session;
+    FrameReader reader;
     bool helperTried = false;
+    bool prefetchActive = false;
     HWND lastHwnd = nullptr;
 
-    for (;;) {
-        HWND hwnd = nullptr;
-        POINT pt{};
-        bool wantSnapshot = false;
-        {
-            std::unique_lock<std::mutex> lock(st->mutex);
-            st->cv.wait(lock, [&] { return st->stop.load() || st->pending.has_value(); });
-            if (st->stop.load()) {
-                break;
-            }
-            hwnd = st->pending->hwnd;
-            pt = st->pending->pt;
-            // A new target window always wants a fresh snapshot (the helper's cache is
-            // keyed by window, and the overlay dropped the previous window's snapshot);
-            // the overlay additionally asks whenever it holds no usable snapshot.
-            wantSnapshot = st->pending->wantSnapshot || hwnd != lastHwnd;
-            lastHwnd = hwnd;
-            st->pending.reset();
-        }
-
-        // The helper starts with the first request (never for synthetic windows without an HWND).
+    const auto ensureHelper = [&]() {
         if (!helperTried) {
             helperTried = true;
             if (!SpawnHelper(session)) {
                 session = HelperSession{};
-            }
-        }
-
-        ElementProbeResult res;
-        res.hwnd = hwnd;
-        res.point = pt;
-        if (session.process) {
-            if (auto reply = AskHelper(session, *st, hwnd, pt, wantSnapshot)) {
-                res.elements = std::move(reply->elements);
-                res.snapshot = std::move(reply->snapshot);
-                // Classic Win32 anchors often enumerate no MSAA children (measured: the
-                // helper snapshot stays anchor-only while its UIA retry also times out).
-                // Fall back to the local Win32 descendant snapshot when it provably
-                // describes the same subtree: either the anchor rectangles are exactly
-                // equal, or the Win32 walk is window-anchored and its deepest entry at
-                // the query point is exactly the helper chain's leaf rectangle (the
-                // leaf is a real child window, as in classic dialogs).
-                if (res.snapshot.entries.size() < 2 && !res.snapshot.anchorPath.empty()) {
-                    ElementSnapshot winSnap = BuildWin32Snapshot(hwnd, pt, res.elements);
-                    bool anchorMatches = !winSnap.anchorPath.empty() &&
-                                         ::EqualRect(&winSnap.anchorPath.back().rect,
-                                                     &res.snapshot.anchorPath.back().rect) != FALSE;
-                    bool leafMatches = false;
-                    if (winSnap.anchorPath.empty() && !res.elements.empty()) {
-                        const int best = FindSnapshotEntryAt(winSnap, pt);
-                        leafMatches = best >= 0 &&
-                                      ::EqualRect(&winSnap.entries[static_cast<size_t>(best)].rect,
-                                                  &res.elements.back().rect) != FALSE;
-                    }
-                    if (winSnap.entries.size() >= 2 && (anchorMatches || leafMatches)) {
-                        res.snapshot = std::move(winSnap);
-                    }
-                }
             } else {
-                session.Close();  // hung, crashed or unreadable: Win32 children only from now on
+                reader.Reset(session.fromChild);
             }
         }
-        if (st->stop.load()) {
-            break;
-        }
-        if (res.elements.empty()) {
-            res.elements = QueryWin32ChildChain(hwnd, pt);
-            res.snapshot = BuildWin32Snapshot(hwnd, pt, res.elements);
-        }
-
+    };
+    const auto closeHelper = [&]() {
+        session.Close();
+        reader.Reset(nullptr);
+        prefetchActive = false;
+    };
+    const auto deliver = [&](ElementProbeResult res) {
         HWND notify = nullptr;
         UINT msg = 0;
         {
             std::lock_guard<std::mutex> lock(st->mutex);
             if (st->stop.load()) {
-                break;
+                return;
             }
             st->result = std::move(res);
             notify = st->notify;
@@ -1746,9 +1938,226 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         if (notify) {
             ::PostMessageW(notify, msg, 0, 0);
         }
+    };
+    // One prefetched window frame -> overlay result. An anchor-only helper snapshot
+    // (classic Win32 windows enumerate nothing via UIA/MSAA) is Win32-filled locally
+    // so the cache still covers the window; the overlay drops anything under 2 entries.
+    const auto deliverPrefetchFrame = [&](const HelperFrame& frame) {
+        ElementProbeResult res;
+        res.isPrefetch = true;
+        res.hwnd = frame.hwnd;
+        res.snapshot = frame.snapshot;
+        res.windowRect = !res.snapshot.entries.empty() ? res.snapshot.entries[0].rect : RECT{};
+        if (res.snapshot.entries.size() < 2 && res.hwnd && RectArea(res.windowRect) > 0) {
+            ElementSnapshot winSnap = BuildWin32WindowSnapshot(res.hwnd, res.windowRect);
+            if (winSnap.entries.size() >= 2) {
+                res.snapshot = std::move(winSnap);
+            }
+        }
+        deliver(std::move(res));
+    };
+    const auto deliverEndFrame = [&]() {
+        prefetchActive = false;
+        ElementProbeResult res;
+        res.isPrefetchEnd = true;
+        deliver(std::move(res));
+    };
+    // Takes the pending real request (adjusting the fresh-snapshot rule) or nullopt.
+    // Caller must hold st->mutex. A new target window always wants a fresh snapshot
+    // (the helper's cache is keyed by window, and the overlay dropped the previous
+    // window's snapshot); the overlay additionally asks whenever it holds no usable
+    // snapshot for the point.
+    const auto takeRealLocked = [&]() -> std::optional<ElementProbe::State::PendingRequest> {
+        if (!st->pending) {
+            return std::nullopt;
+        }
+        ElementProbe::State::PendingRequest req = *st->pending;
+        req.wantSnapshot = req.wantSnapshot || req.hwnd != lastHwnd;
+        lastHwnd = req.hwnd;
+        st->pending.reset();
+        return req;
+    };
+
+    // One real round trip: writes the request, then reads tagged frames until the
+    // matching real answer lands (prefetch frames arriving meanwhile are delivered
+    // to the overlay cache and the terminator is consumed). On any helper failure
+    // the session is closed and the Win32 child chain is the answer, as before.
+    const auto performReal = [&](const ElementProbe::State::PendingRequest& req) {
+        ensureHelper();
+        ElementProbeResult res;
+        res.hwnd = req.hwnd;
+        res.point = req.pt;
+        bool answered = false;
+        if (session.process) {
+            WireRequest wire;
+            wire.reserved = req.wantSnapshot ? kWireRequestWantSnapshot : 0;
+            wire.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(req.hwnd));
+            wire.x = req.pt.x;
+            wire.y = req.pt.y;
+            bool sent = WriteExact(session.toChild, &wire, sizeof(wire));
+            if (sent) {
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      (session.firstReplyDone ? kReplyTimeout : kFirstReplyTimeout);
+                while (!st->stop.load() && std::chrono::steady_clock::now() < deadline) {
+                    HelperFrame frame;
+                    if (ReadNextFrame(reader, *st, deadline, frame) != FrameReadStatus::Frame) {
+                        break;
+                    }
+                    if (frame.tag == kWireReplyPrefetch) {
+                        deliverPrefetchFrame(frame);
+                        continue;
+                    }
+                    if (frame.tag == kWireReplyPrefetchEnd) {
+                        deliverEndFrame();
+                        continue;
+                    }
+                    session.firstReplyDone = true;
+                    res.elements = std::move(frame.elements);
+                    res.snapshot = std::move(frame.snapshot);
+                    answered = true;
+                    break;
+                }
+            }
+            if (!answered && !st->stop.load()) {
+                closeHelper();  // hung, crashed or unreadable: Win32 children only from now on
+            }
+        }
+        if (st->stop.load()) {
+            return;
+        }
+        if (answered && res.snapshot.entries.size() < 2 && !res.snapshot.anchorPath.empty()) {
+            // Classic Win32 anchors often enumerate no MSAA children (measured: the
+            // helper snapshot stays anchor-only while its UIA retry also times out).
+            // Fall back to the local Win32 descendant snapshot when it provably
+            // describes the same subtree: either the anchor rectangles are exactly
+            // equal, or the Win32 walk is window-anchored and its deepest entry at
+            // the query point is exactly the helper chain's leaf rectangle (the
+            // leaf is a real child window, as in classic dialogs).
+            ElementSnapshot winSnap = BuildWin32Snapshot(req.hwnd, req.pt, res.elements);
+            bool anchorMatches = !winSnap.anchorPath.empty() &&
+                                 ::EqualRect(&winSnap.anchorPath.back().rect,
+                                             &res.snapshot.anchorPath.back().rect) != FALSE;
+            bool leafMatches = false;
+            if (winSnap.anchorPath.empty() && !res.elements.empty()) {
+                const int best = FindSnapshotEntryAt(winSnap, req.pt);
+                leafMatches = best >= 0 &&
+                              ::EqualRect(&winSnap.entries[static_cast<size_t>(best)].rect,
+                                          &res.elements.back().rect) != FALSE;
+            }
+            if (winSnap.entries.size() >= 2 && (anchorMatches || leafMatches)) {
+                res.snapshot = std::move(winSnap);
+            }
+        }
+        if (res.elements.empty()) {
+            res.elements = QueryWin32ChildChain(req.hwnd, req.pt);
+            res.snapshot = BuildWin32Snapshot(req.hwnd, req.pt, res.elements);
+        }
+        deliver(std::move(res));
+    };
+
+    // One prefetch batch: writes the work list, then streams tagged frames as the
+    // helper's prefetch thread finishes each window. A pending real request
+    // preempts immediately (the request bytes go out now; the helper's request loop
+    // cancels the batch thread, and the trailing prefetch/terminator frames are
+    // demultiplexed by performReal). A batch that makes no progress for
+    // kPrefetchNoProgressTimeout is abandoned without closing the helper: late
+    // frames are still demultiplexed by the next real read, and a window that never
+    // answers simply keeps the normal probe path.
+    const auto performPrefetch = [&](ElementProbe::State::PendingPrefetch batch) {
+        ensureHelper();
+        if (!session.process || st->stop.load()) {
+            return;
+        }
+        WireRequest wire;
+        wire.reserved = kWireRequestPrefetchBatch;
+        wire.x = batch.pt.x;
+        wire.y = batch.pt.y;
+        std::vector<WirePrefetchWindow> jobs;
+        jobs.reserve(batch.windows.size());
+        for (const WindowSnapRect& w : batch.windows) {
+            jobs.push_back(WirePrefetchWindow{static_cast<uint64_t>(reinterpret_cast<uintptr_t>(w.hwnd)), w.rect});
+        }
+        const uint32_t count = static_cast<uint32_t>(jobs.size());
+        if (!WriteExact(session.toChild, &wire, sizeof(wire)) || !WriteExact(session.toChild, &count, sizeof(count)) ||
+            (!jobs.empty() && !WriteExact(session.toChild, jobs.data(), static_cast<DWORD>(jobs.size() * sizeof(WirePrefetchWindow))))) {
+            closeHelper();
+            return;
+        }
+        prefetchActive = true;
+        auto lastProgress = std::chrono::steady_clock::now();
+        const auto absoluteDeadline = lastProgress + kPrefetchAbsoluteTimeout;
+        while (!st->stop.load()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= absoluteDeadline || now - lastProgress >= kPrefetchNoProgressTimeout) {
+                prefetchActive = false;  // abandoned; see the comment above
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(st->mutex);
+                if (auto req = takeRealLocked()) {
+                    performReal(*req);  // preemption: the real answer goes first
+                    return;
+                }
+            }
+            HelperFrame frame;
+            auto sliceDeadline = now + std::chrono::milliseconds(20);
+            if (sliceDeadline > absoluteDeadline) {
+                sliceDeadline = absoluteDeadline;
+            }
+            const FrameReadStatus status = ReadNextFrame(reader, *st, sliceDeadline, frame);
+            if (status == FrameReadStatus::Failed) {
+                closeHelper();
+                return;
+            }
+            if (status == FrameReadStatus::Timeout) {
+                continue;
+            }
+            lastProgress = std::chrono::steady_clock::now();
+            if (frame.tag == kWireReplyPrefetch) {
+                deliverPrefetchFrame(frame);
+            } else if (frame.tag == kWireReplyPrefetchEnd) {
+                deliverEndFrame();
+                return;
+            } else {
+                // A real answer with no request outstanding cannot happen (real
+                // frames only follow real requests); deliver it rather than lose it.
+                ElementProbeResult res;
+                res.hwnd = frame.hwnd;
+                res.elements = std::move(frame.elements);
+                res.snapshot = std::move(frame.snapshot);
+                deliver(std::move(res));
+                return;
+            }
+        }
+    };
+
+    for (;;) {
+        std::optional<ElementProbe::State::PendingRequest> realReq;
+        std::optional<ElementProbe::State::PendingPrefetch> batch;
+        {
+            std::unique_lock<std::mutex> lock(st->mutex);
+            st->cv.wait(lock, [&] {
+                return st->stop.load() || st->pending.has_value() || st->pendingPrefetch.has_value();
+            });
+            if (st->stop.load()) {
+                break;
+            }
+            if (st->pending.has_value()) {
+                realReq = takeRealLocked();
+            } else if (st->pendingPrefetch.has_value()) {
+                batch = std::move(*st->pendingPrefetch);
+                st->pendingPrefetch.reset();
+                st->prefetchRequested.store(false);
+            }
+        }
+        if (realReq) {
+            performReal(*realReq);
+        } else if (batch) {
+            performPrefetch(std::move(*batch));
+        }
     }
 
-    session.Close();
+    closeHelper();
     {
         std::lock_guard<std::mutex> lock(st->mutex);
         st->done = true;
@@ -1829,6 +2238,35 @@ void ElementProbe::Request(HWND targetWindow, POINT screenPt, bool wantSnapshot)
             return;
         }
         state_->pending = State::PendingRequest{targetWindow, screenPt, wantSnapshot};
+    }
+    state_->cv.notify_all();
+}
+
+void ElementProbe::RequestPrefetch(const std::vector<WindowSnapRect>& windows, POINT cursorPt,
+                                   HWND excludeHwnd) {
+    if (!state_) {
+        return;
+    }
+    // One batch at a time: a second request while one is pending or being taken is
+    // dropped (the overlay asks once per capture, after the first real answer).
+    bool expected = false;
+    if (!state_->prefetchRequested.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    State::PendingPrefetch batch;
+    batch.windows = OrderPrefetchWindows(windows, cursorPt, excludeHwnd);
+    batch.pt = cursorPt;
+    if (batch.windows.empty()) {
+        state_->prefetchRequested.store(false);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->stop.load()) {
+            state_->prefetchRequested.store(false);
+            return;
+        }
+        state_->pendingPrefetch = std::move(batch);
     }
     state_->cv.notify_all();
 }

@@ -36,6 +36,13 @@ struct ElementProbeResult {
     // Anchor-subtree snapshot carried with the answer (empty when none was collected), so
     // the overlay can hit-test sibling controls locally while the next answer is in flight.
     ElementSnapshot snapshot;
+    // Prefetch delivery (see RequestPrefetch): a whole-window snapshot for `hwnd`
+    // (elements empty, windowRect = the frozen window rect, snapshot anchor = the
+    // window), or the batch terminator isPrefetchEnd (no snapshot). Prefetch results
+    // arrive on the same message as real answers; the overlay caches them per HWND.
+    bool isPrefetch = false;
+    bool isPrefetchEnd = false;
+    RECT windowRect{};
 };
 
 class ElementProbe {
@@ -52,6 +59,17 @@ public:
     // and send one even when its anchor is unchanged; without it the helper may skip
     // re-collection and send an anchor-only reply, which keeps the tray's snapshot.
     void Request(HWND targetWindow, POINT screenPt, bool wantSnapshot = false);
+    // Asks the helper to collect whole-window snapshots of the given visible windows
+    // (ordered nearest-first from cursorPt, the excludeHwnd window skipped) in the
+    // background and stream each finished snapshot back as an isPrefetch result,
+    // followed by one isPrefetchEnd result. One batch at a time: a duplicate request
+    // while one is pending or running is dropped. A real Request preempts the batch
+    // (the helper abandons the rest); windows the helper cannot finish inside its
+    // per-window budget are skipped and keep the normal probe path. Nothing runs
+    // unless the helper session is already running (the overlay only calls this after
+    // the first real answer, with snap_regions on).
+    void RequestPrefetch(const std::vector<WindowSnapRect>& windows, POINT cursorPt,
+                         HWND excludeHwnd);
     bool TakeResult(ElementProbeResult& out);
     // Joins the worker (waits a bounded time; a stuck cross-process call is left to finish alone).
     void Stop();
