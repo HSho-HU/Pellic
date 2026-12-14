@@ -1531,14 +1531,35 @@ void TestElementPrefetchE2E(HINSTANCE hInst) {
         pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
         pellic::ElementProbe probe;
         ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+        const HWND fake1 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB101));
+        const HWND fake2 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB202));
+        const HWND fake3 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB303));
+        int seen1 = 0, seen2 = 0, seen3 = 0, ends = 0;
+        // Tally prefetch frames wherever they are taken (waiting for a real answer
+        // must not drop a prefetch frame that happens to land first).
+        auto tally = [&](const pellic::ElementProbeResult& r) {
+            if (r.isPrefetchEnd) {
+                ++ends;
+            } else if (r.isPrefetch && r.hwnd == fake1) {
+                ++seen1;
+            } else if (r.isPrefetch && r.hwnd == fake2) {
+                ++seen2;
+            } else if (r.isPrefetch && r.hwnd == fake3) {
+                ++seen3;
+            }
+        };
         auto takeReal = [&](HWND want, DWORD budgetMs, pellic::ElementProbeResult& out) {
             const ULONGLONG end = ::GetTickCount64() + budgetMs;
             while (::GetTickCount64() < end) {
                 PumpMessages(10);
                 pellic::ElementProbeResult r;
-                if (probe.TakeResult(r) && !r.isPrefetch && !r.isPrefetchEnd && r.hwnd == want) {
-                    out = std::move(r);
-                    return true;
+                while (probe.TakeResult(r)) {
+                    if (!r.isPrefetch && !r.isPrefetchEnd && r.hwnd == want) {
+                        out = std::move(r);
+                        return true;
+                    }
+                    tally(r);
+                    r = pellic::ElementProbeResult{};
                 }
             }
             return false;
@@ -1546,9 +1567,6 @@ void TestElementPrefetchE2E(HINSTANCE hInst) {
         pellic::ElementProbeResult res;
         probe.Request(winA, ptA);
         ASSERT_TRUE(takeReal(winA, 4000, res));
-        const HWND fake1 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB101));
-        const HWND fake2 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB202));
-        const HWND fake3 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xB303));
         // Ordered by the probe: fake1 (nearest), fake2, fake3; winA excluded.
         probe.RequestPrefetch({{winA, rectA},
                                {fake3, RECT{900, 60, 1200, 300}},
@@ -1566,21 +1584,12 @@ void TestElementPrefetchE2E(HINSTANCE hInst) {
         ASSERT_TRUE(res.hwnd == winB);
         // The batch resumed after the real reply: every window is still prefetched
         // exactly once, followed by exactly one terminator.
-        int seen1 = 0, seen2 = 0, seen3 = 0, ends = 0;
         const ULONGLONG gatherEnd = ::GetTickCount64() + 8000;
         while (::GetTickCount64() < gatherEnd && ends < 1) {
             PumpMessages(10);
             pellic::ElementProbeResult r;
             while (probe.TakeResult(r)) {
-                if (r.isPrefetchEnd) {
-                    ++ends;
-                } else if (r.isPrefetch && r.hwnd == fake1) {
-                    ++seen1;
-                } else if (r.isPrefetch && r.hwnd == fake2) {
-                    ++seen2;
-                } else if (r.isPrefetch && r.hwnd == fake3) {
-                    ++seen3;
-                }
+                tally(r);
                 r = pellic::ElementProbeResult{};
             }
         }
