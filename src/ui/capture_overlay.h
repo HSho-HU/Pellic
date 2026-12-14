@@ -211,7 +211,8 @@ private:
     bool chainHasDisplay_ = false;
     POINT lastRequestPt_{};   // where the last probe request was issued
     bool probeRequested_ = false;
-    int levelsUp_ = 0;        // 0 = smallest kept element, larger = parent (wheel)
+    WheelStepper wheelStepper_;  // wheel/touchpad delta accumulation + cooldown
+    int levelsUp_ = 0;       // 0 = smallest kept element, larger = parent (wheel)
     int defaultLevelsUp_ = 0; // level chosen by the last probe answer (window for a small leaf)
     // Sticky wheel target: set by wheeling away from the default level (a window
     // target when the wheel lands on the Window level, a size target otherwise),

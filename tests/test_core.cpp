@@ -2519,6 +2519,39 @@ void TestElementSnapLogic() {
         ASSERT_TRUE(!pellic::ElementBoundsToRect(0, 0, 1e300, 10, r));
     }
 
+    // WheelStepper: accumulation, cooldown, direction flip, idle gap.
+    {
+        pellic::WheelStepper w;
+        ASSERT_EQ(w.Feed(120, 1000), 1);
+        w.Reset();
+        int steps = 0;
+        for (int i = 0; i < 12; ++i) { steps += w.Feed(10, 1000 + i * 5); }
+        ASSERT_EQ(steps, 1);
+        w.Reset();
+        steps = 0;
+        for (int i = 0; i < 30; ++i) { steps += w.Feed(120, 1000 + i * 3); }  // 87 ms, inside cooldown
+        ASSERT_EQ(steps, 1);
+        w.Reset();
+        ASSERT_EQ(w.Feed(120, 1000), 1);
+        ASSERT_EQ(w.Feed(-120, 1010), -1);  // flip is not throttled
+        w.Reset();
+        ASSERT_EQ(w.Feed(60, 1000), 0);
+        ASSERT_EQ(w.Feed(-60, 1010), 0);   // flip dropped the +60
+        ASSERT_EQ(w.Feed(-60, 1020), -1);  // -60 + -60 = one step down
+        w.Reset();
+        ASSERT_EQ(w.Feed(50, 1000), 0);
+        ASSERT_EQ(w.Feed(50, 1000 + 400), 0);  // idle gap dropped the first 50
+        ASSERT_EQ(w.Feed(40, 1000 + 410), 1);
+        w.Reset();
+        ASSERT_EQ(w.Feed(120, 1000), 1);
+        ASSERT_EQ(w.Feed(120, 1000 + 160), 1);  // after cooldown
+        w.Reset();
+        // Touchpad inertia: a steady stream of small deltas keeps stepping, once per cooldown.
+        steps = 0;
+        for (int i = 0; i < 50; ++i) { steps += w.Feed(10, 1000 + i * 10); }  // 490 ms
+        ASSERT_TRUE(steps >= 4 && steps <= 5);
+    }
+
     // Wheel stepping: 0 = smallest, clamped at the window and at the smallest element.
     {
         const std::vector<RECT> chain = {{0, 0, 100, 100}, {10, 10, 90, 90}, {20, 20, 60, 60}};

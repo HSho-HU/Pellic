@@ -274,6 +274,33 @@ int StepLevelsUp(int levelsUp, int chainSize, int delta) {
     return std::clamp(levelsUp + delta, 0, chainSize - 1);
 }
 
+int WheelStepper::Feed(int delta, unsigned long long nowMs) {
+    if (delta == 0) {
+        return 0;
+    }
+    const int dir = delta > 0 ? 1 : -1;
+    if (hasMsg && nowMs - lastMsgMs > kIdleGapMs) {
+        remainder = 0;
+    }
+    hasMsg = true;
+    lastMsgMs = nowMs;
+    if (remainder != 0 && (remainder > 0) != (dir > 0)) {
+        remainder = 0;
+    }
+    remainder = std::clamp(remainder + delta, -kStepDelta, kStepDelta);
+    if (hasStep && dir == lastStepDir && nowMs - lastStepMs < kCooldownMs) {
+        return 0;  // keep the (capped) remainder so inertia steps again right after the cooldown
+    }
+    if (remainder >= kStepDelta || remainder <= -kStepDelta) {
+        remainder = 0;
+        hasStep = true;
+        lastStepMs = nowMs;
+        lastStepDir = dir;
+        return dir;
+    }
+    return 0;
+}
+
 RECT RectForLevelsUp(const std::vector<RECT>& chain, int levelsUp) {
     if (chain.empty()) {
         return RECT{};

@@ -242,6 +242,34 @@ int InnermostLevelContaining(const ElementChain& chain, POINT pt);
 // Clamped, so the wheel can keep turning at either end.
 int StepLevelsUp(int levelsUp, int chainSize, int delta);
 
+// Turns raw wheel deltas into at most one level step per call. Precision touchpads and
+// high-resolution wheels send many small deltas (plus inertia) per gesture, so deltas are
+// accumulated and one step is taken per kStepDelta. The remainder is dropped when the direction
+// flips or after an idle gap (> kIdleGapMs). Same-direction steps are at least kCooldownMs
+// apart; input during the cooldown still accumulates (capped at one step), so a continuing
+// stream such as touchpad inertia keeps stepping at that pace instead of stopping. Pure: the
+// caller supplies a millisecond timestamp (GetTickCount64 / GetMessageTime).
+struct WheelStepper {
+    // Cooldown 100 ms: shorter than a deliberate notch-by-notch scroll (~200 ms+) so a moderate
+    // mouse scroll still steps once per notch, and the pace of steps during touchpad inertia.
+    static constexpr unsigned long long kCooldownMs = 100;
+    static constexpr unsigned long long kIdleGapMs = 200;
+    // Below WHEEL_DELTA (120) so a touchpad steps with less finger travel; one mouse notch
+    // (120) is still exactly one step.
+    static constexpr int kStepDelta = 80;
+
+    int remainder = 0;
+    unsigned long long lastMsgMs = 0;
+    unsigned long long lastStepMs = 0;
+    int lastStepDir = 0;
+    bool hasMsg = false;
+    bool hasStep = false;
+
+    void Reset() { *this = WheelStepper{}; }
+    // Returns +1 / -1 for one level step in that direction, else 0.
+    int Feed(int delta, unsigned long long nowMs);
+};
+
 // The rectangle shown for a level (clamped); empty RECT when the chain is empty.
 RECT RectForLevelsUp(const std::vector<RECT>& chain, int levelsUp);
 RECT RectForLevelsUp(const ElementChain& chain, int levelsUp);

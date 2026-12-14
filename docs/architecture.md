@@ -173,12 +173,12 @@ When Pellic is idle in the system tray:
 - `bool FindWindowAtPoint(const std::vector<WindowSnapRect>& rects, POINT pt, RECT& outRect);` — a taskbar entry holding the point wins over entries above it.
 
 ### `src/core/element_snap.h` / `src/core/element_probe.h`
-- Pure: `BuildElementChain`, `BuildElementChainLevels`, `WithDisplayLevel`, `DefaultLevelsUp`, `MinElementSizePx`, `ElementBoundsToRect`, `InnermostLevelContaining`, `StepLevelsUp`, `RectForLevelsUp`, `StickyTargetForRect`, `SanitizeStickySizeTarget`, `SizeLogDistance`, `ClosestLevelsUpToSize`, `ResolveLevelsUp`, `UpdateStickyTargetAfterWheel` (typed `ElementChain`/`ElementLevel` and rectangle-only forms).
+- Pure: `BuildElementChain`, `BuildElementChainLevels`, `WithDisplayLevel`, `DefaultLevelsUp`, `MinElementSizePx`, `ElementBoundsToRect`, `InnermostLevelContaining`, `StepLevelsUp`, `WheelStepper`, `RectForLevelsUp`, `StickyTargetForRect`, `SanitizeStickySizeTarget`, `SizeLogDistance`, `ClosestLevelsUpToSize`, `ResolveLevelsUp`, `UpdateStickyTargetAfterWheel` (typed `ElementChain`/`ElementLevel` and rectangle-only forms).
 - `class ElementProbe { Start(notifyHwnd, msg); Request(hwnd, pt); TakeResult(out); Stop(); }`, `QueryWin32ChildChain`.
 - `FindWindowSnapAtPoint` (in `window_snap.h`) returns the topmost entry including its HWND.
 
 ### `src/core/element_snap.h` / `src/core/element_probe.h`
-- Pure: `BuildElementChain`, `BuildElementChainLevels`, `WithDisplayLevel`, `DefaultLevelsUp`, `MinElementSizePx`, `ElementBoundsToRect`, `InnermostLevelContaining`, `StepLevelsUp`, `RectForLevelsUp`, `StickyTargetForRect`, `SanitizeStickySizeTarget`, `SizeLogDistance`, `ClosestLevelsUpToSize`, `ResolveLevelsUp`, `UpdateStickyTargetAfterWheel` (typed `ElementChain`/`ElementLevel` and rectangle-only forms).
+- Pure: `BuildElementChain`, `BuildElementChainLevels`, `WithDisplayLevel`, `DefaultLevelsUp`, `MinElementSizePx`, `ElementBoundsToRect`, `InnermostLevelContaining`, `StepLevelsUp`, `WheelStepper`, `RectForLevelsUp`, `StickyTargetForRect`, `SanitizeStickySizeTarget`, `SizeLogDistance`, `ClosestLevelsUpToSize`, `ResolveLevelsUp`, `UpdateStickyTargetAfterWheel` (typed `ElementChain`/`ElementLevel` and rectangle-only forms).
 - Prefetch (pure): `OrderPrefetchWindows`, `DistanceSqPointToRect`, `PrefetchSnapshotCache::{Put, Contains, Find, BuildChain, Clear}` with caps `kMaxPrefetchedWindows` / `kMaxPrefetchCacheEntries` / `kMaxPrefetchSnapshotEntries`.
 - `class ElementProbe { Start(notifyHwnd, msg); Request(hwnd, pt); RequestPrefetch(windows, cursorPt, excludeHwnd); TakeResult(out); Stop(); }` (results carry `isPrefetch` / `isPrefetchEnd` / `windowRect`), `RunElementProbeHelper()` (the `--element-probe` process), `QueryWin32ChildChain`.
 - `FindWindowSnapAtPoint` (in `window_snap.h`) returns the topmost entry including its HWND.

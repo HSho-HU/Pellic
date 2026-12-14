@@ -670,6 +670,7 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         const short delta = static_cast<short>(notches > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
         for (int i = 0; i < (notches > 0 ? notches : -notches); ++i) {
             ::SendMessageW(ov, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(delta)), MAKELPARAM(pt.x, pt.y));
+            ::Sleep(160);  // past the overlay's wheel cooldown (WheelStepper)
         }
     };
 
@@ -857,6 +858,7 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         const short delta = static_cast<short>(notches > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
         for (int i = 0; i < (notches > 0 ? notches : -notches); ++i) {
             ::SendMessageW(ovOff, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(delta)), MAKELPARAM(pt.x, pt.y));
+            ::Sleep(160);  // past the overlay's wheel cooldown (WheelStepper)
         }
     };
 
@@ -948,6 +950,7 @@ void TestElementSnapE2E(HINSTANCE hInst) {
             const short delta = static_cast<short>(notches > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
             for (int i = 0; i < (notches > 0 ? notches : -notches); ++i) {
                 ::SendMessageW(ovWin, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(delta)), MAKELPARAM(pt.x, pt.y));
+                ::Sleep(160);  // past the overlay's wheel cooldown (WheelStepper)
             }
         };
         // Wheel down from the window target until it lands on the pane default and

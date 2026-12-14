@@ -733,6 +733,7 @@ bool CaptureOverlay::Start(
     chainHasDisplay_ = false;
     levelsUp_ = 0;
     defaultLevelsUp_ = 0;
+    wheelStepper_.Reset();
     snapshot_ = ElementSnapshot{};
     snapshotHwnd_ = nullptr;
     prefetchCache_.Clear();
@@ -1052,9 +1053,10 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             // Wheel up = the parent element (ends at the whole display), wheel down = back inward.
             if (active_ && !finishing_ && !mouseDown_ && revealed_ && snapEnabled_ && !highlightHold_ && chain_.size() > 1) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                if (delta != 0) {
+                const int step = wheelStepper_.Feed(delta, ::GetTickCount64());
+                if (step != 0) {
                     const RECT prevHover = hoverRect_;
-                    levelsUp_ = StepLevelsUp(levelsUp_, static_cast<int>(chain_.size()), delta > 0 ? 1 : -1);
+                    levelsUp_ = StepLevelsUp(levelsUp_, static_cast<int>(chain_.size()), step);
                     // Remember the wheel choice (cleared when wheeling back to the
                     // default level at the cursor): a window target when the wheel
                     // lands on the Window level, a size target otherwise, so later
