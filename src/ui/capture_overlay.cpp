@@ -1773,7 +1773,7 @@ bool CaptureOverlay::TryApplySnapshot(POINT screenPt) {
     const RECT windowRect = chain_[static_cast<size_t>(windowIdx)].rect;
     const int minSize = ChainMinSizePx();
     ElementChain windowChain =
-        BuildElementChainFromSnapshot(windowRect, snapshot_, screenPt, virtualRect_, minSize);
+        BuildElementChainFromSnapshot(windowRect, snapshot_, screenPt, virtualRect_, minSize, snapSmallElements_);
     if (windowChain.empty()) {
         return false;
     }
@@ -1807,7 +1807,8 @@ void CaptureOverlay::ApplyElementResult() {
     const RECT windowRect = chain_[static_cast<size_t>(windowIdx)].rect;
     const RECT displayRect = chainHasDisplay_ ? chain_.front().rect : GetMonitorRectAtPoint(cursorScreenPt_);
     const int minSize = MinElementSizePx(MonitorDpiAt(windowRect));
-    ElementChain nextWindow = BuildElementChainLevels(windowRect, res.elements, virtualRect_, minSize);
+    ElementChain nextWindow =
+        BuildElementChainLevels(windowRect, res.elements, virtualRect_, minSize, snapSmallElements_);
     if (nextWindow.empty()) {
         return;
     }

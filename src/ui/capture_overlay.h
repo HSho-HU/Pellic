@@ -40,6 +40,18 @@ public:
     // Element snapping (UI Automation, default on). Must be called before Start().
     void SetElementSnapEnabled(bool enabled) noexcept { elementSnap_ = enabled; }
 
+    // Small elements (default on): when off, chains stop at the innermost large region
+    // (region kinds at or above the minimum size only; see BuildElementChainLevels).
+    // Must be called before Start().
+    void SetSnapSmallElementsEnabled(bool enabled) noexcept { snapSmallElements_ = enabled; }
+
+    // Sticky wheel size loaded from settings (sanitized). Must be called before Start();
+    // the value also survives captures, so later Starts keep it unless reset here.
+    void SetStickySnapTarget(const StickySizeTarget& target) noexcept {
+        stickyTarget_ = SanitizeStickySizeTarget(target);
+    }
+    StickySizeTarget StickySnapTarget() const noexcept { return stickyTarget_; }
+
     void Cancel();
     bool IsActive() const noexcept;
     HWND Handle() const noexcept;
@@ -120,6 +132,7 @@ private:
     // the window; it is never the default highlight. Each level carries its kind and whether
     // it may be the default (large region elements and the window only; controls never).
     bool elementSnap_ = true;
+    bool snapSmallElements_ = true;
     ElementProbe probe_;
     HWND chainHwnd_ = nullptr;
     ElementChain chain_;

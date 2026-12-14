@@ -97,6 +97,7 @@ int PellicApp::Run(HINSTANCE hInstance, const AppOptions& options) {
     MigrateLegacyProfileAtStartup();
 
     settings_ = LoadSettings();
+    ApplySnapSettingsToOverlay();
     ApplyHotkeySettings();
     if (options_.autoHideMs.has_value()) {
         gallery_.SetAutoHideDurationMs(*options_.autoHideMs);
@@ -870,6 +871,8 @@ void PellicApp::ExecuteCaptureSnapshot() {
     frozenMonitorRects_ = EnumerateMonitorRects();
 
     std::vector<WindowSnapRect> windows = CaptureVisibleWindowRects(hwnd_);
+    // Settings changes (the small-elements toggle) apply from the next capture.
+    ApplySnapSettingsToOverlay();
     const bool started = captureOverlay_.Start(
         hInst_,
         hwnd_,
@@ -887,7 +890,26 @@ void PellicApp::ExecuteCaptureSnapshot() {
     }
 }
 
+void PellicApp::ApplySnapSettingsToOverlay() {
+    captureOverlay_.SetSnapSmallElementsEnabled(settings_.snapSmallElements);
+    captureOverlay_.SetStickySnapTarget(settings_.stickySnapTarget);
+}
+
+void PellicApp::PersistStickySnapTargetIfChanged() {
+    const StickySizeTarget current = SanitizeStickySizeTarget(captureOverlay_.StickySnapTarget());
+    const StickySizeTarget saved = SanitizeStickySizeTarget(settings_.stickySnapTarget);
+    if (current.active == saved.active && current.width == saved.width && current.height == saved.height) {
+        return;
+    }
+    settings_.stickySnapTarget = current;
+    SaveSettings(settings_);
+}
+
 void PellicApp::OnCaptureFinished(CaptureResult result) {
+    // The capture is over (accepted, cancelled or a recording region): persist a changed
+    // sticky wheel size once here, never per wheel tick or mouse move.
+    PersistStickySnapTargetIfChanged();
+
     ImageBuffer localFrozen = std::move(frozenScreen_);
     frozenScreen_.Reset();
     std::vector<RECT> localMonitors = std::move(frozenMonitorRects_);

@@ -718,6 +718,10 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(reachedSmall);
     wheel(onSmallPane, -3);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), smallPaneRect));
+    // The sticky target now holds the wheel-chosen small pane size (physical px).
+    ASSERT_TRUE(overlay.StickySnapTarget().active);
+    ASSERT_TRUE(overlay.StickySnapTarget().width == static_cast<int>(smallPaneRect.right - smallPaneRect.left));
+    ASSERT_TRUE(overlay.StickySnapTarget().height == static_cast<int>(smallPaneRect.bottom - smallPaneRect.top));
     // Sticky wheel size: the wheel chose a 100x40 rect (the small pane), and the button
     // in the pane is the same size. Sliding onto it (no wheel) snaps to the button;
     // crossing the pane shows the pane (the closest available size) on the way.
@@ -794,6 +798,80 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(finished && result.accepted);
     ASSERT_TRUE(NearRect(result.screenRect, winRect));
     ASSERT_TRUE(!overlay.IsActive());
+
+    // Small elements off (snap_small_elements=0): a fresh overlay, as after a restart with
+    // the persisted sticky size of a small button loaded. The default highlight is unchanged
+    // (pane over its button, window over the lone button), wheel-down stops at the large
+    // pane, and the too-small sticky target resolves to the pane instead of the button.
+    pellic::CaptureOverlay overlayOff;
+    overlayOff.SetSnapSmallElementsEnabled(false);
+    overlayOff.SetStickySnapTarget(pellic::StickySizeTarget{true, 100, 40});
+    ASSERT_TRUE(overlayOff.StickySnapTarget().active);
+    bool finishedOff = false;
+    pellic::CaptureResult resultOff{};
+    const std::vector<pellic::WindowSnapRect> windowsOff = {{win, winRect}};
+    ASSERT_TRUE(overlayOff.Start(hInst, nullptr, desktop, virtualRect, windowsOff, [&](pellic::CaptureResult r) {
+        finishedOff = true;
+        resultOff = r;
+    }));
+    HWND ovOff = overlayOff.Handle();
+    ASSERT_TRUE(ovOff != nullptr);
+    HWND coverOff = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"cover",
+                                      WS_POPUP | WS_VISIBLE, winRect.left, winRect.top,
+                                      winRect.right - winRect.left, winRect.bottom - winRect.top,
+                                      nullptr, nullptr, hInst, nullptr);
+    ASSERT_TRUE(coverOff != nullptr);
+    ::SetWindowPos(coverOff, HWND_TOPMOST, winRect.left, winRect.top,
+                   winRect.right - winRect.left, winRect.bottom - winRect.top, SWP_SHOWWINDOW);
+    PumpMessages(50);
+    auto moveToOff = [&](POINT pt) {
+        ::SendMessageW(ovOff, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x - virtualRect.left, pt.y - virtualRect.top));
+        PumpMessages(40);
+    };
+    auto waitHoverOff = [&](POINT pt, const RECT& want, int timeoutMs) {
+        const ULONGLONG end = ::GetTickCount64() + timeoutMs;
+        while (::GetTickCount64() < end) {
+            moveToOff(pt);
+            if (NearRect(overlayOff.HoverRect(), want)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto wheelOff = [&](POINT pt, int notches) {
+        const short delta = static_cast<short>(notches > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
+        for (int i = 0; i < (notches > 0 ? notches : -notches); ++i) {
+            ::SendMessageW(ovOff, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(delta)), MAKELPARAM(pt.x, pt.y));
+        }
+    };
+
+    ASSERT_TRUE(waitHoverOff(onPaneButton, paneRect, 6000));
+    PumpMessages(300);  // let the probe answer settle; the default stays the pane
+    moveToOff(onPaneButton);
+    ASSERT_TRUE(NearRect(overlayOff.HoverRect(), paneRect));
+    ASSERT_TRUE(waitHoverOff(onButton, winRect, 6000));
+    // Wheel-down from the pane button and from the small pane stays clamped on the pane:
+    // neither the button nor the small pane is a level any more.
+    ASSERT_TRUE(waitHoverOff(onPaneButton, paneRect, 6000));
+    for (int i = 0; i < 10; ++i) {
+        moveToOff(onPaneButton);
+        wheelOff(onPaneButton, -1);
+        PumpMessages(30);
+    }
+    ASSERT_TRUE(NearRect(overlayOff.HoverRect(), paneRect));
+    ASSERT_TRUE(waitHoverOff(onSmallPane, paneRect, 6000));
+    for (int i = 0; i < 10; ++i) {
+        moveToOff(onSmallPane);
+        wheelOff(onSmallPane, -1);
+        PumpMessages(30);
+    }
+    ASSERT_TRUE(NearRect(overlayOff.HoverRect(), paneRect));
+
+    ::DestroyWindow(coverOff);
+    overlayOff.Cancel();
+    PumpMessages(30);
+    ASSERT_TRUE(finishedOff && !resultOff.accepted);
+    ASSERT_TRUE(!overlayOff.IsActive());
 
     // UI Automation lives in the helper process: this process never maps UIAutomationCore.dll
     // because of the overlay (the test window's own provider side is not asserted here).

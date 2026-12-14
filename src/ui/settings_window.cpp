@@ -52,7 +52,7 @@ constexpr int kHotkeyFieldHeightDip = 24;
 constexpr int kHotkeyResetSizeDip = 24;
 constexpr int kHotkeyResetGapDip = 6;
 constexpr int kOuterPadBottomDip = 18;
-constexpr int kSettingRowCount = 4;
+constexpr int kSettingRowCount = 5;
 constexpr int kHotkeyCardHeightDip = kHotkeyActionCount * kHotkeyRowDip + 2 * kHotkeyCardPadDip;
 constexpr int kClientHeightDip =
     kOuterPadTopDip + kSettingRowCount * (kCardHeightDip + kCardGapDip) + kHotkeyCardHeightDip + kOuterPadBottomDip;
@@ -94,6 +94,7 @@ enum class HitControl {
     AutoHideSeg3,
     StartupToggle,
     LosslessToggle,
+    SmallElementsToggle,
     HotkeyField0,
     HotkeyField1,
     HotkeyField2,
@@ -442,6 +443,11 @@ struct SettingsWindow::Impl {
             return HitControl::LosslessToggle;
         }
 
+        const RECT smallElementsToggle = GetToggleRectForRow(4);
+        if (::PtInRect(&smallElementsToggle, pt)) {
+            return HitControl::SmallElementsToggle;
+        }
+
         return HitControl::None;
     }
 
@@ -604,6 +610,17 @@ struct SettingsWindow::Impl {
         if (ctrl == HitControl::LosslessToggle) {
             settings.imageFormat =
                 settings.imageFormat == ImageFormat::Png ? ImageFormat::Jpeg : ImageFormat::Png;
+            Invalidate();
+            auto changedCb = callbacks.onSettingsChanged;
+            if (changedCb) {
+                const AppSettings updated = settings;
+                changedCb(updated);
+            }
+            return;
+        }
+
+        if (ctrl == HitControl::SmallElementsToggle) {
+            settings.snapSmallElements = !settings.snapSmallElements;
             Invalidate();
             auto changedCb = callbacks.onSettingsChanged;
             if (changedCb) {
@@ -978,6 +995,29 @@ struct SettingsWindow::Impl {
                     g,
                     theme::ToGdiplusRectF(toggleRc),
                     settings.imageFormat == ImageFormat::Png,
+                    hoverToggle,
+                    pressToggle,
+                    dpiScale);
+            }
+
+            // Row 5: Snap to small elements (buttons and other small parts)
+            {
+                const RECT toggleRc = GetToggleRectForRow(4);
+                const bool hoverToggle = (hoveredControl == HitControl::SmallElementsToggle);
+                const bool pressToggle = (pressedControl == HitControl::SmallElementsToggle) && hoverToggle;
+
+                DrawRowCard(
+                    g,
+                    memDC.get(),
+                    4,
+                    L"ボタンなど小さな部品にも吸着",
+                    static_cast<float>(toggleRc.left),
+                    hoverToggle);
+
+                DrawToggleSwitch(
+                    g,
+                    theme::ToGdiplusRectF(toggleRc),
+                    settings.snapSmallElements,
                     hoverToggle,
                     pressToggle,
                     dpiScale);

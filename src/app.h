@@ -85,6 +85,8 @@ private:
     void ExecuteCaptureSnapshot();
     void ExecuteInstantCapture(CaptureKind kind);
     void OnCaptureFinished(CaptureResult result);
+    void ApplySnapSettingsToOverlay();
+    void PersistStickySnapTargetIfChanged();
     void FinishScreenshot(ImageBuffer& image);
     bool IsBusyCapturing() const noexcept;
 
