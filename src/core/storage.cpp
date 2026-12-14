@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cwchar>
+#include <cwctype>
 #include <mutex>
 
 namespace pellic {
@@ -245,6 +246,7 @@ void AppendFolderItems(const std::wstring& dir, bool includeImages, bool include
         item.fileName = ffd.cFileName;
         item.path = JoinPath(dir, item.fileName);
         item.isVideo = isVideo;
+        item.edited = isImage && IsEditedCaptureName(item.fileName);
         item.modifiedTime =
             (static_cast<uint64_t>(ffd.ftLastWriteTime.dwHighDateTime) << 32) |
             static_cast<uint64_t>(ffd.ftLastWriteTime.dwLowDateTime);
@@ -258,6 +260,43 @@ void AppendFolderItems(const std::wstring& dir, bool includeImages, bool include
 }
 
 }  // namespace
+
+bool IsEditedCaptureName(const std::wstring& fileName) {
+    std::wstring stem = fileName;
+    const size_t slash = stem.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        stem = stem.substr(slash + 1);
+    }
+    const size_t dot = stem.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) {
+        stem.resize(dot);
+    }
+    for (auto& ch : stem) {
+        ch = static_cast<wchar_t>(::towlower(ch));
+    }
+    return stem.find(L"edit") != std::wstring::npos;
+}
+
+std::wstring EditedOverwritePath(const std::wstring& path) {
+    if (path.empty() || IsEditedCaptureName(path)) {
+        return path;
+    }
+    const size_t slash = path.find_last_of(L"\\/");
+    const size_t nameStart = (slash == std::wstring::npos) ? 0 : slash + 1;
+    size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos || dot <= nameStart) {
+        dot = path.size();
+    }
+    const std::wstring base = path.substr(0, dot) + L"_edit";
+    const std::wstring extension = path.substr(dot);
+    std::wstring candidate = base + extension;
+    for (int i = 1; FileExists(candidate) && i <= 999; ++i) {
+        wchar_t seq[16]{};
+        std::swprintf(seq, std::size(seq), L"_%02d", i);
+        candidate = base + seq + extension;
+    }
+    return candidate;
+}
 
 std::vector<CaptureItem> ListCaptures() {
     std::vector<CaptureItem> items;

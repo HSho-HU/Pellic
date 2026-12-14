@@ -1417,10 +1417,18 @@ struct EditorWindow::Impl {
             return;
         }
         ImageBuffer composited = EditorWindow::RenderComposited(baseImage, annotations);
-        // Overwrite keeps the current file's own format (.png stays PNG, .jpg stays JPEG).
-        if (composited.Empty() || !composited.SaveAs(currentPath, ImageFormatForPath(currentPath))) {
+        // Overwrite keeps the current file's own format (.png stays PNG, .jpg stays JPEG) and
+        // marks the name as edited ("_edit" appended unless it already says so), so the
+        // gallery can tell edited images apart; the unedited file is then removed.
+        const std::wstring target = EditedOverwritePath(currentPath);
+        if (composited.Empty() || target.empty() || !composited.SaveAs(target, ImageFormatForPath(currentPath))) {
             ShowToast(L"保存に失敗しました", true);
             return;
+        }
+        if (::_wcsicmp(target.c_str(), currentPath.c_str()) != 0) {
+            ::DeleteFileW(currentPath.c_str());
+            currentPath = target;
+            fileName = ExtractFileName(target);
         }
         composited.CopyToClipboard(hwnd);
         dirty = false;

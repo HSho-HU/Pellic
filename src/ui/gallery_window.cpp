@@ -1730,6 +1730,20 @@ struct GalleryWindow::Impl {
                             g.FillPolygon(&tri, play, 3);
                         }
 
+                        if (item.edited && !item.isVideo) {
+                            // Small accent pencil badge, bottom-left of the thumbnail well:
+                            // the image was saved by the editor.
+                            const float d = ScaleF(22);
+                            const float bx = wellRf.X + ScaleF(8);
+                            const float by = wellRf.Y + wellRf.Height - ScaleF(8) - d;
+                            Gdiplus::SolidBrush badgeBg(theme::ToGdiplusColor(theme::kAccent, 225));
+                            g.FillEllipse(&badgeBg, bx, by, d, d);
+                            Gdiplus::Pen pencil(Gdiplus::Color(255, 255, 255, 255), d * 0.15f);
+                            pencil.SetStartCap(Gdiplus::LineCapTriangle);
+                            pencil.SetEndCap(Gdiplus::LineCapFlat);
+                            g.DrawLine(&pencil, bx + d * 0.33f, by + d * 0.67f, bx + d * 0.69f, by + d * 0.31f);
+                        }
+
                         // Timestamp footer (1 line)
                         const Gdiplus::RectF footerRf(
                             cardRf.X + ScaleF(8),

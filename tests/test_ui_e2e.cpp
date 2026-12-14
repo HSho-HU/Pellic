@@ -478,7 +478,7 @@ std::vector<std::wstring> SeedTestJpegs(const std::filesystem::path& tmpDir) {
          Gdiplus::Color(255, 18, 36, 40), Gdiplus::Color(255, 22, 78, 72), true, 240},
         {L"Pellic_20260401_100003.jpg", 480, 360, L"Memory Profiler",
          Gdiplus::Color(255, 38, 22, 52), Gdiplus::Color(255, 76, 36, 98), false, 180},
-        {L"Pellic_20260401_100004.jpg", 560, 360, L"settings_window.cpp",
+        {L"Pellic_20260401_100004_edit.jpg", 560, 360, L"settings_window.cpp",
          Gdiplus::Color(255, 24, 34, 48), Gdiplus::Color(255, 44, 72, 110), true, 120},
         {L"Pellic_20260401_100005.jpg", 600, 380, L"Multi-Monitor Stitch",
          Gdiplus::Color(255, 28, 36, 26), Gdiplus::Color(255, 42, 86, 54), false, 60},
@@ -2934,7 +2934,9 @@ void TestEditorWindowLiveE2E(
     ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, editorPng));
     ASSERT_TRUE(std::filesystem::exists(editorPng));
 
-    // 4. Overwrite Save via Ctrl+S
+    // 4. Overwrite Save via Ctrl+S: written as "<name>_edit.jpg", the unedited file removed
+    const std::wstring expectedOverwritePath = pellic::EditedOverwritePath(targetPath);
+    ASSERT_TRUE(expectedOverwritePath != targetPath);
     {
         BYTE origKeys[256]{};
         ::GetKeyboardState(origKeys);
@@ -2949,11 +2951,13 @@ void TestEditorWindowLiveE2E(
     }
 
     ASSERT_TRUE(overwriteSavedFired);
-    ASSERT_EQ(overwritePath, targetPath);
+    ASSERT_EQ(overwritePath, expectedOverwritePath);
     ASSERT_TRUE(!overwriteIsCopy);
+    ASSERT_TRUE(!std::filesystem::exists(targetPath));
+    ASSERT_TRUE(pellic::IsEditedCaptureName(overwritePath));
 
     std::vector<uint8_t> afterBytes;
-    ASSERT_TRUE(ReadAllFileBytes(targetPath, afterBytes));
+    ASSERT_TRUE(ReadAllFileBytes(overwritePath, afterBytes));
     ASSERT_TRUE(afterBytes.size() > 1000);
     ASSERT_EQ(afterBytes[0], uint8_t{0xFF});
     ASSERT_EQ(afterBytes[1], uint8_t{0xD8});

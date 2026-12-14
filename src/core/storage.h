@@ -14,6 +14,7 @@ struct CaptureItem {
     uint64_t modifiedTime = 0;
     uint64_t fileSize = 0;
     bool isVideo = false;  // .mp4 / .gif recordings from Videos\Pellic
+    bool edited = false;   // image whose name contains "edit" (saved by the editor)
 };
 
 void SetStorageDirOverrideForTest(const std::wstring& dir);
@@ -36,6 +37,11 @@ std::wstring GenerateNewCapturePath(const std::wstring& suffix = L"", ImageForma
 // folder is listed, newest first. Listing every image keeps captures saved under the previous
 // product name visible in the gallery after the migration.
 std::vector<CaptureItem> ListCaptures();
+// An image saved by the editor: its file name (without extension) contains "edit", any case.
+bool IsEditedCaptureName(const std::wstring& fileName);
+// Where an overwrite save writes: the same path when the name already marks an edit, otherwise
+// the same folder and extension with "_edit" appended to the name (collision-safe `_01`, ...).
+std::wstring EditedOverwritePath(const std::wstring& path);
 bool MoveFilesToRecycleBin(const std::vector<std::wstring>& paths);
 void OpenFolderInExplorer(const std::wstring& dir, const std::wstring& selectFile = L"");
 

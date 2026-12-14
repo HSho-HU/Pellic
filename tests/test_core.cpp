@@ -706,6 +706,21 @@ void TestStorage() {
     const std::wstring pEdit = pellic::GenerateNewCapturePath(L"_edit");
     ASSERT_TRUE(pEdit.ends_with(L"_edit.jpg"));
 
+    // Edited images are told apart by name; an overwrite save adds "_edit" once.
+    ASSERT_TRUE(pellic::IsEditedCaptureName(L"Pellic_20260401_100001_edit.jpg"));
+    ASSERT_TRUE(pellic::IsEditedCaptureName(L"C:\\x\\My EDITED shot.PNG"));
+    ASSERT_TRUE(!pellic::IsEditedCaptureName(L"Pellic_20260401_100001.jpg"));
+    ASSERT_TRUE(!pellic::IsEditedCaptureName(L"C:\\edits\\shot.jpg"));
+    ASSERT_TRUE(!pellic::IsEditedCaptureName(L"shot.edit"));
+    {
+        const std::wstring plain = (storageDir / L"shot.png").wstring();
+        ASSERT_EQ(pellic::EditedOverwritePath(plain), (storageDir / L"shot_edit.png").wstring());
+        WriteDummyFileWithTime((storageDir / L"shot_edit.png").wstring(), 133000000005000000ULL);
+        ASSERT_EQ(pellic::EditedOverwritePath(plain), (storageDir / L"shot_edit_01.png").wstring());
+        ASSERT_EQ(pellic::EditedOverwritePath(pEdit), pEdit);
+        std::filesystem::remove(storageDir / L"shot_edit.png");
+    }
+
     // ListCaptures ordering & filtering
     const std::wstring pngPath = (storageDir / L"alpha.PNG").wstring();
     const std::wstring jpegPath = (storageDir / L"beta.jpeg").wstring();
@@ -720,9 +735,23 @@ void TestStorage() {
     if (items.size() == 4) {
         ASSERT_EQ(items[0].fileName, L"beta.jpeg");
         ASSERT_EQ(items[1].fileName, L"alpha.PNG");
+        ASSERT_TRUE(!items[0].edited);
         ASSERT_TRUE(items[0].modifiedTime >= items[1].modifiedTime);
         ASSERT_TRUE(items[1].modifiedTime >= items[2].modifiedTime);
         ASSERT_TRUE(items[2].modifiedTime >= items[3].modifiedTime);
+    }
+
+    WriteDummyFileWithTime(pEdit, 133000000040000000ULL);
+    {
+        bool sawEdited = false;
+        for (const auto& item : pellic::ListCaptures()) {
+            if (item.path == pEdit) {
+                sawEdited = item.edited;
+            } else {
+                ASSERT_TRUE(!item.edited);
+            }
+        }
+        ASSERT_TRUE(sawEdited);
     }
 
     pellic::SetStorageDirOverrideForTest(L"");
