@@ -1377,6 +1377,22 @@ struct EditorWindow::Impl {
         UpdateWindowTitle();
     }
 
+    // Delete / Backspace: removes the selected annotation as one undo step.
+    bool DeleteSelectedAnnotation() {
+        if (!HasSelectedAnnotation() || dragMode != DragMode::None) {
+            return false;
+        }
+        PushUndoAnnotationStep();
+        annotations.erase(annotations.begin() + selectedAnnotation);
+        selectedAnnotation = -1;
+        dirty = true;
+        RebuildPreview();
+        UpdateToolbarLayout();
+        UpdateWindowTitle();
+        Invalidate();
+        return true;
+    }
+
     void PaintAnnotationSelection(Gdiplus::Graphics& g) const {
         if (!HasSelectedAnnotation() || currentTool == EditorTool::Crop) {
             return;
@@ -2738,6 +2754,12 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             case VK_NUMPAD0:
                 impl->ResetFitZoom();
                 return 0;
+            case VK_DELETE:
+            case VK_BACK:
+                if (impl->DeleteSelectedAnnotation()) {
+                    return 0;
+                }
+                break;
             case VK_RETURN:
                 if (impl->currentTool == EditorTool::Crop && impl->hasCropRect) {
                     impl->CommitCrop();

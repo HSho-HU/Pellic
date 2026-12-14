@@ -2831,6 +2831,13 @@ void TestEditorWindowLiveE2E(
     pressCtrl('Z');
     ASSERT_TRUE(!isRedAt(270, 380));
     ASSERT_TRUE(isRedAt(138, 303));
+    // Delete removes the selected rectangle; Ctrl+Z brings it back.
+    dragOnCanvas(imgToClient(138, 303), imgToClient(138, 303));
+    ::SendMessageW(hwnd, WM_KEYDOWN, VK_DELETE, 0);
+    PumpMessages(10);
+    ASSERT_TRUE(!isRedAt(138, 303));
+    pressCtrl('Z');
+    ASSERT_TRUE(isRedAt(138, 303));
 
     // 2. Mosaic style ('M' keeps the Rectangle tool) and drag a rectangular mosaic
     ::SendMessageW(hwnd, WM_KEYDOWN, 'M', 0);
