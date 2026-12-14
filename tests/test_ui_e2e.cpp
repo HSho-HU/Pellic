@@ -766,6 +766,14 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(reachedButton);
     wheel(onButton, 1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
+    // Landing on the window level is window mode even where the window is the default
+    // here; it follows onto the pane, and wheeling down onto the pane default clears it.
+    ASSERT_TRUE(overlay.StickySnapTarget().active);
+    ASSERT_TRUE(overlay.StickySnapTarget().kind == pellic::StickyTargetKind::Window);
+    ASSERT_TRUE(waitHover(onPane, winRect, 6000));
+    wheel(onPane, -1);
+    ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
+    ASSERT_TRUE(!overlay.StickySnapTarget().active);
 
     // On the large pane: wheel up walks out pane -> window -> whole display, wheel down
     // comes back (clamped at the pane and at the display). The display is only a wheel
@@ -934,22 +942,22 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         ASSERT_TRUE(NearRect(overlayWin.HoverRect(), winRect));
         // Wait for the first probe answer to land (cold helper, seconds): only then
         // does the chain reach below the window, so wheel-down from the window can
-        // reach the pane (on the window-only chain it is clamped at the window --
-        // the default there -- and clears the target, exactly as specified).
+        // reach the pane (on the window-only chain it is clamped at the window and
+        // keeps the window target).
         auto wheelWin = [&](POINT pt, int notches) {
             const short delta = static_cast<short>(notches > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
             for (int i = 0; i < (notches > 0 ? notches : -notches); ++i) {
                 ::SendMessageW(ovWin, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(delta)), MAKELPARAM(pt.x, pt.y));
             }
         };
-        moveToWin(onSmallPane);
-        wheelWin(onSmallPane, -1);  // clears the window target (window/pane is the default)
+        // Wheel down from the window target until it lands on the pane default and
+        // clears: on a window-only chain (no probe answer yet) the wheel clamps at the
+        // window, which keeps window mode, so retry until the full chain is in hand.
         bool reachedPaneWin = false;
         for (int i = 0; i < 160 && !reachedPaneWin; ++i) {
             moveToWin(onSmallPane);
-            // The pane default shows only once a probe answer (or the snapshot it
-            // carried) has replaced the window-only chain.
-            reachedPaneWin = NearRect(overlayWin.HoverRect(), paneRect);
+            wheelWin(onSmallPane, -1);
+            reachedPaneWin = NearRect(overlayWin.HoverRect(), paneRect) && !overlayWin.StickySnapTarget().active;
             if (!reachedPaneWin) {
                 PumpMessages(50);
             }

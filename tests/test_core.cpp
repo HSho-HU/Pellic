@@ -2894,17 +2894,28 @@ void TestElementSnapLogic() {
         ASSERT_EQ(pellic::ResolveLevelsUp(chain2, pt2, true, 120, windowTarget), 2);
         { const RECT got = pellic::RectForLevelsUp(chain2, pellic::ResolveLevelsUp(chain2, pt2, true, 120, windowTarget)); ASSERT_TRUE(::EqualRect(&got, &win2) != FALSE); }
 
-        // Clearing unchanged: wheeling down onto the default (the pane) clears it, and
-        // landing on the window where the window IS the default clears it too.
+        // Wheeling down onto a default below the window (the pane) clears it, but
+        // landing on the window level keeps window mode even where the window IS the
+        // default (one step below the display is always the window, e.g. a taskbar).
         pellic::StickySizeTarget clearing = windowTarget;
         pellic::UpdateStickyTargetAfterWheel(chain2, pt2, true, 120,
                                              pellic::DefaultLevelsUp(chain2, pt2, true, 120), clearing);
         ASSERT_TRUE(!clearing.active);
         const POINT ptToolbar{3400, 950};  // in win2, outside pane2: default is the window
         ASSERT_EQ(pellic::DefaultLevelsUp(chain2, ptToolbar, true, 120), 2);
-        clearing = windowTarget;
-        pellic::UpdateStickyTargetAfterWheel(chain2, ptToolbar, true, 120, 2, clearing);
-        ASSERT_TRUE(!clearing.active);
+        pellic::StickySizeTarget fromDisplay = pellic::StickyTargetForRect(mon2);
+        pellic::UpdateStickyTargetAfterWheel(chain2, ptToolbar, true, 120, 2, fromDisplay);
+        ASSERT_TRUE(fromDisplay.active && fromDisplay.kind == pellic::StickyTargetKind::Window);
+        const pellic::ElementChain taskbarChain = pellic::WithDisplayLevel(
+            pellic::ElementChain{{RECT{1920, 1040, 3840, 1080}, EK::Window, true}}, mon2, virtBig);
+        const POINT ptTaskbar{2500, 1060};
+        pellic::StickySizeTarget taskbarTarget = pellic::StickyTargetForRect(mon2);
+        pellic::UpdateStickyTargetAfterWheel(taskbarChain, ptTaskbar, true, 120, 0, taskbarTarget);
+        ASSERT_TRUE(taskbarTarget.active && taskbarTarget.kind == pellic::StickyTargetKind::Window);
+        const std::vector<RECT> taskbarRects = {mon2, RECT{1920, 1040, 3840, 1080}};
+        pellic::StickySizeTarget taskbarRectTarget = pellic::StickyTargetForRect(mon2);
+        pellic::UpdateStickyTargetAfterWheel(taskbarRects, ptTaskbar, true, 120, 0, taskbarRectTarget);
+        ASSERT_TRUE(taskbarRectTarget.active && taskbarRectTarget.kind == pellic::StickyTargetKind::Window);
 
         // Levels below the window keep size targets: wheel down to the button from the
         // pane default, and down to the pane where the window is the default.

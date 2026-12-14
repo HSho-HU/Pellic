@@ -396,24 +396,27 @@ void UpdateStickyTargetAfterWheel(const ElementChain& chain, POINT pt, bool hasD
         return;
     }
     const int clamped = std::clamp(newLevelsUp, 0, static_cast<int>(chain.size()) - 1);
-    if (clamped == DefaultLevelsUp(chain, pt, hasDisplayLevel, minSizePx)) {
-        target = StickySizeTarget{};  // wheeled back to the default at this point
-        return;
-    }
     const size_t idx = chain.size() - 1 - static_cast<size_t>(clamped);
-    const ElementLevel& level = chain[idx];
-    target = StickyTargetForRect(level.rect);
     // The window level is the first Window-kind entry (directly below the display
     // level when present): remember "window", not this window's size, so the choice
-    // follows the window level on every later point and window.
+    // follows the window level on every later point and window. This wins even where
+    // the window is also the default (a taskbar, a window without a large region):
+    // one step below the display always means window mode.
     for (size_t i = 0; i < chain.size(); ++i) {
         if (chain[i].kind == ElementKind::Window) {
             if (idx == i) {
+                target = StickyTargetForRect(chain[idx].rect);
                 target.kind = StickyTargetKind::Window;
+                return;
             }
             break;
         }
     }
+    if (clamped == DefaultLevelsUp(chain, pt, hasDisplayLevel, minSizePx)) {
+        target = StickySizeTarget{};  // wheeled back to the default at this point
+        return;
+    }
+    target = StickyTargetForRect(chain[idx].rect);
 }
 
 void UpdateStickyTargetAfterWheel(const std::vector<RECT>& chain, POINT pt, bool hasDisplayLevel,
@@ -423,17 +426,18 @@ void UpdateStickyTargetAfterWheel(const std::vector<RECT>& chain, POINT pt, bool
         return;
     }
     const int clamped = std::clamp(newLevelsUp, 0, static_cast<int>(chain.size()) - 1);
-    if (clamped == DefaultLevelsUp(chain, pt, hasDisplayLevel, minSizePx)) {
-        target = StickySizeTarget{};
-        return;
-    }
     target = StickyTargetForRect(RectForLevelsUp(chain, clamped));
     // Rectangle-only chains: the window level is the one below a display level (index
-    // 1) or the outermost level (index 0); wheeling onto it sets a Window target.
+    // 1) or the outermost level (index 0); wheeling onto it always sets a Window
+    // target, even where it is also the default.
     const int idx = static_cast<int>(chain.size()) - 1 - clamped;
     const int windowIdx = (hasDisplayLevel && chain.size() > 1) ? 1 : 0;
     if (idx == windowIdx) {
         target.kind = StickyTargetKind::Window;
+        return;
+    }
+    if (clamped == DefaultLevelsUp(chain, pt, hasDisplayLevel, minSizePx)) {
+        target = StickySizeTarget{};
     }
 }
 
