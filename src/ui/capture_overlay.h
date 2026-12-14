@@ -11,6 +11,7 @@
 #include "core/element_probe.h"
 #include "core/element_snap.h"
 #include "core/gdiplus_scope.h"
+#include "core/guide_color.h"
 #include "core/image_buffer.h"
 #include "core/window_snap.h"
 
@@ -51,6 +52,10 @@ public:
     // (region kinds at or above the minimum size only; see BuildElementChainLevels).
     // Must be called before Start().
     void SetSnapSmallElementsEnabled(bool enabled) noexcept { snapSmallElements_ = enabled; }
+
+    // Guide line colour (selection border, loupe). System reads the Windows accent when
+    // Start() runs, so a change in Windows applies from the next capture. Call before Start().
+    void SetGuideColorMode(GuideColorMode mode) noexcept { guideMode_ = mode; }
 
     // Sticky wheel target loaded from settings (sanitized; a size target or a window
     // target that always reselects the Window level). Must be called before Start();
@@ -164,6 +169,9 @@ private:
     int cachedPillW_ = 0;
     int cachedPillH_ = 0;
     float cachedPillDpi_ = 0.0f;
+
+    GuideColorMode guideMode_ = GuideColorMode::Default;
+    GuideColors guideColors_ = DefaultGuideColors();
 
     std::vector<LoupeMaskPixel> loupeMask_;
     int loupeMaskSize_ = 0;

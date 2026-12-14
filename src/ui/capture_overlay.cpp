@@ -477,7 +477,8 @@ void DrawSelectionBorderPixels(
     int selX,
     int selY,
     int selW,
-    int selH) noexcept {
+    int selH,
+    COLORREF accent) noexcept {
     if (backBuffer.Empty() || selW <= 0 || selH <= 0) {
         return;
     }
@@ -510,7 +511,7 @@ void DrawSelectionBorderPixels(
     }
 
     // Crisp 2px accent border along the inside boundary of the selection.
-    const uint32_t accentBgra = ColorRefToBgra(theme::kAccent, 255);
+    const uint32_t accentBgra = ColorRefToBgra(accent, 255);
     DrawSolidOutlinePixels(backBuffer, selX, selY, selW, selH, accentBgra);
     if (selW >= 4 && selH >= 4) {
         DrawSolidOutlinePixels(backBuffer, selX + 1, selY + 1, selW - 2, selH - 2, accentBgra);
@@ -696,6 +697,8 @@ bool CaptureOverlay::Start(
     if (active_ || finishing_) {
         return false;
     }
+
+    guideColors_ = ResolveGuideColors(guideMode_);
 
     const int vw = RectWidth(virtualRect);
     const int vh = RectHeight(virtualRect);
@@ -1398,9 +1401,9 @@ void CaptureOverlay::EnsureLoupeMask(int loupeSize, float radius) {
     const float clampedR = (std::min)(radius, half);
     const float innerHalfExtent = half - clampedR;
 
-    const float accentR = static_cast<float>(ColorR(theme::kAccent));
-    const float accentG = static_cast<float>(ColorG(theme::kAccent));
-    const float accentB = static_cast<float>(ColorB(theme::kAccent));
+    const float accentR = static_cast<float>(ColorR(guideColors_.accent));
+    const float accentG = static_cast<float>(ColorG(guideColors_.accent));
+    const float accentB = static_cast<float>(ColorB(guideColors_.accent));
 
     for (int my = 0; my < maskSide; ++my) {
         const int ly = my - kLoupeMaskPadPx;
@@ -1573,7 +1576,7 @@ void CaptureOverlay::ComposeBackBuffer(std::vector<RECT>& outDirtyRects) {
 
     // Step C: Direct pixel rendering of selection border, cached size pill, and magnifier loupe.
     if (selW > 0 && selH > 0) {
-        DrawSelectionBorderPixels(backBuffer_, selX, selY, selW, selH);
+        DrawSelectionBorderPixels(backBuffer_, selX, selY, selW, selH, guideColors_.accent);
         if (hasPrevFrame_) {
             AddBorderStrips(currBorderOuter, outDirtyRects);
         }
@@ -1598,9 +1601,9 @@ void CaptureOverlay::ComposeBackBuffer(std::vector<RECT>& outDirtyRects) {
         const uint8_t bgR = ColorR(theme::kBgWindow);
         const uint8_t bgG = ColorG(theme::kBgWindow);
         const uint8_t bgB = ColorB(theme::kBgWindow);
-        const uint8_t accentHoverR = ColorR(theme::kAccentHover);
-        const uint8_t accentHoverG = ColorG(theme::kAccentHover);
-        const uint8_t accentHoverB = ColorB(theme::kAccentHover);
+        const uint8_t accentHoverR = ColorR(guideColors_.hover);
+        const uint8_t accentHoverG = ColorG(guideColors_.hover);
+        const uint8_t accentHoverB = ColorB(guideColors_.hover);
 
         const int frozenW = frozenCopy_.Width();
         const int frozenH = frozenCopy_.Height();

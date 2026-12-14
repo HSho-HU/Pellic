@@ -19,19 +19,19 @@ constexpr int kCardPadXDip = 16;
 constexpr int kCardRadiusDip = 10;
 constexpr int kHotkeyRowDip = 34;
 constexpr int kHotkeyCardPadDip = 6;
-constexpr int kSettingRowCount = 8;
+constexpr int kSettingRowCount = 9;
 constexpr int kWheelStepDip = 60;
 constexpr int kWindowMarginDip = 12;
 
 // Cards in display order: general (rows 0-3), saving (row 4), snapping
-// (rows 5-7, nested sub-rows indented), hotkeys (one row per action).
+// (rows 5-7, nested sub-rows indented; row 8 is the guide colour), hotkeys (one row per action).
 enum class Card { General, Saving, Snap, Hotkey };
 
 constexpr int CardRowCount(Card card) noexcept {
     switch (card) {
         case Card::General: return 4;
         case Card::Saving: return 1;
-        case Card::Snap: return 3;
+        case Card::Snap: return 4;
         case Card::Hotkey: return kHotkeyActionCount;
     }
     return 0;

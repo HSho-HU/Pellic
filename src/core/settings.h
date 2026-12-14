@@ -6,6 +6,7 @@
 #include <string>
 
 #include "core/element_snap.h"
+#include "core/guide_color.h"
 #include "core/hotkeys.h"
 #include "core/image_format.h"
 #include "core/record_options.h"
@@ -21,6 +22,7 @@ struct AppSettings {
     bool snapEnabled = true;  // master snap toggle: off = no window/element highlight at all, drag-select only
     bool snapRegions = true;  // element-region snapping via the probe helper (needs snapEnabled)
     bool snapSmallElements = true;  // wheel reaches small regions/controls below the default (needs snapRegions)
+    GuideColorMode guideColor = GuideColorMode::Default;  // capture overlay guide lines: app blue or Windows accent
     StickySizeTarget stickySnapTarget{};  // last wheel-chosen snap target (size or window), kept across restarts
     HotkeySet hotkeys = HotkeySet::Defaults();  // global shortcuts (settings window)
     RecordOptions record;                       // last choices made in the recording bar

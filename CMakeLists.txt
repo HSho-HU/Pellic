@@ -30,6 +30,7 @@ add_library(pellic_core STATIC
     src/core/element_probe.cpp
     src/core/element_snap.cpp
     src/core/gdiplus_scope.cpp
+    src/core/guide_color.cpp
     src/core/hotkeys.cpp
     src/core/memory_trim.cpp
     src/core/migration.cpp
