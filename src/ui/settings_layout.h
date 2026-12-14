@@ -19,17 +19,17 @@ constexpr int kCardPadXDip = 16;
 constexpr int kCardRadiusDip = 10;
 constexpr int kHotkeyRowDip = 34;
 constexpr int kHotkeyCardPadDip = 6;
-constexpr int kSettingRowCount = 7;
+constexpr int kSettingRowCount = 8;
 constexpr int kWheelStepDip = 60;
 constexpr int kWindowMarginDip = 12;
 
-// Cards in display order: general (rows 0-2), saving (row 3), snapping
-// (rows 4-6, nested sub-rows indented), hotkeys (one row per action).
+// Cards in display order: general (rows 0-3), saving (row 4), snapping
+// (rows 5-7, nested sub-rows indented), hotkeys (one row per action).
 enum class Card { General, Saving, Snap, Hotkey };
 
 constexpr int CardRowCount(Card card) noexcept {
     switch (card) {
-        case Card::General: return 3;
+        case Card::General: return 4;
         case Card::Saving: return 1;
         case Card::Snap: return 3;
         case Card::Hotkey: return kHotkeyActionCount;
@@ -59,15 +59,15 @@ constexpr int CardTopDip(Card card) noexcept {
 }
 
 constexpr Card CardForSettingRow(int row) noexcept {
-    if (row <= 2) return Card::General;
-    if (row == 3) return Card::Saving;
+    if (row <= 3) return Card::General;
+    if (row == 4) return Card::Saving;
     return Card::Snap;
 }
 
 // Top of a setting row (0..kSettingRowCount-1) in content coordinates.
 constexpr int SettingRowTopDip(int row) noexcept {
     const Card card = CardForSettingRow(row);
-    const int firstRow = (card == Card::General) ? 0 : (card == Card::Saving) ? 3 : 4;
+    const int firstRow = (card == Card::General) ? 0 : (card == Card::Saving) ? 4 : 5;
     return CardTopDip(card) + (row - firstRow) * kRowHeightDip;
 }
 

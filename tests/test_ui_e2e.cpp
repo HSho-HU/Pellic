@@ -2244,7 +2244,7 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
         closedFired = true;
     };
 
-    const pellic::AppSettings initial{false, 7000u, false};
+    const pellic::AppSettings initial{false, 7000u, true, false};
     ASSERT_TRUE(settingsWnd.Open(hInst, nullptr, initial, false, cb));
     ASSERT_TRUE(settingsWnd.IsOpen());
     HWND hwnd = settingsWnd.Handle();
@@ -2339,45 +2339,57 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     const int segGap = pellic::ScaleDip(2, dpi);
     const int trackW = inset * 2 + 4 * segW + 3 * segGap;
     const int trackLeft = (clientW - padX) - cardPadX - trackW;
-    const int row1Cy = rowCenterY(1);
+    const int row2Cy = rowCenterY(2);
+
+    // Gallery auto-show toggle (row 1) gates the auto-hide segments (row 2): while it is
+    // off, a segment click changes nothing.
+    clickRowToggle(1);
+    ASSERT_EQ(changedCount, 1);
+    ASSERT_TRUE(!lastSettings.galleryAutoShow);
+    clickAt(trackLeft + inset + segW / 2, row2Cy);
+    ASSERT_EQ(changedCount, 1);
+    ASSERT_EQ(lastSettings.galleryAutoHideMs, 7000u);
+    clickRowToggle(1);
+    ASSERT_EQ(changedCount, 2);
+    ASSERT_TRUE(lastSettings.galleryAutoShow);
 
     // Click "5秒" segment (index 0)
-    clickAt(trackLeft + inset + segW / 2, row1Cy);
-    ASSERT_EQ(changedCount, 1);
+    clickAt(trackLeft + inset + segW / 2, row2Cy);
+    ASSERT_EQ(changedCount, 3);
     ASSERT_EQ(lastSettings.galleryAutoHideMs, 5000u);
 
     // Click "オフ" segment (index 3)
-    clickAt(trackLeft + inset + 3 * (segW + segGap) + segW / 2, row1Cy);
-    ASSERT_EQ(changedCount, 2);
+    clickAt(trackLeft + inset + 3 * (segW + segGap) + segW / 2, row2Cy);
+    ASSERT_EQ(changedCount, 4);
     ASSERT_EQ(lastSettings.galleryAutoHideMs, 0u);
 
-    // Click startup toggle on row 2
-    clickRowToggle(2);
-    ASSERT_EQ(changedCount, 3);
+    // Click startup toggle on row 3
+    clickRowToggle(3);
+    ASSERT_EQ(changedCount, 5);
     ASSERT_TRUE(lastSettings.launchAtStartup);
 
-    // Nested snap toggles (rows 4/5/6 in the snap card): the regions toggle is inert
+    // Nested snap toggles (rows 5/6/7 in the snap card): the regions toggle is inert
     // while the master snap toggle is off, and the small-elements toggle is inert
     // while regions is off.
     ASSERT_TRUE(lastSettings.snapEnabled && lastSettings.snapRegions && lastSettings.snapSmallElements);
-    clickRowToggle(4);
-    ASSERT_EQ(changedCount, 4);
-    ASSERT_TRUE(!lastSettings.snapEnabled);
-    clickRowToggle(5);
-    ASSERT_EQ(changedCount, 4);
-    clickRowToggle(4);
-    ASSERT_EQ(changedCount, 5);
-    ASSERT_TRUE(lastSettings.snapEnabled);
     clickRowToggle(5);
     ASSERT_EQ(changedCount, 6);
-    ASSERT_TRUE(!lastSettings.snapRegions);
+    ASSERT_TRUE(!lastSettings.snapEnabled);
     clickRowToggle(6);
     ASSERT_EQ(changedCount, 6);
     clickRowToggle(5);
     ASSERT_EQ(changedCount, 7);
-    ASSERT_TRUE(lastSettings.snapRegions);
+    ASSERT_TRUE(lastSettings.snapEnabled);
     clickRowToggle(6);
     ASSERT_EQ(changedCount, 8);
+    ASSERT_TRUE(!lastSettings.snapRegions);
+    clickRowToggle(7);
+    ASSERT_EQ(changedCount, 8);
+    clickRowToggle(6);
+    ASSERT_EQ(changedCount, 9);
+    ASSERT_TRUE(lastSettings.snapRegions);
+    clickRowToggle(7);
+    ASSERT_EQ(changedCount, 10);
     ASSERT_TRUE(!lastSettings.snapSmallElements);
 
     scrollToTop();
@@ -2397,7 +2409,7 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     ASSERT_TRUE(clientH < contentPx);
     ASSERT_EQ(scrollPxNow, 0);
 
-    // Mouse wheel: two notches down, then click the lossless toggle (row 3) at
+    // Mouse wheel: two notches down, then click the lossless toggle (row 4) at
     // its scrolled offset.
     {
         POINT center{clientW / 2, clientH / 2};
@@ -2409,8 +2421,8 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
         PumpMessages(20);
         scrollPxNow = 2 * pellic::ScaleDip(sl::kWheelStepDip, dpi);
     }
-    clickAt(toggleX, rowCenterY(3));
-    ASSERT_EQ(changedCount, 9);
+    clickAt(toggleX, rowCenterY(4));
+    ASSERT_EQ(changedCount, 11);
     ASSERT_TRUE(lastSettings.imageFormat == pellic::ImageFormat::Png);
 
     // End key: the last hotkey row must be reachable at the bottom.
@@ -2432,7 +2444,7 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     ::SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);  // cancels capture, must not close
     PumpMessages(20);
     ASSERT_TRUE(settingsWnd.IsOpen());
-    ASSERT_EQ(changedCount, 9);
+    ASSERT_EQ(changedCount, 11);
 
     // Scrollbar drag: grab the thumb (at the bottom after End) and drag it up.
     {
@@ -2450,8 +2462,8 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
         PumpMessages(20);
         scrollToTop();  // thumb near the top; Home makes the offset exact
     }
-    clickRowToggle(2);  // startup back off, at scroll 0
-    ASSERT_EQ(changedCount, 10);
+    clickRowToggle(3);  // startup back off, at scroll 0
+    ASSERT_EQ(changedCount, 12);
     ASSERT_TRUE(!lastSettings.launchAtStartup);
 
     // Restore the original window height.
@@ -2521,6 +2533,7 @@ void TestCoordinatorCaptureFlowE2E(const std::filesystem::path& baseTmpDir) {
     constexpr UINT kStartCapture = WM_APP + 1;
     constexpr UINT kExit = WM_APP + 5;
     constexpr UINT kHideGallery = WM_APP + 3;
+    constexpr UINT kShowGallery = WM_APP + 2;
 
     const std::filesystem::path exe = GetExeDir() / L"Pellic.exe";
     ASSERT_TRUE(std::filesystem::exists(exe));
@@ -2554,7 +2567,21 @@ void TestCoordinatorCaptureFlowE2E(const std::filesystem::path& baseTmpDir) {
     ::GetWindowRect(pane, &paneRect);
     const POINT inPane{paneRect.left + 300, paneRect.top + 180};
 
-    for (int round = 0; round < 3; ++round) {
+    for (int round = 0; round < 4; ++round) {
+        // Round 3 runs with gallery_auto_show=0: the capture must be saved without the
+        // gallery opening, and opening it manually afterwards must list the new file.
+        const bool autoShowOff = (round == 3);
+        std::error_code flowEc;
+        size_t picsBefore = 0;
+        if (autoShowOff) {
+            std::ofstream out(std::filesystem::path(settings), std::ios::binary | std::ios::trunc);
+            out << "gallery_auto_show=0\r\n";
+            out.close();
+            for (const auto& entry : std::filesystem::directory_iterator(dir / L"pics", flowEc)) {
+                (void)entry;
+                ++picsBefore;
+            }
+        }
         std::wstring cmd = L"\"" + exe.wstring() + L"\" --enable-test-ipc --allow-multi-instance --no-auto-elevate" +
                            L" --storage-dir=\"" + storage + L"\" --settings-path=\"" + settings + L"\"";
         STARTUPINFOW si{};
@@ -2600,24 +2627,59 @@ void TestCoordinatorCaptureFlowE2E(const std::filesystem::path& baseTmpDir) {
                 ::SendMessageW(overlay, WM_LBUTTONDOWN, MK_LBUTTON, p);
                 ::SendMessageW(overlay, WM_LBUTTONUP, 0, p);
             }
-            // The capture is saved, then the gallery window (class from gallery_window.cpp) shows.
-            const ULONGLONG end = ::GetTickCount64() + 8000;
-            while (::GetTickCount64() < end) {
-                if (::WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
-                    break;
+            if (autoShowOff) {
+                // Wait until the new file lands in the storage dir, then confirm the gallery
+                // stayed closed; opening it manually must then show it (listing the file).
+                size_t picsNow = picsBefore;
+                const ULONGLONG end = ::GetTickCount64() + 8000;
+                while (::GetTickCount64() < end) {
+                    if (::WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+                        break;
+                    }
+                    survived = true;
+                    picsNow = 0;
+                    flowEc.clear();
+                    for (const auto& entry : std::filesystem::directory_iterator(dir / L"pics", flowEc)) {
+                        (void)entry;
+                        ++picsNow;
+                    }
+                    if (picsNow > picsBefore) {
+                        break;
+                    }
+                    PumpMessages(20);
                 }
-                survived = true;
-                if (FindProcessWindow(L"Pellic_Gallery_Wnd", pi.dwProcessId) != nullptr) {
-                    galleryShown = true;
-                    break;
+                if (picsNow > picsBefore && survived) {
+                    PumpMessages(100);  // a wrongly-opening gallery would appear by now
+                    ASSERT_TRUE(FindProcessWindow(L"Pellic_Gallery_Wnd", pi.dwProcessId) == nullptr);
+                    ::SendMessageTimeoutW(coord, kShowGallery, 0, 0, SMTO_ABORTIFHUNG, 3000, nullptr);
+                    galleryShown = WaitProcessWindow(L"Pellic_Gallery_Wnd", pi.dwProcessId, pi.hProcess, 8000) != nullptr;
                 }
-            }
-            if (::WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
-                survived = false;
-            }
-            if (survived) {
-                // Hide, then take a second capture in the same process.
-                ::SendMessageTimeoutW(coord, kHideGallery, 0, 0, SMTO_ABORTIFHUNG, 3000, nullptr);
+                if (::WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+                    survived = false;
+                }
+                if (survived) {
+                    ::SendMessageTimeoutW(coord, kHideGallery, 0, 0, SMTO_ABORTIFHUNG, 3000, nullptr);
+                }
+            } else {
+                // The capture is saved, then the gallery window (class from gallery_window.cpp) shows.
+                const ULONGLONG end = ::GetTickCount64() + 8000;
+                while (::GetTickCount64() < end) {
+                    if (::WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+                        break;
+                    }
+                    survived = true;
+                    if (FindProcessWindow(L"Pellic_Gallery_Wnd", pi.dwProcessId) != nullptr) {
+                        galleryShown = true;
+                        break;
+                    }
+                }
+                if (::WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+                    survived = false;
+                }
+                if (survived) {
+                    // Hide, then take a second capture in the same process.
+                    ::SendMessageTimeoutW(coord, kHideGallery, 0, 0, SMTO_ABORTIFHUNG, 3000, nullptr);
+                }
             }
         }
         DWORD code = STILL_ACTIVE;

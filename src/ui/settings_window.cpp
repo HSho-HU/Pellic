@@ -84,6 +84,7 @@ enum class HitControl {
     AutoHideSeg2,
     AutoHideSeg3,
     StartupToggle,
+    GalleryAutoShowToggle,
     LosslessToggle,
     SnapEnabledToggle,
     SnapRegionsToggle,
@@ -441,7 +442,7 @@ struct SettingsWindow::Impl {
     }
 
     RECT GetSegmentedTrackRect() const noexcept {
-        const RECT card = GetRowRect(1);
+        const RECT card = GetRowRect(2);
         const int inset = Scale(kSegmentInsetDip);
         const int segW = Scale(kSegmentItemWidthDip);
         const int segH = Scale(kSegmentHeightDip);
@@ -518,36 +519,44 @@ struct SettingsWindow::Impl {
             return HitControl::ElevationToggle;
         }
 
-        for (int i = 0; i < kSegmentCount; ++i) {
-            const RECT segRc = GetSegmentItemRect(i);
-            if (::PtInRect(&segRc, pt)) {
-                return ControlFromSegmentIndex(i);
+        const RECT galleryAutoShowToggle = GetToggleRectForRow(1);
+        if (::PtInRect(&galleryAutoShowToggle, pt)) {
+            return HitControl::GalleryAutoShowToggle;
+        }
+
+        // The auto-hide segments are inert (not hit-tested at all) while auto-show is off.
+        if (settings.galleryAutoShow) {
+            for (int i = 0; i < kSegmentCount; ++i) {
+                const RECT segRc = GetSegmentItemRect(i);
+                if (::PtInRect(&segRc, pt)) {
+                    return ControlFromSegmentIndex(i);
+                }
             }
         }
 
-        const RECT startupToggle = GetToggleRectForRow(2);
+        const RECT startupToggle = GetToggleRectForRow(3);
         if (::PtInRect(&startupToggle, pt)) {
             return HitControl::StartupToggle;
         }
 
-        const RECT losslessToggle = GetToggleRectForRow(3);
+        const RECT losslessToggle = GetToggleRectForRow(4);
         if (::PtInRect(&losslessToggle, pt)) {
             return HitControl::LosslessToggle;
         }
 
-        const RECT snapToggle = GetToggleRectForRow(4);
+        const RECT snapToggle = GetToggleRectForRow(5);
         if (::PtInRect(&snapToggle, pt)) {
             return HitControl::SnapEnabledToggle;
         }
 
         // Nested snap toggles are inert (not hit-tested at all) while a parent is off.
         if (settings.snapEnabled) {
-            const RECT snapRegionsToggle = GetToggleRectForRow(5);
+            const RECT snapRegionsToggle = GetToggleRectForRow(6);
             if (::PtInRect(&snapRegionsToggle, pt)) {
                 return HitControl::SnapRegionsToggle;
             }
             if (settings.snapRegions) {
-                const RECT smallElementsToggle = GetToggleRectForRow(6);
+                const RECT smallElementsToggle = GetToggleRectForRow(7);
                 if (::PtInRect(&smallElementsToggle, pt)) {
                     return HitControl::SmallElementsToggle;
                 }
@@ -684,6 +693,9 @@ struct SettingsWindow::Impl {
         }
 
         if (IsSegmentControl(ctrl)) {
+            if (!settings.galleryAutoShow) {
+                return;  // disabled while the gallery auto-show toggle is off
+            }
             const int idx = SegmentIndexFromControl(ctrl);
             if (idx < 0 || idx >= kSegmentCount) {
                 return;
@@ -704,6 +716,17 @@ struct SettingsWindow::Impl {
 
         if (ctrl == HitControl::StartupToggle) {
             settings.launchAtStartup = !settings.launchAtStartup;
+            Invalidate();
+            auto changedCb = callbacks.onSettingsChanged;
+            if (changedCb) {
+                const AppSettings updated = settings;
+                changedCb(updated);
+            }
+            return;
+        }
+
+        if (ctrl == HitControl::GalleryAutoShowToggle) {
+            settings.galleryAutoShow = !settings.galleryAutoShow;
             Invalidate();
             auto changedCb = callbacks.onSettingsChanged;
             if (changedCb) {
@@ -989,6 +1012,7 @@ struct SettingsWindow::Impl {
             {
                 const bool hoverGeneral =
                     hoveredControl == HitControl::ElevationToggle || IsSegmentControl(hoveredControl) ||
+                    hoveredControl == HitControl::GalleryAutoShowToggle ||
                     hoveredControl == HitControl::StartupToggle;
                 const bool hoverSnap =
                     hoveredControl == HitControl::SnapEnabledToggle ||
@@ -1001,8 +1025,9 @@ struct SettingsWindow::Impl {
                 DrawCardFrame(g, settings_layout::Card::Hotkey, false);
                 DrawRowDivider(g, settings_layout::Card::General, 1);
                 DrawRowDivider(g, settings_layout::Card::General, 2);
-                DrawRowDivider(g, settings_layout::Card::Snap, 5);
+                DrawRowDivider(g, settings_layout::Card::General, 3);
                 DrawRowDivider(g, settings_layout::Card::Snap, 6);
+                DrawRowDivider(g, settings_layout::Card::Snap, 7);
             }
 
             // Row 1: Capture elevated apps
@@ -1056,11 +1081,31 @@ struct SettingsWindow::Impl {
                     dpiScale);
             }
 
-            // Row 2: Gallery auto-hide segmented control
+            // Row 2: Show the gallery after a capture/recording (master toggle for row 3)
+            {
+                const RECT toggleRc = GetToggleRectForRow(1);
+                const bool hoverToggle = (hoveredControl == HitControl::GalleryAutoShowToggle);
+                const bool pressToggle = (pressedControl == HitControl::GalleryAutoShowToggle) && hoverToggle;
+
+                DrawRowLabel(
+                    g, memDC.get(), 1, L"撮影後にギャラリーを表示", static_cast<float>(toggleRc.left));
+
+                DrawToggleSwitch(
+                    g,
+                    theme::ToGdiplusRectF(toggleRc),
+                    settings.galleryAutoShow,
+                    hoverToggle,
+                    pressToggle,
+                    dpiScale);
+            }
+
+            // Row 3: Gallery auto-hide segmented control (indented; disabled while row 2 is off)
             {
                 const RECT trackRc = GetSegmentedTrackRect();
+                const bool segDisabled = !settings.galleryAutoShow;
 
-                DrawRowLabel(g, memDC.get(), 1, L"ギャラリー自動非表示", static_cast<float>(trackRc.left));
+                DrawRowLabel(
+                    g, memDC.get(), 2, L"ギャラリー自動非表示", static_cast<float>(trackRc.left), 18, segDisabled);
 
                 const Gdiplus::RectF trackRf = theme::ToGdiplusRectF(trackRc);
                 Gdiplus::GraphicsPath trackPath;
@@ -1082,12 +1127,15 @@ struct SettingsWindow::Impl {
                     const Gdiplus::RectF segRf = theme::ToGdiplusRectF(segRc);
                     const HitControl segCtrl = ControlFromSegmentIndex(i);
                     const bool active = (settings.galleryAutoHideMs == kAutoHideValuesMs[static_cast<size_t>(i)]);
-                    const bool hovered = (hoveredControl == segCtrl);
-                    const bool pressed = (pressedControl == segCtrl) && hovered;
+                    const bool hovered = !segDisabled && (hoveredControl == segCtrl);
+                    const bool pressed = !segDisabled && (pressedControl == segCtrl) && hovered;
 
                     if (active || hovered || pressed) {
                         Gdiplus::Color segFill;
-                        if (active) {
+                        if (segDisabled) {
+                            // Stored value stays visible, dimmed, while auto-show is off.
+                            segFill = theme::ToGdiplusColor(theme::RgbHex(0x2A, 0x33, 0x42));
+                        } else if (active) {
                             if (pressed) {
                                 segFill = theme::ToGdiplusColor(theme::RgbHex(0x25, 0x63, 0xEB));
                             } else if (hovered) {
@@ -1107,9 +1155,11 @@ struct SettingsWindow::Impl {
                         g.FillPath(&segBrush, &segPath);
                     }
 
-                    const Gdiplus::Color textColor = (active || hovered)
-                        ? theme::ToGdiplusColor(theme::kTextPrimary)
-                        : theme::ToGdiplusColor(theme::kTextSecondary);
+                    const Gdiplus::Color textColor = segDisabled
+                        ? theme::ToGdiplusColor(theme::kTextSecondary, active ? 150 : 90)
+                        : (active || hovered)
+                            ? theme::ToGdiplusColor(theme::kTextPrimary)
+                            : theme::ToGdiplusColor(theme::kTextSecondary);
                     Gdiplus::SolidBrush textBrush(textColor);
                     g.DrawString(
                         kAutoHideLabels[static_cast<size_t>(i)],
@@ -1121,14 +1171,14 @@ struct SettingsWindow::Impl {
                 }
             }
 
-            // Row 3: Launch at Windows startup
+            // Row 4: Launch at Windows startup
             {
-                const RECT toggleRc = GetToggleRectForRow(2);
+                const RECT toggleRc = GetToggleRectForRow(3);
                 const bool hoverToggle = (hoveredControl == HitControl::StartupToggle);
                 const bool pressToggle = (pressedControl == HitControl::StartupToggle) && hoverToggle;
 
                 DrawRowLabel(
-                    g, memDC.get(), 2, L"Windows 起動時に自動起動", static_cast<float>(toggleRc.left));
+                    g, memDC.get(), 3, L"Windows 起動時に自動起動", static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1139,13 +1189,13 @@ struct SettingsWindow::Impl {
                     dpiScale);
             }
 
-            // Row 4: Lossless (PNG) saving
+            // Row 5: Lossless (PNG) saving
             {
-                const RECT toggleRc = GetToggleRectForRow(3);
+                const RECT toggleRc = GetToggleRectForRow(4);
                 const bool hoverToggle = (hoveredControl == HitControl::LosslessToggle);
                 const bool pressToggle = (pressedControl == HitControl::LosslessToggle) && hoverToggle;
 
-                DrawRowLabel(g, memDC.get(), 3, L"ロスレス (PNG) で保存", static_cast<float>(toggleRc.left));
+                DrawRowLabel(g, memDC.get(), 4, L"ロスレス (PNG) で保存", static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1156,13 +1206,13 @@ struct SettingsWindow::Impl {
                     dpiScale);
             }
 
-            // Row 5: Snap on/off (master toggle for the two nested rows below)
+            // Row 6: Snap on/off (master toggle for the two nested rows below)
             {
-                const RECT toggleRc = GetToggleRectForRow(4);
+                const RECT toggleRc = GetToggleRectForRow(5);
                 const bool hoverToggle = (hoveredControl == HitControl::SnapEnabledToggle);
                 const bool pressToggle = (pressedControl == HitControl::SnapEnabledToggle) && hoverToggle;
 
-                DrawRowLabel(g, memDC.get(), 4, L"吸着", static_cast<float>(toggleRc.left));
+                DrawRowLabel(g, memDC.get(), 5, L"吸着", static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1173,15 +1223,15 @@ struct SettingsWindow::Impl {
                     dpiScale);
             }
 
-            // Row 6: Snap element regions (indented; disabled while row 5 is off)
+            // Row 7: Snap element regions (indented; disabled while row 6 is off)
             {
-                const RECT toggleRc = GetToggleRectForRow(5);
+                const RECT toggleRc = GetToggleRectForRow(6);
                 const bool disabled = !settings.snapEnabled;
                 const bool hoverToggle = !disabled && (hoveredControl == HitControl::SnapRegionsToggle);
                 const bool pressToggle = !disabled && (pressedControl == HitControl::SnapRegionsToggle) && hoverToggle;
 
                 DrawRowLabel(
-                    g, memDC.get(), 5, L"領域単位で吸着", static_cast<float>(toggleRc.left), 18, disabled);
+                    g, memDC.get(), 6, L"領域単位で吸着", static_cast<float>(toggleRc.left), 18, disabled);
 
                 DrawToggleSwitch(
                     g,
@@ -1193,15 +1243,15 @@ struct SettingsWindow::Impl {
                     disabled);
             }
 
-            // Row 7: Snap small elements (indented further; disabled while a parent is off)
+            // Row 8: Snap small elements (indented further; disabled while a parent is off)
             {
-                const RECT toggleRc = GetToggleRectForRow(6);
+                const RECT toggleRc = GetToggleRectForRow(7);
                 const bool disabled = !settings.snapEnabled || !settings.snapRegions;
                 const bool hoverToggle = !disabled && (hoveredControl == HitControl::SmallElementsToggle);
                 const bool pressToggle = !disabled && (pressedControl == HitControl::SmallElementsToggle) && hoverToggle;
 
                 DrawRowLabel(
-                    g, memDC.get(), 6, L"部品単位で吸着", static_cast<float>(toggleRc.left), 36, disabled);
+                    g, memDC.get(), 7, L"部品単位で吸着", static_cast<float>(toggleRc.left), 36, disabled);
 
                 DrawToggleSwitch(
                     g,

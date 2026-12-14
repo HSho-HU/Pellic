@@ -3097,12 +3097,13 @@ void TestSettingsLayout() {
     std::printf("Running TestSettingsLayout...\n");
     namespace sl = pellic::settings_layout;
 
-    // Grouped cards: general (3 rows), saving (1), snap (3), hotkeys (6).
-    ASSERT_EQ(sl::CardRowCount(sl::Card::General), 3);
+    // Grouped cards: general (4 rows), saving (1), snap (3), hotkeys (6).
+    ASSERT_EQ(sl::CardRowCount(sl::Card::General), 4);
     ASSERT_EQ(sl::CardRowCount(sl::Card::Saving), 1);
     ASSERT_EQ(sl::CardRowCount(sl::Card::Snap), 3);
     ASSERT_EQ(sl::CardRowCount(sl::Card::Hotkey), pellic::kHotkeyActionCount);
-    ASSERT_EQ(sl::CardHeightDip(sl::Card::General), 3 * sl::kRowHeightDip);
+    ASSERT_EQ(sl::kSettingRowCount, 8);
+    ASSERT_EQ(sl::CardHeightDip(sl::Card::General), 4 * sl::kRowHeightDip);
     ASSERT_EQ(sl::CardHeightDip(sl::Card::Snap), 3 * sl::kRowHeightDip);
     const volatile int rowHeightDip = sl::kRowHeightDip;
     ASSERT_TRUE(rowHeightDip >= 44 && rowHeightDip <= 48);
@@ -3111,9 +3112,10 @@ void TestSettingsLayout() {
     ASSERT_EQ(sl::SettingRowTopDip(0), sl::kOuterPadTopDip);
     ASSERT_EQ(sl::SettingRowTopDip(1), sl::SettingRowTopDip(0) + sl::kRowHeightDip);
     ASSERT_EQ(sl::SettingRowTopDip(2), sl::SettingRowTopDip(1) + sl::kRowHeightDip);
-    ASSERT_EQ(sl::SettingRowTopDip(3), sl::CardTopDip(sl::Card::Saving));
-    ASSERT_EQ(sl::SettingRowTopDip(4), sl::CardTopDip(sl::Card::Snap));
-    ASSERT_EQ(sl::SettingRowTopDip(6), sl::CardTopDip(sl::Card::Snap) + 2 * sl::kRowHeightDip);
+    ASSERT_EQ(sl::SettingRowTopDip(3), sl::SettingRowTopDip(2) + sl::kRowHeightDip);
+    ASSERT_EQ(sl::SettingRowTopDip(4), sl::CardTopDip(sl::Card::Saving));
+    ASSERT_EQ(sl::SettingRowTopDip(5), sl::CardTopDip(sl::Card::Snap));
+    ASSERT_EQ(sl::SettingRowTopDip(7), sl::CardTopDip(sl::Card::Snap) + 2 * sl::kRowHeightDip);
     ASSERT_EQ(sl::CardTopDip(sl::Card::Saving),
               sl::CardTopDip(sl::Card::General) + sl::CardHeightDip(sl::Card::General) + sl::kCardGapDip);
     ASSERT_EQ(sl::HotkeyRowTopDip(0), sl::CardTopDip(sl::Card::Hotkey) + sl::kHotkeyCardPadDip);
