@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <utility>
 
 namespace pellic {
 
@@ -487,7 +488,7 @@ namespace {
 // parentless anchor entry. Per-entry rectangle/kind sanity is checked where entries are used.
 bool SnapshotShapeValid(const ElementSnapshot& snapshot) noexcept {
     const std::vector<SnapshotEntry>& e = snapshot.entries;
-    if (e.empty() || e.size() > kMaxSnapshotEntries || e[0].parent != -1) {
+    if (e.empty() || e.size() > kMaxPrefetchSnapshotEntries || e[0].parent != -1) {
         return false;
     }
     for (size_t i = 1; i < e.size(); ++i) {
@@ -569,6 +570,125 @@ ElementChain BuildElementChainFromSnapshot(const RECT& window, const ElementSnap
     std::reverse(ancestry.begin(), ancestry.end());
     raw.insert(raw.end(), ancestry.begin(), ancestry.end());
     return BuildElementChainLevels(window, raw, virtualRect, minSizePx, includeSmallElements);
+}
+
+long long DistanceSqPointToRect(POINT pt, const RECT& rc) noexcept {
+    const long long dx = pt.x < rc.left ? static_cast<long long>(rc.left - pt.x)
+                                        : (pt.x >= rc.right ? static_cast<long long>(pt.x - rc.right + 1) : 0);
+    const long long dy = pt.y < rc.top ? static_cast<long long>(rc.top - pt.y)
+                                       : (pt.y >= rc.bottom ? static_cast<long long>(pt.y - rc.bottom + 1) : 0);
+    return dx * dx + dy * dy;
+}
+
+std::vector<WindowSnapRect> OrderPrefetchWindows(const std::vector<WindowSnapRect>& windows,
+                                                 POINT cursorPt, HWND excludeHwnd) {
+    std::vector<WindowSnapRect> ordered;
+    ordered.reserve(windows.size());
+    for (const WindowSnapRect& w : windows) {
+        if (!w.hwnd || w.hwnd == excludeHwnd || w.isTaskbar || IsEmpty(w.rect)) {
+            continue;
+        }
+        ordered.push_back(w);
+    }
+    std::stable_sort(ordered.begin(), ordered.end(), [cursorPt](const WindowSnapRect& a,
+                                                                 const WindowSnapRect& b) {
+        return DistanceSqPointToRect(cursorPt, a.rect) < DistanceSqPointToRect(cursorPt, b.rect);
+    });
+    if (ordered.size() > kMaxPrefetchedWindows) {
+        ordered.resize(kMaxPrefetchedWindows);
+    }
+    return ordered;
+}
+
+namespace {
+
+// The cache applies the same preorder-shape rule as the snapshot lookups, plus the
+// prefetch entry bounds (a cache entry must be able to resolve at least one point).
+bool PrefetchSnapshotShapeUsable(const ElementSnapshot& snapshot) noexcept {
+    const std::vector<SnapshotEntry>& e = snapshot.entries;
+    if (e.size() < 2 || e.size() > kMaxPrefetchSnapshotEntries || e[0].parent != -1) {
+        return false;
+    }
+    for (size_t i = 1; i < e.size(); ++i) {
+        if (e[i].parent < 0 || e[i].parent >= static_cast<int>(i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool PrefetchSnapshotCache::Put(HWND hwnd, const RECT& windowRect, ElementSnapshot snapshot) {
+    if (!hwnd || IsEmpty(windowRect) || !PrefetchSnapshotShapeUsable(snapshot)) {
+        return false;
+    }
+    size_t existingEntries = 0;
+    bool replacing = false;
+    for (const PrefetchedWindowSnapshot& item : items_) {
+        if (item.hwnd == hwnd) {
+            existingEntries = item.snapshot.entries.size();
+            replacing = true;
+            break;
+        }
+    }
+    if (!replacing && items_.size() >= kMaxPrefetchedWindows) {
+        return false;
+    }
+    if (totalEntries_ - existingEntries + snapshot.entries.size() > kMaxPrefetchCacheEntries) {
+        return false;
+    }
+    PrefetchedWindowSnapshot entry;
+    entry.hwnd = hwnd;
+    entry.windowRect = windowRect;
+    entry.snapshot = std::move(snapshot);
+    if (replacing) {
+        for (PrefetchedWindowSnapshot& item : items_) {
+            if (item.hwnd == hwnd) {
+                totalEntries_ -= item.snapshot.entries.size();
+                item = std::move(entry);
+                break;
+            }
+        }
+    } else {
+        items_.push_back(std::move(entry));
+    }
+    // Recompute the running total from the stored sizes so replacement accounting can
+    // never drift from the vector contents.
+    totalEntries_ = 0;
+    for (const PrefetchedWindowSnapshot& item : items_) {
+        totalEntries_ += item.snapshot.entries.size();
+    }
+    return true;
+}
+
+bool PrefetchSnapshotCache::Contains(HWND hwnd) const noexcept {
+    return Find(hwnd) != nullptr;
+}
+
+const PrefetchedWindowSnapshot* PrefetchSnapshotCache::Find(HWND hwnd) const noexcept {
+    for (const PrefetchedWindowSnapshot& item : items_) {
+        if (item.hwnd == hwnd) {
+            return &item;
+        }
+    }
+    return nullptr;
+}
+
+ElementChain PrefetchSnapshotCache::BuildChain(HWND hwnd, POINT pt, const RECT& virtualRect,
+                                              int minSizePx, bool includeSmallElements) const {
+    const PrefetchedWindowSnapshot* item = Find(hwnd);
+    if (!item) {
+        return {};
+    }
+    return BuildElementChainFromSnapshot(item->windowRect, item->snapshot, pt, virtualRect, minSizePx,
+                                         includeSmallElements);
+}
+
+void PrefetchSnapshotCache::Clear() noexcept {
+    items_.clear();
+    items_.shrink_to_fit();
+    totalEntries_ = 0;
 }
 
 }  // namespace pellic

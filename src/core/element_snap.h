@@ -4,6 +4,8 @@
 
 #include <vector>
 
+#include "core/window_snap.h"
+
 namespace pellic {
 
 // Pure rules for element-level snapping (no UI Automation here, so tests inject the data).
@@ -322,6 +324,13 @@ void UpdateStickyTargetAfterWheel(const std::vector<RECT>& chain, POINT pt, bool
 // entries[0] is the anchor (parent -1) and every other entry's parent is an earlier index.
 // Rectangles are raw screen pixels. A snapshot lives only while the overlay is open.
 inline constexpr size_t kMaxSnapshotEntries = 384;
+// A whole-window prefetch snapshot (anchor = the window itself, entries covering the
+// entire window rather than one 600 px neighbourhood) may hold more entries than an
+// anchor snapshot, bounded by the per-window helper time budget. The overlay cache
+// additionally caps the total across windows (kMaxPrefetchCacheEntries).
+inline constexpr size_t kMaxPrefetchSnapshotEntries = 1024;
+inline constexpr size_t kMaxPrefetchedWindows = 16;
+inline constexpr size_t kMaxPrefetchCacheEntries = 8192;
 
 struct SnapshotEntry {
     RECT rect{};
@@ -351,5 +360,61 @@ ElementChain BuildElementChainFromSnapshot(const RECT& window, const ElementSnap
                                            POINT pt, const RECT& virtualRect,
                                            int minSizePx = kMinElementSizeDip,
                                            bool includeSmallElements = true);
+
+// ---- whole-window prefetch (background snapshot collection for the capture) ------------------
+// While a capture overlay is open the frozen screenshot never changes, so a snapshot
+// collected for another visible window stays valid for the whole capture. After the first
+// probe answer the helper collects whole-window snapshots of the other visible windows
+// (nearest to the cursor first) in the background, and the overlay keeps them in a
+// per-HWND cache: crossing into a prefetched window then resolves its chain instantly
+// from the cache (the confirming probe request still goes out). Windows that exceed the
+// helper's per-window time/entry caps simply never enter the cache and keep the normal
+// probe path. All of this is pure tray-side logic over rects/HWNDs (no UI Automation, so
+// the tray stays clean of UIAutomationCore.dll) and is freed at capture end.
+
+// Squared distance from a point to a rectangle (0 when the point is inside or on it);
+// the distance the overlay uses only to order prefetch work (nearest window first).
+long long DistanceSqPointToRect(POINT pt, const RECT& rc) noexcept;
+
+// The prefetch work list for a capture: the given visible top-level windows minus
+// taskbars (they have no inner regions), empty rects, HWND-less entries and
+// excludeHwnd (the window already answered for), ordered by distance from cursorPt
+// (stable for ties, so equal distances keep the frozen z-order), capped at
+// kMaxPrefetchedWindows.
+std::vector<WindowSnapRect> OrderPrefetchWindows(const std::vector<WindowSnapRect>& windows,
+                                                 POINT cursorPt, HWND excludeHwnd);
+
+// One window's prefetched whole-window snapshot (anchor entry is the window itself).
+struct PrefetchedWindowSnapshot {
+    HWND hwnd = nullptr;
+    RECT windowRect{};
+    ElementSnapshot snapshot;
+};
+
+// Bounded per-capture cache of prefetched snapshots, keyed by HWND. Put rejects null
+// HWNDs, snapshots with fewer than 2 entries or more than
+// kMaxPrefetchSnapshotEntries entries, malformed preorder shapes (anchor not
+// parentless, a parent index not earlier than its child), more than
+// kMaxPrefetchedWindows windows, and inserts that would push the total entry count
+// past kMaxPrefetchCacheEntries (replacing a window's snapshot re-counts only its own
+// entries). BuildChain is the cache-hit resolution the overlay applies on a window
+// change: empty on a miss or a point no entry below the anchor contains, otherwise the
+// snapshot chain run through BuildElementChainLevels (so the snap_small_elements
+// cut-off and the DPI minimum size apply exactly as on the probe path).
+class PrefetchSnapshotCache {
+public:
+    bool Put(HWND hwnd, const RECT& windowRect, ElementSnapshot snapshot);
+    bool Contains(HWND hwnd) const noexcept;
+    const PrefetchedWindowSnapshot* Find(HWND hwnd) const noexcept;
+    ElementChain BuildChain(HWND hwnd, POINT pt, const RECT& virtualRect, int minSizePx,
+                            bool includeSmallElements) const;
+    size_t WindowCount() const noexcept { return items_.size(); }
+    size_t TotalEntries() const noexcept { return totalEntries_; }
+    void Clear() noexcept;
+
+private:
+    std::vector<PrefetchedWindowSnapshot> items_;
+    size_t totalEntries_ = 0;
+};
 
 }  // namespace pellic

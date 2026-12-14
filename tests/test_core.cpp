@@ -3098,6 +3098,108 @@ void TestElementSnapLogic() {
         ASSERT_EQ(dupChain.size(), size_t{3});
     }
 
+    // Prefetch ordering: nearest window first (stable for ties), taskbars, HWND-less
+    // and empty entries and the already-answered window are skipped.
+    {
+        const HWND hA = reinterpret_cast<HWND>(0xA1);
+        const HWND hB = reinterpret_cast<HWND>(0xB2);
+        const HWND hC = reinterpret_cast<HWND>(0xC3);
+        const HWND hD = reinterpret_cast<HWND>(0xD4);
+        const POINT cursor{100, 100};
+        ASSERT_EQ(pellic::DistanceSqPointToRect(cursor, RECT{50, 50, 200, 200}), 0LL);  // inside
+        ASSERT_EQ(pellic::DistanceSqPointToRect(cursor, RECT{150, 100, 300, 200}), 2500LL);  // 50 px right
+        const std::vector<pellic::WindowSnapRect> windows = {
+            {hA, RECT{1000, 1000, 1200, 1200}},                    // far
+            {hC, RECT{500, 100, 700, 300}},                        // 400 px right
+            {hB, RECT{150, 100, 300, 200}},                        // 50 px right
+            {hD, RECT{0, 1050, 200, 1200}, true},                  // taskbar: skipped
+            {nullptr, RECT{120, 100, 200, 200}},                  // no HWND: skipped
+            {hD, RECT{10, 10, 10, 10}},                            // empty rect: skipped
+        };
+        const auto ordered = pellic::OrderPrefetchWindows(windows, cursor, hA);
+        ASSERT_EQ(ordered.size(), size_t{2});
+        ASSERT_TRUE(ordered[0].hwnd == hB);
+        ASSERT_TRUE(ordered[1].hwnd == hC);
+        // Ties keep the input (z-) order.
+        const std::vector<pellic::WindowSnapRect> ties = {
+            {hB, RECT{200, 100, 300, 200}},
+            {hC, RECT{-100, 100, 0, 200}},
+        };
+        const auto tieOrdered = pellic::OrderPrefetchWindows(ties, cursor, nullptr);
+        ASSERT_EQ(tieOrdered.size(), size_t{2});
+        ASSERT_TRUE(tieOrdered[0].hwnd == hB && tieOrdered[1].hwnd == hC);
+        // The work list is capped even with more eligible windows than the cap.
+        std::vector<pellic::WindowSnapRect> many;
+        for (int i = 0; i < 40; ++i) {
+            many.push_back({reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1000 + i)),
+                            RECT{200 + i * 10, 100, 260 + i * 10, 200}});
+        }
+        ASSERT_EQ(pellic::OrderPrefetchWindows(many, cursor, nullptr).size(),
+                  pellic::kMaxPrefetchedWindows);
+    }
+
+    // Prefetch cache: whole-window snapshots resolve any covered point (with the
+    // small-elements cut-off), misses stay empty, and every cap rejects cleanly.
+    {
+        using EK = pellic::ElementKind;
+        const HWND hWin = reinterpret_cast<HWND>(0xE5);
+        const RECT winRect{100, 100, 900, 700};
+        const RECT paneRect{100, 180, 700, 700};
+        const RECT btnRect{300, 210, 380, 240};
+        pellic::ElementSnapshot snap;
+        snap.entries = {
+            {winRect, EK::Window, -1},
+            {paneRect, EK::Pane, 0},
+            {btnRect, EK::Button, 1},
+        };
+        pellic::PrefetchSnapshotCache cache;
+        ASSERT_TRUE(cache.Put(hWin, winRect, snap));
+        ASSERT_TRUE(cache.Contains(hWin));
+        ASSERT_EQ(cache.WindowCount(), size_t{1});
+        ASSERT_EQ(cache.TotalEntries(), size_t{3});
+        const POINT onBtn{340, 225};
+        const POINT onPane{200, 400};
+        const POINT onTitle{400, 120};  // inside the window, on no entry below the anchor
+        const auto chainBtn = cache.BuildChain(hWin, onBtn, virt, 120, true);
+        ASSERT_EQ(chainBtn.size(), size_t{3});
+        ASSERT_TRUE(::EqualRect(&chainBtn[2].rect, &btnRect) != FALSE);
+        ASSERT_EQ(pellic::DefaultLevelsUp(chainBtn, onBtn), 1);  // the pane, not the button
+        const auto chainPane = cache.BuildChain(hWin, onPane, virt, 120, true);
+        ASSERT_EQ(chainPane.size(), size_t{2});
+        ASSERT_TRUE(::EqualRect(&chainPane[1].rect, &paneRect) != FALSE);
+        ASSERT_TRUE(cache.BuildChain(hWin, onTitle, virt, 120, true).empty());
+        ASSERT_TRUE(cache.BuildChain(reinterpret_cast<HWND>(0x99), onBtn, virt, 120, true).empty());
+        // Small elements off: the button level drops out of the cached chain too.
+        const auto chainOff = cache.BuildChain(hWin, onBtn, virt, 120, false);
+        ASSERT_EQ(chainOff.size(), size_t{2});
+        ASSERT_TRUE(::EqualRect(&chainOff[1].rect, &paneRect) != FALSE);
+        // Rejections: null HWND, anchor-only, malformed parent, oversized snapshot.
+        ASSERT_TRUE(!cache.Put(nullptr, winRect, snap));
+        pellic::ElementSnapshot anchorOnly;
+        anchorOnly.entries = {{winRect, EK::Window, -1}};
+        ASSERT_TRUE(!cache.Put(hWin, winRect, anchorOnly));
+        pellic::ElementSnapshot badParent = snap;
+        badParent.entries[2].parent = 2;
+        ASSERT_TRUE(!cache.Put(hWin, winRect, badParent));
+        pellic::ElementSnapshot oversized;
+        oversized.entries.push_back(pellic::SnapshotEntry{winRect, EK::Window, -1});
+        for (size_t i = 1; i <= pellic::kMaxPrefetchSnapshotEntries; ++i) {
+            oversized.entries.push_back(pellic::SnapshotEntry{btnRect, EK::Button, 0});
+        }
+        ASSERT_TRUE(!cache.Put(hWin, winRect, oversized));
+        // Replacement re-counts the entry total instead of accumulating.
+        pellic::ElementSnapshot bigger = snap;
+        bigger.entries.push_back(pellic::SnapshotEntry{RECT{120, 300, 200, 340}, EK::Button, 1});
+        ASSERT_TRUE(cache.Put(hWin, winRect, bigger));
+        ASSERT_EQ(cache.WindowCount(), size_t{1});
+        ASSERT_EQ(cache.TotalEntries(), size_t{4});
+        ASSERT_TRUE(cache.Contains(hWin));
+        cache.Clear();
+        ASSERT_EQ(cache.WindowCount(), size_t{0});
+        ASSERT_EQ(cache.TotalEntries(), size_t{0});
+        ASSERT_TRUE(!cache.Contains(hWin));
+    }
+
     // The Win32 child fallback tolerates a bad window handle.
     ASSERT_TRUE(pellic::QueryWin32ChildChain(nullptr, POINT{0, 0}).empty());
 }
