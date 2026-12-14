@@ -748,7 +748,10 @@ bool CaptureOverlay::Start(
     prevLoupeLocal_ = {};
 
     POINT initialPt{};
-    if (!::GetCursorPos(&initialPt)) {
+    if (initialCursorOverrideForTest_) {
+        initialPt = *initialCursorOverrideForTest_;
+        initialCursorOverrideForTest_.reset();
+    } else if (!::GetCursorPos(&initialPt)) {
         initialPt.x = virtualRect_.left + vw / 2;
         initialPt.y = virtualRect_.top + vh / 2;
     }
@@ -1728,6 +1731,7 @@ void CaptureOverlay::CleanupResources() noexcept {
     awaitingReveal_ = false;
     revealed_ = true;
     hasLastPolledCursor_ = false;
+    initialCursorOverrideForTest_.reset();
     highlightHold_ = false;
     firstProbeAnswerApplied_ = false;
     dirtyPending_ = false;

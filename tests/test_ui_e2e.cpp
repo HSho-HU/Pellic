@@ -874,11 +874,14 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(finishedOff && !resultOff.accepted);
     ASSERT_TRUE(!overlayOff.IsActive());
 
-    // Click during the initial hold: SendMessage only (no pumping, so no probe answer
-    // can be applied yet) -- the click captures the logical window-level rectangle,
-    // exactly as a click before the first probe answer did before the hold existed.
+    // Click while still hidden (deferred reveal): SendMessage only (no pumping, so no
+    // probe answer can be applied yet) -- the overlay window is not visible and the
+    // click captures the logical window-level rectangle, exactly as a click before the
+    // first probe answer did before the reveal wait existed. (Real clicks cannot reach
+    // the hidden window; production cancel paths are Esc / second hotkey.)
     {
         pellic::CaptureOverlay overlayClick;
+        overlayClick.SetInitialCursorPointForTest(onPane);
         bool finishedClick = false;
         pellic::CaptureResult resultClick{};
         ASSERT_TRUE(overlayClick.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
@@ -887,6 +890,7 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         }));
         HWND ovClick = overlayClick.Handle();
         ASSERT_TRUE(ovClick != nullptr);
+        ASSERT_TRUE(!::IsWindowVisible(ovClick) && !overlayClick.IsRevealedForTest());
         ::SendMessageW(ovClick, WM_MOUSEMOVE, 0, MAKELPARAM(onPane.x - virtualRect.left, onPane.y - virtualRect.top));
         ASSERT_TRUE(overlayClick.HoverRect().right - overlayClick.HoverRect().left == 0);
         const LPARAM lpClick = MAKELPARAM(onPane.x - virtualRect.left, onPane.y - virtualRect.top);
@@ -897,10 +901,12 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         ASSERT_TRUE(NearRect(resultClick.screenRect, winRect));
     }
 
-    // Initial highlight hold: moving onto the large pane as the first probe point, the
-    // first painted highlight must be the probe-resolved pane -- never the whole window
-    // flashing first while the cold helper spawns. Observed through WM_PRINTCLIENT
-    // frames: the accent border at the pane's top edge vs the window's top edge.
+    // Deferred reveal: with the real cursor still on the large pane as the first probe
+    // point and no mouse movement at all after Start, the overlay window must stay
+    // hidden until the first probe answer is applied, and the first visible frame must
+    // already show the probe-resolved pane -- never the whole window flashing first
+    // while the cold helper spawns. Observed through WM_PRINTCLIENT frames: the accent
+    // border at the pane's top edge vs the window's top edge.
     {
         HWND coverFirst = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"cover",
                                             WS_POPUP | WS_VISIBLE, winRect.left, winRect.top,
@@ -909,6 +915,7 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         ASSERT_TRUE(coverFirst != nullptr);
 
         pellic::CaptureOverlay overlayFirst;
+        overlayFirst.SetInitialCursorPointForTest(onPane);
         bool finishedFirst = false;
         pellic::CaptureResult resultFirst{};
         const ULONGLONG t0 = ::GetTickCount64();
@@ -919,10 +926,9 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         HWND ovFirst = overlayFirst.Handle();
         ASSERT_TRUE(ovFirst != nullptr);
         ASSERT_TRUE(overlayFirst.ProbeRunningForTest());
-        // Synthesized move onto the pane point before anything is pumped (no paint has
-        // been dispatched yet): from here the hold hides the highlight until the first
-        // probe answer for this point is applied.
-        ::SendMessageW(ovFirst, WM_MOUSEMOVE, 0, MAKELPARAM(onPane.x - virtualRect.left, onPane.y - virtualRect.top));
+        // Still hidden before any pumping: the real desktop stays untouched while the
+        // cold helper answers for the still cursor. No synthesized move follows.
+        ASSERT_TRUE(!::IsWindowVisible(ovFirst) && !overlayFirst.IsRevealedForTest());
         ASSERT_TRUE(overlayFirst.HoverRect().right - overlayFirst.HoverRect().left == 0);
         ::SetWindowPos(coverFirst, HWND_TOPMOST, winRect.left, winRect.top,
                        winRect.right - winRect.left, winRect.bottom - winRect.top, SWP_SHOWWINDOW);
@@ -971,10 +977,14 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         long long firstPaneMs = -1;
         long long firstWinMs = -1;
         long long hoverPaneMs = -1;
+        long long firstVisibleMs = -1;
         const ULONGLONG pollEnd = ::GetTickCount64() + 9000;
         while (::GetTickCount64() < pollEnd && firstPaneMs < 0 && hoverPaneMs < 0) {
             PumpMessages(2);
             const long long elapsed = static_cast<long long>(::GetTickCount64() - t0);
+            if (firstVisibleMs < 0 && ::IsWindowVisible(ovFirst)) {
+                firstVisibleMs = elapsed;
+            }
             if (hoverPaneMs < 0 && NearRect(overlayFirst.HoverRect(), paneRect)) {
                 hoverPaneMs = elapsed;
             }
@@ -986,8 +996,8 @@ void TestElementSnapE2E(HINSTANCE hInst) {
                 firstWinMs = elapsed;
             }
         }
-        std::printf("  initial highlight: first pane accent %lld ms, first window accent %lld ms, hover=pane %lld ms\n",
-                    firstPaneMs, firstWinMs, hoverPaneMs);
+        std::printf("  initial highlight: first visible %lld ms, first pane accent %lld ms, first window accent %lld ms, hover=pane %lld ms\n",
+                    firstVisibleMs, firstPaneMs, firstWinMs, hoverPaneMs);
         {
             ::SendMessageW(ovFirst, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(printDc.get()), 0);
             const int px = paneRect.left - virtualRect.left;
@@ -1000,7 +1010,11 @@ void TestElementSnapE2E(HINSTANCE hInst) {
                                                          (paneRect.top + paneRect.bottom) / 2 - virtualRect.top)));
         }
         ::SelectObject(printDc.get(), oldPrintBmp);
+        ASSERT_TRUE(firstVisibleMs >= 0);
         ASSERT_TRUE(firstPaneMs >= 0);
+        // The first visible frame already carries the pane accent, and no window-level
+        // accent ever precedes it (the window-level flash the deferred reveal removes).
+        ASSERT_TRUE(firstPaneMs >= firstVisibleMs && firstPaneMs - firstVisibleMs < 250);
         ASSERT_TRUE(firstWinMs < 0 || firstWinMs > firstPaneMs);
         ASSERT_TRUE(NearRect(overlayFirst.HoverRect(), paneRect));
         ::DestroyWindow(coverFirst);
@@ -1008,6 +1022,149 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         PumpMessages(30);
         ASSERT_TRUE(finishedFirst && !resultFirst.accepted);
         ASSERT_TRUE(!overlayFirst.IsActive());
+    }
+
+    // Still cursor, resolved rect equals the logical (window) rect: leaving the cursor
+    // motionless after Start must still paint the highlight once the first answer is
+    // applied and reveals the overlay. Regression test for the applied-answer repaint
+    // gate: the handler used to repaint only when hoverRect_ changed, but during the
+    // wait hoverRect_ already held the window rect, so clearing the hold at the same
+    // rect presented nothing until the next mouse move. The initial cursor point is
+    // injected (the hardware cursor cannot be moved on this test desktop), and no
+    // move message follows Start at all.
+    {
+        pellic::CaptureOverlay overlayStill;
+        overlayStill.SetInitialCursorPointForTest(onButton);
+        bool finishedStill = false;
+        pellic::CaptureResult resultStill{};
+        ASSERT_TRUE(overlayStill.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finishedStill = true;
+            resultStill = r;
+        }));
+        HWND ovStill = overlayStill.Handle();
+        ASSERT_TRUE(ovStill != nullptr);
+        ASSERT_TRUE(!::IsWindowVisible(ovStill) && !overlayStill.IsRevealedForTest());
+        bool revealedStill = false;
+        const ULONGLONG stillEnd = ::GetTickCount64() + 9000;
+        while (::GetTickCount64() < stillEnd) {
+            PumpMessages(10);
+            if (::IsWindowVisible(ovStill) && NearRect(overlayStill.HoverRect(), winRect)) {
+                revealedStill = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(revealedStill);
+        // No mouse movement happened after Start. Read the back buffer through
+        // WM_PRINTCLIENT (which only recomposes when a frame was actually requested,
+        // so a missing present after the applied answer shows up here as no accent)
+        // and look for the accent border on the window edges.
+        pellic::ImageBuffer stillBuf = pellic::ImageBuffer::Create(virtualRect.right - virtualRect.left,
+                                                                   virtualRect.bottom - virtualRect.top);
+        ASSERT_TRUE(!stillBuf.Empty());
+        HDC stillScreenDc = ::GetDC(nullptr);
+        pellic::UniqueHDC stillDc(::CreateCompatibleDC(stillScreenDc ? stillScreenDc : nullptr));
+        if (stillScreenDc) {
+            ::ReleaseDC(nullptr, stillScreenDc);
+        }
+        ASSERT_TRUE(stillDc.get() != nullptr);
+        HGDIOBJ oldStillBmp = ::SelectObject(stillDc.get(), stillBuf.Bitmap());
+        ::SendMessageW(ovStill, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(stillDc.get()), 0);
+        auto stillPx = [&](int x, int y) {
+            const uint8_t* p = stillBuf.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(stillBuf.Stride()) +
+                               static_cast<size_t>(x) * 4u;
+            return RGB(p[2], p[1], p[0]);
+        };
+        auto stillIsAccent = [](COLORREF px) {
+            const int r = GetRValue(px);
+            const int g = GetGValue(px);
+            const int b = GetBValue(px);
+            return std::abs(r - 0x3B) <= 35 && std::abs(g - 0x82) <= 35 && std::abs(b - 0xF6) <= 35;
+        };
+        const int stillX0 = winRect.left - virtualRect.left;
+        const int stillX1 = winRect.right - virtualRect.left;
+        const int stillY0 = winRect.top - virtualRect.top;
+        const int stillY1 = winRect.bottom - virtualRect.top;
+        bool stillHasAccent = false;
+        for (int x = stillX0; x < stillX1 && !stillHasAccent; x += 3) {
+            stillHasAccent = stillIsAccent(stillPx(x, stillY0)) || stillIsAccent(stillPx(x, stillY0 + 1)) ||
+                             stillIsAccent(stillPx(x, stillY1 - 1)) || stillIsAccent(stillPx(x, stillY1 - 2));
+        }
+        for (int y = stillY0; y < stillY1 && !stillHasAccent; y += 3) {
+            stillHasAccent = stillIsAccent(stillPx(stillX0, y)) || stillIsAccent(stillPx(stillX0 + 1, y)) ||
+                             stillIsAccent(stillPx(stillX1 - 1, y)) || stillIsAccent(stillPx(stillX1 - 2, y));
+        }
+        std::printf("  still-cursor window highlight painted=%d\n", stillHasAccent ? 1 : 0);
+        ::SelectObject(stillDc.get(), oldStillBmp);
+        ASSERT_TRUE(stillHasAccent);
+        overlayStill.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finishedStill && !resultStill.accepted);
+        ASSERT_TRUE(!overlayStill.IsActive());
+    }
+
+    // Cancel and cap while hidden, against the fake helper in sleep mode (never
+    // replies): Esc while hidden cancels cleanly (no stuck hidden window, probe
+    // stopped), and without Esc the 3 s reveal cap shows the overlay at the logical
+    // window level instead of waiting for the helper's reply deadline.
+    {
+        const std::filesystem::path fakeExe = GetExeDir() / L"pellic_fake_probe_helper.exe";
+        ASSERT_TRUE(::GetFileAttributesW(fakeExe.c_str()) != INVALID_FILE_ATTRIBUTES);
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"sleep");
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        {
+            pellic::CaptureOverlay overlayHidden;
+            overlayHidden.SetInitialCursorPointForTest(onPane);
+            bool finishedHidden = false;
+            pellic::CaptureResult resultHidden{};
+            ASSERT_TRUE(overlayHidden.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+                finishedHidden = true;
+                resultHidden = r;
+            }));
+            HWND ovHidden = overlayHidden.Handle();
+            ASSERT_TRUE(ovHidden != nullptr);
+            ASSERT_TRUE(!::IsWindowVisible(ovHidden) && !overlayHidden.IsRevealedForTest());
+            ASSERT_TRUE(overlayHidden.ProbeRunningForTest());
+            // The tray keyboard hook posts exactly this message for Esc while the
+            // overlay is active; the hidden window must cancel and stop the probe.
+            ::SendMessageW(ovHidden, WM_KEYDOWN, VK_ESCAPE, 0);
+            PumpMessages(50);
+            ASSERT_TRUE(finishedHidden && !resultHidden.accepted);
+            ASSERT_TRUE(!overlayHidden.IsActive());
+            ASSERT_TRUE(!overlayHidden.ProbeRunningForTest());
+        }
+        {
+            pellic::CaptureOverlay overlayCap;
+            overlayCap.SetInitialCursorPointForTest(onPane);
+            bool finishedCap = false;
+            pellic::CaptureResult resultCap{};
+            const ULONGLONG capT0 = ::GetTickCount64();
+            ASSERT_TRUE(overlayCap.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+                finishedCap = true;
+                resultCap = r;
+            }));
+            HWND ovCap = overlayCap.Handle();
+            ASSERT_TRUE(ovCap != nullptr);
+            ASSERT_TRUE(!::IsWindowVisible(ovCap));
+            bool revealedCap = false;
+            while (::GetTickCount64() - capT0 < 8000) {
+                PumpMessages(20);
+                if (::IsWindowVisible(ovCap)) {
+                    revealedCap = true;
+                    break;
+                }
+            }
+            const ULONGLONG capElapsed = ::GetTickCount64() - capT0;
+            std::printf("  hidden cap reveal: elapsedMs=%llu\n", static_cast<unsigned long long>(capElapsed));
+            ASSERT_TRUE(revealedCap);
+            ASSERT_TRUE(capElapsed >= 2000 && capElapsed < 7000);
+            ASSERT_TRUE(NearRect(overlayCap.HoverRect(), winRect));
+            overlayCap.Cancel();
+            PumpMessages(30);
+            ASSERT_TRUE(finishedCap && !resultCap.accepted);
+            ASSERT_TRUE(!overlayCap.IsActive());
+        }
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", nullptr);
+        pellic::SetElementProbeHelperExeForTest((GetExeDir() / L"Pellic.exe").wstring());
     }
 
     // Regions level off (window-only snapping): the window highlight is there

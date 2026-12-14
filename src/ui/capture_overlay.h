@@ -73,6 +73,9 @@ public:
     // True once the element-probe worker session exists (tests prove the off and
     // window-only levels never start one).
     bool ProbeRunningForTest() const noexcept { return probe_.IsRunning(); }
+    // One-shot initial cursor point for tests (the real cursor may sit on another
+    // desktop in the harness); the next Start uses it instead of GetCursorPos.
+    void SetInitialCursorPointForTest(POINT pt) noexcept { initialCursorOverrideForTest_ = pt; }
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -177,6 +180,7 @@ private:
     bool pollTimerArmed_ = false;
     POINT lastPolledCursor_{};
     bool hasLastPolledCursor_ = false;
+    std::optional<POINT> initialCursorOverrideForTest_;
     // Transition hold: while true the overlay paints no hover highlight (the frozen dimmed
     // screen only) across a window change, so the new window never flashes at window level
     // before its first answer. Cleared when an answer is applied for the new window, a
