@@ -2298,7 +2298,9 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             }
             const FrameReadStatus status = ReadNextFrame(reader, *st, sliceDeadline, frame);
             if (status == FrameReadStatus::Failed) {
-                LogWarning(L"probe", L"element helper pipe failed during prefetch; helper closed");
+                if (!st->stop.load()) {  // stop also reads as Failed: the overlay closed, not an error
+                    LogWarning(L"probe", L"element helper pipe failed during prefetch; helper closed");
+                }
                 closeHelper();
                 return;
             }
@@ -2365,7 +2367,9 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             const FrameReadStatus status =
                 ReadNextFrame(reader, *st, std::chrono::steady_clock::now() + std::chrono::milliseconds(30), frame);
             if (status == FrameReadStatus::Failed) {
-                LogWarning(L"probe", L"element helper pipe failed; helper closed");
+                if (!st->stop.load()) {
+                    LogWarning(L"probe", L"element helper pipe failed; helper closed");
+                }
                 closeHelper();
             } else if (status == FrameReadStatus::Frame) {
                 if (frame.tag == kWireReplyPrefetch) {
