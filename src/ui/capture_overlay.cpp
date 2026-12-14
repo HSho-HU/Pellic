@@ -1112,7 +1112,13 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         }
 
+        // Right-click cancels on release, not on press: cancelling on the press closed
+        // the overlay before the button came up, so the release reached the window
+        // below and opened its context menu. The press is swallowed here.
         case WM_RBUTTONDOWN:
+            return 0;
+
+        case WM_RBUTTONUP:
             Cancel();
             return 0;
 

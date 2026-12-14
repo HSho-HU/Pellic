@@ -1196,7 +1196,12 @@ void TestElementSnapE2E(HINSTANCE hInst) {
         std::printf("  still-cursor window highlight painted=%d\n", stillHasAccent ? 1 : 0);
         ::SelectObject(stillDc.get(), oldStillBmp);
         ASSERT_TRUE(stillHasAccent);
-        overlayStill.Cancel();
+        // Right-click cancels on release only, so the release never falls through to
+        // the window below (its context menu would open).
+        ::SendMessageW(overlayStill.Handle(), WM_RBUTTONDOWN, MK_RBUTTON, 0);
+        PumpMessages(30);
+        ASSERT_TRUE(!finishedStill && overlayStill.IsActive());
+        ::SendMessageW(overlayStill.Handle(), WM_RBUTTONUP, 0, 0);
         PumpMessages(30);
         ASSERT_TRUE(finishedStill && !resultStill.accepted);
         ASSERT_TRUE(!overlayStill.IsActive());
