@@ -1248,8 +1248,10 @@ SettingsCallbacks PellicApp::MakeSettingsCallbacks() {
         // The recorder child saves its own bar choices; keep whatever is on disk for those.
         const AppSettings onDisk = LoadSettings();
         const bool startupChanged = updated.launchAtStartup != settings_.launchAtStartup;
+        const StickySizeTarget sticky = settings_.stickySnapTarget;
         settings_ = updated;
         settings_.record = onDisk.record;
+        settings_.stickySnapTarget = sticky;  // the window's copy may predate later captures
         if (IsPackagedApp()) {
             // Only touch the StartupTask when the toggle moved. A refusal (turned off by the user
             // or by policy) is not fought: the toggle goes back to what Windows says.
