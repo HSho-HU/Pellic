@@ -60,6 +60,7 @@ private:
     static constexpr UINT kMsgTestOpenSettings = WM_APP + 9;
     static constexpr UINT kMsgTestCloseSettings = WM_APP + 10;
     static constexpr UINT kMsgTestStartRecording = WM_APP + 11;
+    static constexpr UINT kMsgEditorSaved = WM_APP + 12;  // close the editor, show the gallery
     static constexpr UINT kMsgTrayCallback = WM_APP + 20;
     static constexpr UINT kMsgHotkey = WM_APP + 30;
     static constexpr UINT kMsgRecordExited = WM_APP + 32;
@@ -138,6 +139,7 @@ private:
     UINT recordToggleMsg_ = 0;
     std::unique_ptr<RecordWaitContext> recordWaitCtx_;
     std::wstring recordResultPath_;     // path reported by the child via WM_COPYDATA
+    std::wstring editorSavedPath_;      // last editor save, shown in the gallery once it closes
     bool shuttingDown_ = false;
 
     ImageBuffer frozenScreen_;

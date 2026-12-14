@@ -2849,6 +2849,86 @@ void TestEditorWindowLiveE2E(
     PumpMessages(10);
     dragOnCanvas(imgToClient(380, 225), imgToClient(565, 370));
 
+    // 3b. Text ('T'): a click opens an edit box, Shift+Enter starts a new line, Enter
+    // commits it as a text annotation; a double click re-opens it and Esc leaves it as is.
+    auto redPixelsIn = [&](int ix0, int iy0, int ix1, int iy1) -> int {
+        PumpMessages(10);
+        const pellic::ImageBuffer shot = CaptureWindowPixels(hwnd);
+        if (shot.Empty()) {
+            return 0;
+        }
+        const POINT a = imgToClient(ix0, iy0);
+        const POINT b = imgToClient(ix1, iy1);
+        const int ox = static_cast<int>(clientOrigin.x - winRc.left);
+        const int oy = static_cast<int>(clientOrigin.y - winRc.top);
+        int count = 0;
+        for (int y = (std::max)(0, static_cast<int>(a.y) + oy); y < (std::min)(shot.Height(), static_cast<int>(b.y) + oy); ++y) {
+            const uint8_t* row = shot.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(shot.Stride());
+            for (int x = (std::max)(0, static_cast<int>(a.x) + ox); x < (std::min)(shot.Width(), static_cast<int>(b.x) + ox); ++x) {
+                const uint8_t* px = row + static_cast<size_t>(x) * 4;
+                if (px[2] >= 170 && px[1] <= 90 && px[0] <= 90) {
+                    ++count;
+                }
+            }
+        }
+        return count;
+    };
+    ::SendMessageW(hwnd, WM_KEYDOWN, 'T', 0);
+    PumpMessages(10);
+    {
+        const POINT at = imgToClient(250, 232);
+        ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(at.x, at.y));
+        ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(at.x, at.y));
+        PumpMessages(10);
+    }
+    HWND textEdit = ::FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+    ASSERT_TRUE(textEdit != nullptr);
+    auto typeChars = [&](const wchar_t* text) {
+        for (; *text; ++text) {
+            ::SendMessageW(textEdit, WM_CHAR, static_cast<WPARAM>(*text), 0);
+        }
+    };
+    auto pressEnter = [&](bool withShift) {
+        BYTE origKeys[256]{};
+        ::GetKeyboardState(origKeys);
+        BYTE modKeys[256]{};
+        std::memcpy(modKeys, origKeys, sizeof(modKeys));
+        modKeys[VK_SHIFT] = withShift ? 0x80 : 0x00;
+        modKeys[VK_CONTROL] = 0x00;
+        ::SetKeyboardState(modKeys);
+        ::SendMessageW(textEdit, WM_KEYDOWN, VK_RETURN, 0);
+        ::SendMessageW(textEdit, WM_CHAR, L'\r', 0);
+        ::SetKeyboardState(origKeys);
+        PumpMessages(20);
+    };
+    typeChars(L"Pellic");
+    pressEnter(true);
+    typeChars(L"OK");
+    {
+        wchar_t buf[64]{};
+        ::GetWindowTextW(textEdit, buf, static_cast<int>(std::size(buf)));
+        ASSERT_TRUE(std::wstring(buf) == L"Pellic\r\nOK");
+    }
+    ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, (screenshotsDir / L"editor_text.png").wstring()));
+    pressEnter(false);
+    ASSERT_TRUE(!::IsWindow(textEdit));
+    ASSERT_TRUE(redPixelsIn(250, 236, 330, 258) > 20);
+    ASSERT_TRUE(redPixelsIn(250, 274, 290, 296) > 10);
+    {
+        const POINT on = imgToClient(262, 246);
+        ::SendMessageW(hwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(on.x, on.y));
+        PumpMessages(10);
+        textEdit = ::FindWindowExW(hwnd, nullptr, L"EDIT", nullptr);
+        ASSERT_TRUE(textEdit != nullptr);
+        wchar_t buf[64]{};
+        ::GetWindowTextW(textEdit, buf, static_cast<int>(std::size(buf)));
+        ASSERT_TRUE(std::wstring(buf) == L"Pellic\r\nOK");
+        ::SendMessageW(textEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+        PumpMessages(20);
+        ASSERT_TRUE(!::IsWindow(textEdit));
+        ASSERT_TRUE(redPixelsIn(250, 236, 330, 258) > 20);
+    }
+
     PumpMessages(30);
     const std::wstring editorPng = (screenshotsDir / L"editor.png").wstring();
     ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, editorPng));

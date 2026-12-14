@@ -79,10 +79,11 @@ When Pellic is idle in the system tray:
 - Opens on double-click of a gallery item (or context menu "Edit").
 - Modern dark window (`960 x 680` DIPs default, resizable, centered on monitor).
 - Minimal top toolbar (icon + tooltip, clean active states):
-  - Tools: **Crop**, **Rectangle**, **Ellipse** (mosaic is a style of the two shape tools)
+  - Tools: **Crop**, **Rectangle**, **Ellipse** (mosaic is a style of the two shape tools), **Text** (`T`)
   - Style controls (shown cleanly in toolbar): **Fill / Outline / Mosaic** segmented style (for Rect & Ellipse; `M` selects mosaic; an Ellipse mosaic pixelates only the inscribed ellipse; swatches are hidden for mosaic), **Color swatches** (Red `#EF4444`, Amber `#F59E0B`, Green `#22C55E`, Blue `#3B82F6`, White `#F8FAFC`, Black `#0F172A`), **Size/Strength** (S / M / L — stroke width for outline, block size for mosaic).
   - History: **Undo** (`Ctrl+Z`), **Redo** (`Ctrl+Y`).
-  - Save actions (right side of toolbar): **上書き保存** (`Ctrl+S`), **コピー保存** (`Ctrl+Shift+S`).
+  - Save actions (right side of toolbar): **上書き保存** (`Ctrl+S`, secondary; its tooltip says the original cannot be restored), **コピー保存** (`Ctrl+Shift+S`, the primary accent button at the far right). After either save succeeds the tray closes the editor (posted `kMsgEditorSaved`, the editor is still inside its save) and shows the gallery with the saved image highlighted.
+  - Text: a click with the Text tool opens a borderless child `EDIT` (bold UI font at the text size × zoom, the chosen color, contrasting background, dashed accent frame) at that image point; IME works natively. `Enter` commits, `Shift+Enter` inserts a line break, `Esc` cancels; a click elsewhere, a wheel, a resize, a tool change, undo/redo or a save also commits. The text becomes an annotation (`text` with `\n` lines, `fontSize` in image px, bounds measured with GDI+ `GenericTypographic`), drawn by GDI+ in the composite. A double click on a text re-opens it (hidden from the preview meanwhile; emptied text deletes it). Text sizes S / M / L are 18 / 28 / 44 px; with the Text tool a swatch or size pick also restyles the selected text. Resizing a text by a handle scales its font and keeps the opposite corner.
 - Non-destructive annotation stack on top of the loaded `ImageBuffer`:
   - `RectAnnotation` (bounds, color, strokeWidth, filled)
   - `EllipseAnnotation` (bounds, color, strokeWidth, filled)

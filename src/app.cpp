@@ -398,6 +398,20 @@ LRESULT PellicApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         return LaunchRecordSession(virtualRect, RecordPreset::Region, true, static_cast<uint32_t>(wParam)) ? 1 : 0;
     }
 
+    case kMsgEditorSaved: {
+        const std::wstring savedPath = std::move(editorSavedPath_);
+        editorSavedPath_.clear();
+        if (shuttingDown_) {
+            return 0;
+        }
+        editor_.CloseAndRelease();
+        if (!captureOverlay_.IsActive() && !pendingCapture_) {
+            const bool wasVisible = gallery_.IsVisible();
+            gallery_.Show(hInst_, hwnd_, MakeGalleryCallbacks(), !wasVisible, savedPath);
+        }
+        return 0;
+    }
+
     case kMsgShowGallery:
         if (!captureOverlay_.IsActive() && !pendingCapture_) {
             const bool startAutoHideTimer = (wParam != 0);
@@ -1253,8 +1267,11 @@ GalleryCallbacks PellicApp::MakeGalleryCallbacks() {
 EditorCallbacks PellicApp::MakeEditorCallbacks() {
     EditorCallbacks cb;
     cb.onSaved = [this](const std::wstring& savedPath, bool /*isCopy*/) {
-        if (!shuttingDown_ && gallery_.IsVisible()) {
-            gallery_.Refresh(savedPath);
+        // A save ends the edit: the editor closes (posted, it is still inside its own save)
+        // and the gallery shows the saved image.
+        if (!shuttingDown_ && hwnd_) {
+            editorSavedPath_ = savedPath;
+            ::PostMessageW(hwnd_, kMsgEditorSaved, 0, 0);
         }
     };
     cb.onClosed = [this]() {

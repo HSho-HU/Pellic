@@ -63,12 +63,18 @@ constexpr std::array<const wchar_t*, 6> kSwatchTooltips = {
 
 constexpr std::array<int, 3> kStrokeWidths = {2, 4, 8};
 constexpr std::array<int, 3> kMosaicBlockSizes = {8, 14, 22};
+constexpr std::array<int, 3> kTextSizes = {18, 28, 44};
+
+constexpr UINT kMsgTextEditCommit = WM_APP + 61;  // lParam: the edit control
+constexpr UINT kMsgTextEditCancel = WM_APP + 62;  // lParam: the edit control
+constexpr UINT_PTR kTextEditSubclassId = 1;
 
 enum class ToolbarItemId {
     ToolView = 0,
     ToolCrop,
     ToolRectangle,
     ToolEllipse,
+    ToolText,
     StyleFill,
     StyleOutline,
     StyleMosaic,
@@ -237,6 +243,75 @@ size_t BufferByteSize(const ImageBuffer& buf) noexcept {
     return static_cast<size_t>(buf.Stride()) * static_cast<size_t>(buf.Height());
 }
 
+// Text annotations: bold UI font, em size in image pixels, typographic layout (no padding)
+// so the drawn text starts exactly at bounds.left / bounds.top like the edit control did.
+void ConfigureTextFormat(Gdiplus::StringFormat& fmt) {
+    fmt.SetFormatFlags(
+        fmt.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces | Gdiplus::StringFormatFlagsNoClip);
+}
+
+std::wstring TextForLayout(const std::wstring& text) {
+    // A trailing empty line (Shift+Enter at the end) still takes room.
+    if (text.empty() || text.back() == L'\n') {
+        return text + L" ";
+    }
+    return text;
+}
+
+SIZE MeasureTextAnnotation(const std::wstring& text, int fontSize) {
+    Gdiplus::Bitmap bmp(1, 1, PixelFormat32bppARGB);
+    Gdiplus::Graphics g(&bmp);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+    Gdiplus::FontFamily family(theme::ResolvePreferredUiFontName());
+    Gdiplus::Font font(&family, static_cast<Gdiplus::REAL>(fontSize), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+    ConfigureTextFormat(fmt);
+    const std::wstring layout = TextForLayout(text);
+    Gdiplus::RectF box;
+    g.MeasureString(layout.c_str(), static_cast<INT>(layout.size()), &font, Gdiplus::PointF(0.0f, 0.0f), &fmt, &box);
+    return SIZE{
+        static_cast<LONG>(std::ceil(box.Width)) + 1,
+        static_cast<LONG>(std::ceil(box.Height)) + 1};
+}
+
+void DrawTextAnnotation(Gdiplus::Graphics& g, const EditorAnnotation& ann) {
+    if (ann.text.empty()) {
+        return;
+    }
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+    Gdiplus::FontFamily family(theme::ResolvePreferredUiFontName());
+    Gdiplus::Font font(&family, static_cast<Gdiplus::REAL>(ann.fontSize), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
+    ConfigureTextFormat(fmt);
+    Gdiplus::SolidBrush brush(theme::ToGdiplusColor(ann.color, 255));
+    const RECT rc = NormalizeRect(ann.bounds);
+    g.DrawString(
+        ann.text.c_str(),
+        static_cast<INT>(ann.text.size()),
+        &font,
+        Gdiplus::PointF(static_cast<Gdiplus::REAL>(rc.left), static_cast<Gdiplus::REAL>(rc.top)),
+        &fmt,
+        &brush);
+}
+
+// Text bounds after resizing from start with a handle: the font scales with the drag and
+// the box keeps the corner / edge opposite the handle.
+RECT ScaledTextBounds(const RECT& start, const RECT& dragged, int startFontSize, bool horizontalOnly, bool anchorRight,
+                      bool anchorBottom, const std::wstring& text, int& outFontSize) {
+    const double startW = (std::max)(1L, start.right - start.left);
+    const double startH = (std::max)(1L, start.bottom - start.top);
+    const double scale = horizontalOnly ? static_cast<double>(dragged.right - dragged.left) / startW
+                                        : static_cast<double>(dragged.bottom - dragged.top) / startH;
+    outFontSize = std::clamp(static_cast<int>(std::lround(static_cast<double>(startFontSize) * scale)), 6, 600);
+    const SIZE size = MeasureTextAnnotation(text, outFontSize);
+    RECT rc{};
+    rc.left = anchorRight ? start.right - size.cx : start.left;
+    rc.top = anchorBottom ? start.bottom - size.cy : start.top;
+    rc.right = rc.left + size.cx;
+    rc.bottom = rc.top + size.cy;
+    return rc;
+}
+
 void DrawShapeWithGraphics(
     Gdiplus::Graphics& g,
     const EditorAnnotation& ann,
@@ -309,6 +384,18 @@ struct EditorWindow::Impl {
     int selectedSwatch = 0;
     int strokeSizeIndex = 1;  // M (4px)
     int mosaicSizeIndex = 1;  // M (14px)
+    int textSizeIndex = 1;    // M (28px)
+
+    // Text being typed: a child EDIT over the canvas. textEditIndex is the annotation being
+    // re-edited (hidden from the preview meanwhile), or -1 for a new text at textEditAnchor.
+    HWND textEdit = nullptr;
+    HFONT textEditFont = nullptr;
+    HBRUSH textEditBrush = nullptr;
+    int textEditIndex = -1;
+    POINT textEditAnchor{};
+    COLORREF textEditColor = RGB(0xEF, 0x44, 0x44);
+    int textEditFontSize = 28;
+    int dragStartFontSize = 0;
 
     // Canvas viewport & zoom/pan state
     bool fitMode = true;
@@ -384,7 +471,14 @@ struct EditorWindow::Impl {
     }
 
     int CurrentSizeIndex() const noexcept {
+        if (currentTool == EditorTool::Text) {
+            return textSizeIndex;
+        }
         return MosaicMode() ? mosaicSizeIndex : strokeSizeIndex;
+    }
+
+    int CurrentTextSize() const noexcept {
+        return kTextSizes[static_cast<size_t>(std::clamp(textSizeIndex, 0, 2))];
     }
 
     COLORREF CurrentColor() const noexcept {
@@ -522,7 +616,248 @@ struct EditorWindow::Impl {
     }
 
     void RebuildPreview() {
+        if (textEditIndex >= 0 && textEditIndex < static_cast<int>(annotations.size())) {
+            std::vector<EditorAnnotation> visible = annotations;
+            visible.erase(visible.begin() + textEditIndex);
+            cachedPreview = EditorWindow::RenderComposited(baseImage, visible);
+            return;
+        }
         cachedPreview = EditorWindow::RenderComposited(baseImage, annotations);
+    }
+
+    POINT ImagePointToClient(POINT img) const noexcept {
+        const RECT rc = ImageToScreenRect(RECT{img.x, img.y, img.x, img.y});
+        return POINT{rc.left, rc.top};
+    }
+
+    static LRESULT CALLBACK TextEditSubclassProc(
+        HWND edit, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+        const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        switch (msg) {
+        case WM_KEYDOWN:
+            if (wParam == VK_RETURN && !shift) {
+                ::PostMessageW(::GetParent(edit), kMsgTextEditCommit, 0, reinterpret_cast<LPARAM>(edit));
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                ::PostMessageW(::GetParent(edit), kMsgTextEditCancel, 0, reinterpret_cast<LPARAM>(edit));
+                return 0;
+            }
+            break;
+        case WM_CHAR:
+            // Enter commits (Shift+Enter is a new line), Esc cancels: keep their characters out.
+            if ((wParam == L'\r' && !shift) || wParam == L'\n' || wParam == 0x1B) {
+                return 0;
+            }
+            break;
+        case WM_NCDESTROY:
+            ::RemoveWindowSubclass(edit, TextEditSubclassProc, kTextEditSubclassId);
+            break;
+        default:
+            break;
+        }
+        return ::DefSubclassProc(edit, msg, wParam, lParam);
+    }
+
+    static std::wstring ReadWindowText(HWND w) {
+        const int len = ::GetWindowTextLengthW(w);
+        std::wstring text(static_cast<size_t>((std::max)(0, len)) + 1, L'\0');
+        const int got = ::GetWindowTextW(w, text.data(), len + 1);
+        text.resize(static_cast<size_t>((std::max)(0, got)));
+        return text;
+    }
+
+    // Text tool click (index -1, new text at anchor) or double click on a text (re-edit).
+    void BeginTextEdit(int index, POINT anchor) {
+        CommitTextEdit();
+        if (!hwnd || baseImage.Empty()) {
+            return;
+        }
+        std::wstring initial;
+        if (index >= 0 && index < static_cast<int>(annotations.size())) {
+            const auto& ann = annotations[static_cast<size_t>(index)];
+            const RECT rc = NormalizeRect(ann.bounds);
+            anchor = POINT{rc.left, rc.top};
+            textEditColor = ann.color;
+            textEditFontSize = ann.fontSize;
+            for (const wchar_t ch : ann.text) {
+                if (ch == L'\n') {
+                    initial += L"\r\n";
+                } else {
+                    initial += ch;
+                }
+            }
+        } else {
+            index = -1;
+            textEditColor = CurrentColor();
+            textEditFontSize = CurrentTextSize();
+        }
+        textEditIndex = index;
+        textEditAnchor = anchor;
+        selectedAnnotation = -1;
+
+        const int px = (std::max)(6, static_cast<int>(std::lround(static_cast<double>(textEditFontSize) * zoom)));
+        textEditFont = ::CreateFontW(
+            -px, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, theme::ResolvePreferredUiFontName());
+        const int r = GetRValue(textEditColor);
+        const int gr = GetGValue(textEditColor);
+        const int b = GetBValue(textEditColor);
+        const bool darkText = (r * 299 + gr * 587 + b * 114) / 1000 < 110;
+        textEditBrush = ::CreateSolidBrush(darkText ? RGB(0xE2, 0xE8, 0xF0) : theme::kBgSurface);
+
+        const POINT pos = ImagePointToClient(anchor);
+        textEdit = ::CreateWindowExW(
+            0,
+            L"EDIT",
+            initial.c_str(),
+            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOHSCROLL | ES_AUTOVSCROLL | ES_WANTRETURN,
+            pos.x,
+            pos.y,
+            px * 2,
+            px + 4,
+            hwnd,
+            nullptr,
+            hInst,
+            nullptr);
+        if (!textEdit) {
+            CancelTextEdit();
+            return;
+        }
+        ::SendMessageW(textEdit, WM_SETFONT, reinterpret_cast<WPARAM>(textEditFont), FALSE);
+        ::SendMessageW(textEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+        ::SetWindowSubclass(textEdit, TextEditSubclassProc, kTextEditSubclassId, 0);
+        if (index >= 0) {
+            RebuildPreview();
+        }
+        ResizeTextEdit();
+        ::SetFocus(textEdit);
+        const int len = ::GetWindowTextLengthW(textEdit);
+        ::SendMessageW(textEdit, EM_SETSEL, static_cast<WPARAM>(len), static_cast<LPARAM>(len));
+        Invalidate();
+    }
+
+    // Grows the edit with its text so it reads like the text that will be drawn.
+    void ResizeTextEdit() {
+        if (!textEdit) {
+            return;
+        }
+        const std::wstring layout = TextForLayout(ReadWindowText(textEdit));
+        HDC dc = ::GetDC(textEdit);
+        if (!dc) {
+            return;
+        }
+        HGDIOBJ old = ::SelectObject(dc, textEditFont);
+        RECT rc{0, 0, 0, 0};
+        ::DrawTextW(dc, layout.c_str(), -1, &rc, DT_CALCRECT | DT_NOPREFIX | DT_EXPANDTABS);
+        TEXTMETRICW tm{};
+        ::GetTextMetricsW(dc, &tm);
+        ::SelectObject(dc, old);
+        ::ReleaseDC(textEdit, dc);
+        const int w = static_cast<int>(rc.right) + tm.tmAveCharWidth * 2 + 2;
+        const int h = (std::max)(static_cast<int>(rc.bottom), static_cast<int>(tm.tmHeight)) + 2;
+        const POINT pos = ImagePointToClient(textEditAnchor);
+        ::SetWindowPos(textEdit, nullptr, pos.x, pos.y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        // Undo the horizontal scroll an edit makes while it was still too narrow.
+        DWORD selStart = 0;
+        DWORD selEnd = 0;
+        ::SendMessageW(textEdit, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        ::SendMessageW(textEdit, EM_SETSEL, 0, 0);
+        ::SendMessageW(textEdit, EM_SETSEL, selStart, selEnd);
+        Invalidate();
+    }
+
+    void DestroyTextEdit() {
+        HWND edit = textEdit;
+        textEdit = nullptr;  // first, so the edit's kill-focus notification is ignored
+        if (edit && ::IsWindow(edit)) {
+            if (::GetFocus() == edit && hwnd) {
+                ::SetFocus(hwnd);
+            }
+            ::DestroyWindow(edit);
+        }
+        if (textEditFont) {
+            ::DeleteObject(textEditFont);
+            textEditFont = nullptr;
+        }
+        if (textEditBrush) {
+            ::DeleteObject(textEditBrush);
+            textEditBrush = nullptr;
+        }
+    }
+
+    void CancelTextEdit() {
+        const bool wasEditing = textEdit != nullptr || textEditIndex >= 0;
+        DestroyTextEdit();
+        textEditIndex = -1;
+        if (wasEditing) {
+            RebuildPreview();
+            Invalidate();
+        }
+    }
+
+    // Turns the typed text into an annotation (one undo step). Empty text adds nothing, or
+    // deletes the text being re-edited.
+    void CommitTextEdit() {
+        if (!textEdit) {
+            return;
+        }
+        const std::wstring raw = ReadWindowText(textEdit);
+        DestroyTextEdit();
+        const int editing = textEditIndex;
+        textEditIndex = -1;
+
+        std::wstring text;
+        text.reserve(raw.size());
+        for (const wchar_t ch : raw) {
+            if (ch != L'\r') {
+                text += ch;
+            }
+        }
+        while (!text.empty() && (text.back() == L'\n' || text.back() == L' ' || text.back() == L'\t')) {
+            text.pop_back();
+        }
+        const bool blank = text.find_first_not_of(L" \t\n\u3000") == std::wstring::npos;
+
+        bool changed = false;
+        if (editing >= 0 && editing < static_cast<int>(annotations.size())) {
+            if (blank) {
+                PushUndoAnnotationStep();
+                annotations.erase(annotations.begin() + editing);
+                changed = true;
+            } else if (text != annotations[static_cast<size_t>(editing)].text) {
+                PushUndoAnnotationStep();
+                auto& ann = annotations[static_cast<size_t>(editing)];
+                ann.text = text;
+                const SIZE size = MeasureTextAnnotation(text, ann.fontSize);
+                const RECT rc = NormalizeRect(ann.bounds);
+                ann.bounds = RECT{rc.left, rc.top, rc.left + size.cx, rc.top + size.cy};
+                selectedAnnotation = editing;
+                changed = true;
+            } else {
+                selectedAnnotation = editing;
+            }
+        } else if (!blank) {
+            EditorAnnotation ann;
+            ann.kind = EditorTool::Text;
+            ann.color = textEditColor;
+            ann.fontSize = textEditFontSize;
+            ann.filled = true;
+            ann.text = text;
+            const SIZE size = MeasureTextAnnotation(text, ann.fontSize);
+            ann.bounds = RECT{textEditAnchor.x, textEditAnchor.y, textEditAnchor.x + size.cx, textEditAnchor.y + size.cy};
+            PushUndoAnnotationStep();
+            annotations.push_back(std::move(ann));
+            selectedAnnotation = static_cast<int>(annotations.size()) - 1;
+            changed = true;
+        }
+        if (changed) {
+            dirty = true;
+            UpdateToolbarLayout();
+            UpdateWindowTitle();
+        }
+        RebuildPreview();
+        Invalidate();
     }
 
     void UpdateWindowTitle() const {
@@ -638,12 +973,15 @@ struct EditorWindow::Impl {
         placeItem(ToolbarItemId::ToolRectangle, x, toolW, toolH);
         x += toolW + toolGap;
         placeItem(ToolbarItemId::ToolEllipse, x, toolW, toolH);
+        x += toolW + toolGap;
+        placeItem(ToolbarItemId::ToolText, x, toolW, toolH);
         x += toolW + divGap;
 
         dividerX[0] = x;
         x += 1 + divGap;
 
         const bool isShapeTool = IsShapeTool();
+        const bool isTextTool = currentTool == EditorTool::Text;
 
         if (isShapeTool) {
             const int styleW = Scaled(28);
@@ -656,7 +994,7 @@ struct EditorWindow::Impl {
             x += styleW + Scaled(6);
         }
 
-        if (isShapeTool && !MosaicMode()) {
+        if ((isShapeTool && !MosaicMode()) || isTextTool) {
             const int swW = Scaled(20);
             const int swH = Scaled(22);
             const int swGap = Scaled(2);
@@ -668,7 +1006,7 @@ struct EditorWindow::Impl {
             x += Scaled(6);
         }
 
-        if (isShapeTool) {
+        if (isShapeTool || isTextTool) {
             const int segW = Scaled(24);
             const int segH = Scaled(28);
             placeItem(ToolbarItemId::SizeS, x, segW, segH);
@@ -679,7 +1017,7 @@ struct EditorWindow::Impl {
             x += segW + divGap;
         }
 
-        if (isShapeTool) {
+        if (isShapeTool || isTextTool) {
             dividerX[1] = x;
             x += 1 + divGap;
         } else {
@@ -696,11 +1034,12 @@ struct EditorWindow::Impl {
         const int rightOverwriteX = (std::max)(x + toolW + Scaled(8), clientW - marginX - saveBtnW);
         const int rightCopyX = rightOverwriteX - saveGap - saveBtnW;
         if (rightCopyX >= x + toolW + Scaled(4)) {
-            placeItem(ToolbarItemId::SaveCopy, rightCopyX, saveBtnW, saveBtnH);
-            placeItem(ToolbarItemId::SaveOverwrite, rightOverwriteX, saveBtnW, saveBtnH);
+            // Save as copy is the primary (rightmost, accent) action; overwrite cannot be undone.
+            placeItem(ToolbarItemId::SaveOverwrite, rightCopyX, saveBtnW, saveBtnH);
+            placeItem(ToolbarItemId::SaveCopy, rightOverwriteX, saveBtnW, saveBtnH);
         } else {
-            placeItem(ToolbarItemId::SaveCopy, x + toolW + Scaled(4), saveBtnW, saveBtnH);
-            placeItem(ToolbarItemId::SaveOverwrite, x + toolW + Scaled(4) + saveBtnW + saveGap, saveBtnW, saveBtnH);
+            placeItem(ToolbarItemId::SaveOverwrite, x + toolW + Scaled(4), saveBtnW, saveBtnH);
+            placeItem(ToolbarItemId::SaveCopy, x + toolW + Scaled(4) + saveBtnW + saveGap, saveBtnW, saveBtnH);
         }
 
         SyncTooltips();
@@ -791,6 +1130,8 @@ struct EditorWindow::Impl {
             return L"四角 (R)";
         case ToolbarItemId::ToolEllipse:
             return L"丸 (E)";
+        case ToolbarItemId::ToolText:
+            return L"テキスト (T)";
         case ToolbarItemId::StyleFill:
             return L"塗り";
         case ToolbarItemId::StyleOutline:
@@ -805,10 +1146,19 @@ struct EditorWindow::Impl {
         case ToolbarItemId::Swatch5:
             return kSwatchTooltips[static_cast<size_t>(id) - static_cast<size_t>(ToolbarItemId::Swatch0)];
         case ToolbarItemId::SizeS:
+            if (currentTool == EditorTool::Text) {
+                return L"文字サイズ: 小";
+            }
             return MosaicMode() ? L"モザイク粒度: 小 (8px)" : L"線の太さ: 細 (2px)";
         case ToolbarItemId::SizeM:
+            if (currentTool == EditorTool::Text) {
+                return L"文字サイズ: 中";
+            }
             return MosaicMode() ? L"モザイク粒度: 中 (14px)" : L"線の太さ: 中 (4px)";
         case ToolbarItemId::SizeL:
+            if (currentTool == EditorTool::Text) {
+                return L"文字サイズ: 大";
+            }
             return MosaicMode() ? L"モザイク粒度: 大 (22px)" : L"線の太さ: 太 (8px)";
         case ToolbarItemId::Undo:
             return L"元に戻す (Ctrl+Z)";
@@ -817,7 +1167,7 @@ struct EditorWindow::Impl {
         case ToolbarItemId::SaveCopy:
             return L"コピー保存 (Ctrl+Shift+S)";
         case ToolbarItemId::SaveOverwrite:
-            return L"上書き保存 (Ctrl+S)";
+            return L"上書き保存: 元の画像には戻せません (Ctrl+S)";
         default:
             return L"";
         }
@@ -852,6 +1202,7 @@ struct EditorWindow::Impl {
     }
 
     void SetTool(EditorTool tool) {
+        CommitTextEdit();
         if (currentTool == tool) {
             return;
         }
@@ -895,6 +1246,7 @@ struct EditorWindow::Impl {
     }
 
     void Undo() {
+        CommitTextEdit();
         if (undoStack.empty()) {
             return;
         }
@@ -926,6 +1278,7 @@ struct EditorWindow::Impl {
     }
 
     void Redo() {
+        CommitTextEdit();
         if (redoStack.empty()) {
             return;
         }
@@ -957,6 +1310,7 @@ struct EditorWindow::Impl {
     }
 
     void CommitCrop() {
+        CommitTextEdit();
         if (currentTool != EditorTool::Crop || !hasCropRect) {
             return;
         }
@@ -1011,6 +1365,7 @@ struct EditorWindow::Impl {
     }
 
     void SaveOverwrite() {
+        CommitTextEdit();
         if (baseImage.Empty() || currentPath.empty()) {
             return;
         }
@@ -1030,6 +1385,7 @@ struct EditorWindow::Impl {
     }
 
     void SaveCopy() {
+        CommitTextEdit();
         if (baseImage.Empty()) {
             return;
         }
@@ -1049,6 +1405,7 @@ struct EditorWindow::Impl {
     }
 
     void CopyToClipboardAction() {
+        CommitTextEdit();
         if (baseImage.Empty()) {
             return;
         }
@@ -1130,6 +1487,34 @@ struct EditorWindow::Impl {
         return CropHandle::None;
     }
 
+    // With the Text tool, a color or size pick also restyles the selected text (one undo step).
+    void ApplyToSelectedText(bool color) {
+        if (currentTool != EditorTool::Text || !HasSelectedAnnotation()) {
+            return;
+        }
+        auto& sel = annotations[static_cast<size_t>(selectedAnnotation)];
+        if (sel.kind != EditorTool::Text) {
+            return;
+        }
+        if (color ? sel.color == CurrentColor() : sel.fontSize == CurrentTextSize()) {
+            return;
+        }
+        PushUndoAnnotationStep();
+        auto& ann = annotations[static_cast<size_t>(selectedAnnotation)];
+        if (color) {
+            ann.color = CurrentColor();
+        } else {
+            ann.fontSize = CurrentTextSize();
+            const SIZE size = MeasureTextAnnotation(ann.text, ann.fontSize);
+            const RECT rc = NormalizeRect(ann.bounds);
+            ann.bounds = RECT{rc.left, rc.top, rc.left + size.cx, rc.top + size.cy};
+        }
+        dirty = true;
+        RebuildPreview();
+        UpdateToolbarLayout();
+        UpdateWindowTitle();
+    }
+
     void ExecuteToolbarAction(ToolbarItemId id) {
         switch (id) {
         case ToolbarItemId::ToolView:
@@ -1143,6 +1528,9 @@ struct EditorWindow::Impl {
             break;
         case ToolbarItemId::ToolEllipse:
             SetTool(EditorTool::Ellipse);
+            break;
+        case ToolbarItemId::ToolText:
+            SetTool(EditorTool::Text);
             break;
         case ToolbarItemId::StyleFill:
             SetShapeStyle(ShapeStyle::Fill);
@@ -1160,13 +1548,17 @@ struct EditorWindow::Impl {
         case ToolbarItemId::Swatch4:
         case ToolbarItemId::Swatch5:
             selectedSwatch = static_cast<int>(id) - static_cast<int>(ToolbarItemId::Swatch0);
+            ApplyToSelectedText(true);
             Invalidate();
             break;
         case ToolbarItemId::SizeS:
         case ToolbarItemId::SizeM:
         case ToolbarItemId::SizeL: {
             const int idx = static_cast<int>(id) - static_cast<int>(ToolbarItemId::SizeS);
-            if (MosaicMode()) {
+            if (currentTool == EditorTool::Text) {
+                textSizeIndex = idx;
+                ApplyToSelectedText(false);
+            } else if (MosaicMode()) {
                 mosaicSizeIndex = idx;
             } else {
                 strokeSizeIndex = idx;
@@ -1319,6 +1711,7 @@ struct EditorWindow::Impl {
         dragMode = DragMode::EditAnnotation;
         annotationHandle = handle;
         dragStartAnnotationBounds = NormalizeRect(annotations[static_cast<size_t>(selectedAnnotation)].bounds);
+        dragStartFontSize = annotations[static_cast<size_t>(selectedAnnotation)].fontSize;
         ScreenToImageFloat(pt.x, pt.y, dragStartImgFloatX, dragStartImgFloatY);
         ::SetCapture(hwnd);
         Invalidate();
@@ -1346,6 +1739,25 @@ struct EditorWindow::Impl {
             rc.top += dy;
             rc.right = rc.left + w;
             rc.bottom = rc.top + h;
+        } else if (annotations[static_cast<size_t>(selectedAnnotation)].kind == EditorTool::Text) {
+            const int curIx = static_cast<int>(std::lround(curFx));
+            const int curIy = static_cast<int>(std::lround(curFy));
+            const RECT dragged = ResizeRectByHandle(rc, annotationHandle, curIx, curIy, 4);
+            const CropHandle h = annotationHandle;
+            const bool horizontalOnly = h == CropHandle::Left || h == CropHandle::Right;
+            const bool anchorRight = h == CropHandle::Left || h == CropHandle::TopLeft || h == CropHandle::BottomLeft;
+            const bool anchorBottom = h == CropHandle::Top || h == CropHandle::TopLeft || h == CropHandle::TopRight;
+            auto& ann = annotations[static_cast<size_t>(selectedAnnotation)];
+            int fontSize = ann.fontSize;
+            rc = ScaledTextBounds(
+                dragStartAnnotationBounds, dragged, dragStartFontSize, horizontalOnly, anchorRight, anchorBottom,
+                ann.text, fontSize);
+            if (fontSize != ann.fontSize || !RectEquals(ann.bounds, rc)) {
+                ann.fontSize = fontSize;
+                ann.bounds = rc;
+                RebuildPreview();
+            }
+            return;
         } else {
             const int curIx = std::clamp(static_cast<int>(std::lround(curFx)), 0, imgW);
             const int curIy = std::clamp(static_cast<int>(std::lround(curFy)), 0, imgH);
@@ -1363,14 +1775,17 @@ struct EditorWindow::Impl {
         if (!HasSelectedAnnotation()) {
             return;
         }
-        auto& bounds = annotations[static_cast<size_t>(selectedAnnotation)].bounds;
-        const RECT finalBounds = bounds;
-        if (RectEquals(finalBounds, dragStartAnnotationBounds)) {
+        auto& ann = annotations[static_cast<size_t>(selectedAnnotation)];
+        const RECT finalBounds = ann.bounds;
+        const int finalFontSize = ann.fontSize;
+        if (RectEquals(finalBounds, dragStartAnnotationBounds) && finalFontSize == dragStartFontSize) {
             return;
         }
-        bounds = dragStartAnnotationBounds;
+        ann.bounds = dragStartAnnotationBounds;
+        ann.fontSize = dragStartFontSize;
         PushUndoAnnotationStep();
         annotations[static_cast<size_t>(selectedAnnotation)].bounds = finalBounds;
+        annotations[static_cast<size_t>(selectedAnnotation)].fontSize = finalFontSize;
         dirty = true;
         RebuildPreview();
         UpdateToolbarLayout();
@@ -1394,6 +1809,16 @@ struct EditorWindow::Impl {
     }
 
     void PaintAnnotationSelection(Gdiplus::Graphics& g) const {
+        if (textEdit && ::IsWindow(textEdit)) {
+            RECT er{};
+            ::GetWindowRect(textEdit, &er);
+            ::MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&er), 2);
+            const int pad = Scaled(3);
+            ::InflateRect(&er, pad, pad);
+            Gdiplus::Pen framePen(theme::ToGdiplusColor(theme::kAccent, 230), 1.2f * dpiScale);
+            framePen.SetDashStyle(Gdiplus::DashStyleDash);
+            g.DrawRectangle(&framePen, theme::ToGdiplusRectF(er));
+        }
         if (!HasSelectedAnnotation() || currentTool == EditorTool::Crop) {
             return;
         }
@@ -1464,6 +1889,12 @@ struct EditorWindow::Impl {
         }
         if (currentTool == EditorTool::View) {
             return ::LoadCursorW(nullptr, IDC_HAND);
+        }
+        if (currentTool == EditorTool::Text) {
+            const RECT imgScreen = ImageScreenRect();
+            if (::PtInRect(&imgScreen, pt)) {
+                return ::LoadCursorW(nullptr, IDC_IBEAM);
+            }
         }
         if (currentTool == EditorTool::Crop && hasCropRect) {
             if (HitTestCropButton(pt) != CropButtonId::None) {
@@ -1545,6 +1976,12 @@ struct EditorWindow::Impl {
             g.DrawEllipse(&pen, cx - d * 0.5f, cy - d * 0.5f, d, d);
             break;
         }
+        case ToolbarItemId::ToolText: {
+            const float half = 6.0f * s;
+            g.DrawLine(&pen, cx - half, cy - half, cx + half, cy - half);
+            g.DrawLine(&pen, cx, cy - half, cx, cy + half + 0.5f * s);
+            break;
+        }
         case ToolbarItemId::StyleMosaic: {
             const float cell = 3.8f * s;
             const float gap = 1.0f * s;
@@ -1616,11 +2053,12 @@ struct EditorWindow::Impl {
         sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
         // Tool buttons
-        constexpr std::array<std::pair<ToolbarItemId, EditorTool>, 4> toolMap = {{
+        constexpr std::array<std::pair<ToolbarItemId, EditorTool>, 5> toolMap = {{
             {ToolbarItemId::ToolView, EditorTool::View},
             {ToolbarItemId::ToolCrop, EditorTool::Crop},
             {ToolbarItemId::ToolRectangle, EditorTool::Rectangle},
             {ToolbarItemId::ToolEllipse, EditorTool::Ellipse},
+            {ToolbarItemId::ToolText, EditorTool::Text},
         }};
         for (const auto& [id, tool] : toolMap) {
             const size_t idx = static_cast<size_t>(id);
@@ -1804,9 +2242,9 @@ struct EditorWindow::Impl {
             DrawToolbarIcon(g, id, rf, fg);
         }
 
-        // Save Copy (secondary)
+        // Save Overwrite (secondary: the original cannot be restored)
         {
-            const size_t idx = static_cast<size_t>(ToolbarItemId::SaveCopy);
+            const size_t idx = static_cast<size_t>(ToolbarItemId::SaveOverwrite);
             const auto& item = toolbarItems[idx];
             if (item.visible) {
                 const Gdiplus::RectF rf = theme::ToGdiplusRectF(item.rect);
@@ -1820,13 +2258,13 @@ struct EditorWindow::Impl {
                 Gdiplus::Pen btnBorder(theme::ToGdiplusColor(theme::RgbHex(0x33, 0x41, 0x55)), 1.0f);
                 g.DrawPath(&btnBorder, &path);
                 Gdiplus::SolidBrush txtBrush(theme::ToGdiplusColor(theme::kTextPrimary));
-                g.DrawString(L"コピー保存", -1, &fontSmall, rf, &sfCenter, &txtBrush);
+                g.DrawString(L"上書き保存", -1, &fontSmall, rf, &sfCenter, &txtBrush);
             }
         }
 
-        // Save Overwrite (primary accent)
+        // Save Copy (primary accent)
         {
-            const size_t idx = static_cast<size_t>(ToolbarItemId::SaveOverwrite);
+            const size_t idx = static_cast<size_t>(ToolbarItemId::SaveCopy);
             const auto& item = toolbarItems[idx];
             if (item.visible) {
                 const Gdiplus::RectF rf = theme::ToGdiplusRectF(item.rect);
@@ -1838,7 +2276,7 @@ struct EditorWindow::Impl {
                 Gdiplus::SolidBrush fill(theme::ToGdiplusColor(bgCol));
                 g.FillPath(&fill, &path);
                 Gdiplus::SolidBrush txtBrush(Gdiplus::Color(255, 255, 255, 255));
-                g.DrawString(L"上書き保存", -1, &fontBold, rf, &sfCenter, &txtBrush);
+                g.DrawString(L"コピー保存", -1, &fontBold, rf, &sfCenter, &txtBrush);
             }
         }
     }
@@ -2193,6 +2631,16 @@ struct EditorWindow::Impl {
         baseImage.Reset();
         cachedPreview.Reset();
         backBuffer.Reset();
+        textEdit = nullptr;  // destroyed with the window
+        textEditIndex = -1;
+        if (textEditFont) {
+            ::DeleteObject(textEditFont);
+            textEditFont = nullptr;
+        }
+        if (textEditBrush) {
+            ::DeleteObject(textEditBrush);
+            textEditBrush = nullptr;
+        }
         annotations.clear();
         selectedAnnotation = -1;
         undoStack.clear();
@@ -2249,6 +2697,7 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_DPICHANGED: {
+        impl->CommitTextEdit();
         const UINT newDpi = HIWORD(wParam);
         impl->dpiScale = (newDpi > 0) ? (static_cast<float>(newDpi) / 96.0f) : GetWindowDpiScale(hwnd);
         const auto* suggested = reinterpret_cast<const RECT*>(lParam);
@@ -2269,6 +2718,7 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_SIZE:
+        impl->CommitTextEdit();
         impl->UpdateToolbarLayout();
         impl->ApplyZoomOrFit();
         impl->Invalidate();
@@ -2370,6 +2820,7 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         return 0;
 
     case WM_MBUTTONDOWN: {
+        impl->CommitTextEdit();
         ::SetFocus(hwnd);
         const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (pt.y >= impl->ToolbarHeightPx() && impl->dragMode == DragMode::None) {
@@ -2397,6 +2848,8 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         return 0;
 
     case WM_LBUTTONDOWN: {
+        const bool hadTextEdit = impl->textEdit != nullptr;
+        impl->CommitTextEdit();
         ::SetFocus(hwnd);
         if (impl->dragMode != DragMode::None) {
             return 0;
@@ -2457,6 +2910,14 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         impl->dragPreviewRect = RECT{startImg.x, startImg.y, startImg.x, startImg.y};
         impl->hasDragPreviewRect = true;
 
+        if (impl->currentTool == EditorTool::Text) {
+            // A click while typing only finishes that text; the next click places a new one.
+            impl->hasDragPreviewRect = false;
+            if (!hadTextEdit) {
+                impl->BeginTextEdit(-1, startImg);
+            }
+            return 0;
+        }
         if (impl->currentTool == EditorTool::Crop) {
             impl->dragMode = DragMode::CropCreate;
         } else if (impl->MosaicMode()) {
@@ -2472,11 +2933,13 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_RBUTTONDOWN:
+        impl->CommitTextEdit();
         // Right click drops the annotation selection (and cancels a move / resize in progress).
         if (impl->dragMode == DragMode::EditAnnotation) {
             if (impl->HasSelectedAnnotation()) {
                 impl->annotations[static_cast<size_t>(impl->selectedAnnotation)].bounds =
                     impl->dragStartAnnotationBounds;
+                impl->annotations[static_cast<size_t>(impl->selectedAnnotation)].fontSize = impl->dragStartFontSize;
                 impl->RebuildPreview();
             }
             impl->dragMode = DragMode::None;
@@ -2607,6 +3070,7 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_LBUTTONDBLCLK: {
+        impl->CommitTextEdit();
         ::SetFocus(hwnd);
         if (impl->dragMode != DragMode::None) {
             return 0;
@@ -2614,6 +3078,13 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (impl->TryBeginToolbarButtonPress(pt)) {
             return 0;
+        }
+        if (impl->currentTool != EditorTool::Crop) {
+            const int hit = impl->HitTestAnnotation(pt);
+            if (hit >= 0 && impl->annotations[static_cast<size_t>(hit)].kind == EditorTool::Text) {
+                impl->BeginTextEdit(hit, POINT{});
+                return 0;
+            }
         }
         const RECT imgScreen = impl->ImageScreenRect();
         if (!::PtInRect(&imgScreen, pt)) {
@@ -2642,6 +3113,7 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         return 0;
 
     case WM_MOUSEWHEEL: {
+        impl->CommitTextEdit();
         POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         ::ScreenToClient(hwnd, &pt);
         const RECT canvas = impl->CanvasRect();
@@ -2742,6 +3214,9 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             case 'E':
                 impl->SetTool(EditorTool::Ellipse);
                 return 0;
+            case 'T':
+                impl->SetTool(EditorTool::Text);
+                return 0;
             case 'M':
                 // Mosaic is a style of the Rectangle / Ellipse tools now: keep the shape
                 // tool in use (Rectangle from any other tool) and switch it to mosaic.
@@ -2774,6 +3249,8 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     if (impl->dragMode == DragMode::EditAnnotation && impl->HasSelectedAnnotation()) {
                         impl->annotations[static_cast<size_t>(impl->selectedAnnotation)].bounds =
                             impl->dragStartAnnotationBounds;
+                        impl->annotations[static_cast<size_t>(impl->selectedAnnotation)].fontSize =
+                            impl->dragStartFontSize;
                         impl->RebuildPreview();
                     }
                     impl->dragMode = DragMode::None;
@@ -2833,7 +3310,42 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         impl->spaceDown = false;
         break;
 
+    case WM_COMMAND:
+        if (impl->textEdit && reinterpret_cast<HWND>(lParam) == impl->textEdit) {
+            if (HIWORD(wParam) == EN_CHANGE) {
+                impl->ResizeTextEdit();
+            } else if (HIWORD(wParam) == EN_KILLFOCUS) {
+                ::PostMessageW(hwnd, kMsgTextEditCommit, 0, lParam);
+            }
+            return 0;
+        }
+        break;
+
+    case kMsgTextEditCommit:
+        if (impl->textEdit && reinterpret_cast<HWND>(lParam) == impl->textEdit) {
+            impl->CommitTextEdit();
+        }
+        return 0;
+
+    case kMsgTextEditCancel:
+        if (impl->textEdit && reinterpret_cast<HWND>(lParam) == impl->textEdit) {
+            impl->CancelTextEdit();
+        }
+        return 0;
+
+    case WM_CTLCOLOREDIT:
+        if (impl->textEdit && reinterpret_cast<HWND>(lParam) == impl->textEdit && impl->textEditBrush) {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            LOGBRUSH lb{};
+            ::GetObjectW(impl->textEditBrush, sizeof(lb), &lb);
+            ::SetTextColor(dc, impl->textEditColor);
+            ::SetBkColor(dc, lb.lbColor);
+            return reinterpret_cast<LRESULT>(impl->textEditBrush);
+        }
+        break;
+
     case WM_CLOSE:
+        impl->CommitTextEdit();
         ::DestroyWindow(hwnd);
         return 0;
 
@@ -3059,7 +3571,9 @@ ImageBuffer EditorWindow::RenderComposited(
 
             while (i < annotations.size() && annotations[i].kind != EditorTool::Mosaic) {
                 const auto& ann = annotations[i];
-                if (ann.kind == EditorTool::Rectangle || ann.kind == EditorTool::Ellipse) {
+                if (ann.kind == EditorTool::Text) {
+                    DrawTextAnnotation(g, ann);
+                } else if (ann.kind == EditorTool::Rectangle || ann.kind == EditorTool::Ellipse) {
                     const RECT norm = NormalizeRect(ann.bounds);
                     const Gdiplus::RectF rectF(
                         static_cast<Gdiplus::REAL>(norm.left),

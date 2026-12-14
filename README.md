@@ -20,7 +20,7 @@ All screenshots are generated from synthetic test content (see [Screenshots](#sc
 - **Configurable shortcuts.** All six capture and recording shortcuts can be changed in the settings window; duplicates are refused and each has a reset button.
 - **Saved and copied.** Every capture is written to `Pictures\Pellic` and copied to the clipboard: as a JPG by default, or as a lossless PNG when "ロスレス (PNG) で保存" is enabled in the settings window.
 - **Gallery.** A dark gallery docks to the bottom-right of the primary display after each capture (opening it automatically can be turned off in settings with 「撮影後にギャラリーを表示」). Select several images (`Ctrl` / `Shift`) and drag them straight into a browser, chat app, Explorer or Office. It hides itself after a configurable delay.
-- **Quick editor.** Open any capture to crop, draw rectangles and ellipses (filled, outline or mosaic) to mark or hide details. Overwrite the original (kept in its own format) or save a copy (in the format chosen in settings). Undo / redo, zoom and pan are built in.
+- **Quick editor.** Open any capture to crop, draw rectangles and ellipses (filled, outline or mosaic) to mark or hide details, and add text. Shapes and text stay movable and resizable until you save. Save a copy (in the format chosen in settings) or overwrite the original (kept in its own format; this cannot be undone); either way the editor closes and the gallery shows the result. Undo / redo, zoom and pan are built in.
 - **Admin windows.** An optional setting lets Pellic capture over windows of elevated applications.
 - **Multi-monitor.** Captures spanning monitors with different resolutions and vertical offsets are stitched correctly.
 - **Light by design.** Idle resident memory stays under 10 MB (working set and private working set). Pure Win32 and GDI+, no Direct3D, no GPU drivers, no runtime to install. Per-monitor DPI aware.
@@ -83,7 +83,9 @@ The shortcuts above are the defaults. Change them in the settings window.
 
 | Input | Action |
 | --- | --- |
-| `V` or `H` / `C` / `R` / `E` / `M` | View / crop / rectangle / ellipse / mosaic style (rectangle or ellipse) |
+| `V` or `H` / `C` / `R` / `E` / `T` / `M` | View / crop / rectangle / ellipse / text / mosaic style (rectangle or ellipse) |
+| Text tool: click, then `Enter` / `Shift`+`Enter` / `Esc` | Place text, then finish / new line / cancel |
+| Double-click a text | Edit it again |
 | `Shift` while dragging | Constrain to a square or circle |
 | Click a shape, drag it / its handles | Move / resize it (right-click or `Esc` deselects) |
 | `Delete` / `Backspace` | Delete the selected shape |
