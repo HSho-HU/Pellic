@@ -766,6 +766,19 @@ void PellicApp::OnHotkey(HotkeyAction action) {
     if (shuttingDown_ || !hwnd_ || keyCaptureHwnd_ != nullptr) {
         return;
     }
+    // A second region-capture hotkey while a selection is pending cancels it cleanly.
+    // This covers the deferred-reveal wait too: the overlay window is still hidden and
+    // active, so Esc (routed by the keyboard hook) and this toggle are the ways out
+    // besides the reveal itself. Display hotkeys keep their ignore-while-busy meaning.
+    if (IsBusyCapturing() && !HasRecordSession() &&
+        (action == HotkeyAction::CaptureRegion || action == HotkeyAction::RecordRegion)) {
+        if (pendingCapture_) {
+            ::KillTimer(hwnd_, kTimerCaptureAfterGalleryHide);
+            pendingCapture_ = false;
+        }
+        captureOverlay_.Cancel();
+        return;
+    }
     if (IsRecordAction(action)) {
         StartRecordingFlow(action);
         return;

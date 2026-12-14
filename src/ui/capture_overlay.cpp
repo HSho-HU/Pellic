@@ -30,16 +30,21 @@ constexpr int kLoupeMaskPadPx = 2;
 constexpr int kBorderStripThicknessPx = 3;
 constexpr UINT_PTR kTimerFramePace = 1;
 constexpr UINT_PTR kTimerHighlightHold = 2;
-// Bounded wait for the first applied probe answer before the hover highlight is shown at
+constexpr UINT_PTR kTimerRevealCap = 3;
+constexpr UINT_PTR kTimerHiddenPoll = 4;
+// Bounded hidden wait for the first applied probe answer before the overlay is shown at
 // all. Measured cold first replies on this machine (fresh helper per attempt, topmost
 // cover): Explorer 382-838 ms, Edge 319-381 ms, an in-process Win32 target ~1.7 s in a
 // scratch harness and ~2.4 s in the e2e harness (provider marshaling to the measuring
 // process itself; a real dialog in its own process behaves like Explorer). 3000 ms covers
 // a cold first reply with margin and stays under the probe worker's 4 s first-reply
 // timeout path, so a hung helper reveals the window-level highlight after this cap
-// instead of blocking the overlay indefinitely. Typical reveals are answer-driven
+// instead of hiding the overlay indefinitely. Typical reveals are answer-driven
 // (well under 1 s for real-process targets) and never reach the cap.
-constexpr UINT kInitialHighlightHoldMs = 3000;
+constexpr UINT kRevealCapMs = 3000;
+// While the overlay is hidden it receives no mouse messages, so the real cursor is
+// polled on a timer and the hover point re-resolved when the cursor physically moves.
+constexpr UINT kHiddenPollMs = 20;
 // Across a window change (sticky size or an inner previous highlight), keep the highlight
 // suppressed for at most this long waiting for the new window's first answer; warm probe
 // round trips measured 47-94 ms here, so normal movement is not delayed.
@@ -703,48 +708,6 @@ bool CaptureOverlay::Start(
     }
 
     gdiplusScope_.emplace();
-    frozenCopy_ = frozenScreen.Clone();
-    dimmedBg_ = CreateDimmedBuffer(frozenCopy_);
-    backBuffer_ = ImageBuffer::Create(vw, vh);
-
-    if (frozenCopy_.Empty() || dimmedBg_.Empty() || backBuffer_.Empty()) {
-        CleanupResources();
-        return false;
-    }
-
-    HDC screenDc = ::GetDC(nullptr);
-    backDc_.reset(::CreateCompatibleDC(screenDc));
-    frozenDc_.reset(::CreateCompatibleDC(screenDc));
-    dimmedDc_.reset(::CreateCompatibleDC(screenDc));
-    if (screenDc) {
-        ::ReleaseDC(nullptr, screenDc);
-    }
-    if (!backDc_ || !frozenDc_ || !dimmedDc_) {
-        CleanupResources();
-        return false;
-    }
-
-    oldBackBmp_ = ::SelectObject(backDc_.get(), backBuffer_.Bitmap());
-    oldFrozenBmp_ = ::SelectObject(frozenDc_.get(), frozenCopy_.Bitmap());
-    oldDimmedBmp_ = ::SelectObject(dimmedDc_.get(), dimmedBg_.Bitmap());
-    if (!oldBackBmp_ || oldBackBmp_ == HGDI_ERROR ||
-        !oldFrozenBmp_ || oldFrozenBmp_ == HGDI_ERROR ||
-        !oldDimmedBmp_ || oldDimmedBmp_ == HGDI_ERROR) {
-        if (oldBackBmp_ == HGDI_ERROR) {
-            oldBackBmp_ = nullptr;
-        }
-        if (oldFrozenBmp_ == HGDI_ERROR) {
-            oldFrozenBmp_ = nullptr;
-        }
-        if (oldDimmedBmp_ == HGDI_ERROR) {
-            oldDimmedBmp_ = nullptr;
-        }
-        CleanupResources();
-        return false;
-    }
-
-    // Initialize backBuffer_ once from dimmedBg_ (single contiguous memcpy when widths match).
-    CopyBufferRect(dimmedBg_, backBuffer_, RECT{0, 0, vw, vh});
 
     LARGE_INTEGER freq{};
     ::QueryPerformanceFrequency(&freq);
@@ -773,6 +736,11 @@ bool CaptureOverlay::Start(
     highlightHold_ = false;
     holdTimerArmed_ = false;
     firstProbeAnswerApplied_ = false;
+    revealed_ = true;
+    awaitingReveal_ = false;
+    revealTimerArmed_ = false;
+    pollTimerArmed_ = false;
+    hasLastPolledCursor_ = false;
     dragRect_ = {};
     prevSelLocal_ = {};
     prevBorderOuter_ = {};
@@ -785,8 +753,12 @@ bool CaptureOverlay::Start(
         initialPt.y = virtualRect_.top + vh / 2;
     }
     cursorScreenPt_ = ClampScreenPoint(initialPt);
-    UpdateHoverAt(cursorScreenPt_);
 
+    // The window is created hidden. With element regions on and the cursor over a probed
+    // window it stays hidden until the first probe answer covering the cursor is applied
+    // (deferred reveal), so the screen never switches to a dimmed overlay without the
+    // resolved highlight. Every other initial target (desktop, taskbar, a window without
+    // an HWND, regions off) needs no probe answer and is shown at the end of Start.
     active_ = true;
     hwnd_ = ::CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -809,21 +781,99 @@ bool CaptureOverlay::Start(
         return false;
     }
 
-    if (snapEnabled_ && snapRegions_ && probe_.Start(hwnd_, kMsgElementResult)) {
-        UpdateHoverAt(cursorScreenPt_);  // issue the first element query for the initial position
+    auto failStart = [&]() {
+        DisarmRevealTimers();
+        if (holdTimerArmed_ && hwnd_) {
+            ::KillTimer(hwnd_, kTimerHighlightHold);
+            holdTimerArmed_ = false;
+        }
+        HWND hwndToDestroy = hwnd_;
+        hwnd_ = nullptr;
+        ::SetWindowLongPtrW(hwndToDestroy, GWLP_USERDATA, 0);
+        ::DestroyWindow(hwndToDestroy);
+        active_ = false;
+        onFinish_ = nullptr;
+        CleanupResources();
+        return false;
+    };
+
+    // Start the probe helper and issue the first query before building the frozen/dimmed
+    // buffers below, so the (cold, hundreds of ms) first round trip overlaps the
+    // full-screen clone + dim pass instead of following it. The probe runs while the
+    // overlay is not yet covering the target, so its ElementFromPoint path may answer
+    // directly; once revealed, later queries use the anchored MSAA/descent paths.
+    bool initialNeedsProbe = false;
+    if (snapEnabled_ && snapRegions_) {
+        if (const WindowSnapRect* snap = FindWindowSnapAtPoint(windows_, cursorScreenPt_)) {
+            const RECT clamped = ClampToVirtualRect(snap->rect);
+            initialNeedsProbe = snap->hwnd != nullptr && !snap->isTaskbar &&
+                                RectWidth(clamped) >= kMinSelectionSizePx &&
+                                RectHeight(clamped) >= kMinSelectionSizePx;
+        }
+    }
+    const bool probeStarted = snapEnabled_ && snapRegions_ && probe_.Start(hwnd_, kMsgElementResult);
+    awaitingReveal_ = probeStarted && initialNeedsProbe;
+    revealed_ = !awaitingReveal_;
+    UpdateHoverAt(cursorScreenPt_);  // issues the first element query for the initial position
+    if (awaitingReveal_) {
+        ArmRevealTimers();
     }
 
-    ::SetWindowPos(
-        hwnd_,
-        HWND_TOPMOST,
-        virtualRect_.left,
-        virtualRect_.top,
-        vw,
-        vh,
-        SWP_SHOWWINDOW);
-    ::ShowWindow(hwnd_, SW_SHOW);
-    TryActivateOverlayWindow(hwnd_);
-    ::UpdateWindow(hwnd_);
+    frozenCopy_ = frozenScreen.Clone();
+    dimmedBg_ = CreateDimmedBuffer(frozenCopy_);
+    backBuffer_ = ImageBuffer::Create(vw, vh);
+
+    if (frozenCopy_.Empty() || dimmedBg_.Empty() || backBuffer_.Empty()) {
+        return failStart();
+    }
+
+    HDC screenDc = ::GetDC(nullptr);
+    backDc_.reset(::CreateCompatibleDC(screenDc));
+    frozenDc_.reset(::CreateCompatibleDC(screenDc));
+    dimmedDc_.reset(::CreateCompatibleDC(screenDc));
+    if (screenDc) {
+        ::ReleaseDC(nullptr, screenDc);
+    }
+    if (!backDc_ || !frozenDc_ || !dimmedDc_) {
+        return failStart();
+    }
+
+    oldBackBmp_ = ::SelectObject(backDc_.get(), backBuffer_.Bitmap());
+    oldFrozenBmp_ = ::SelectObject(frozenDc_.get(), frozenCopy_.Bitmap());
+    oldDimmedBmp_ = ::SelectObject(dimmedDc_.get(), dimmedBg_.Bitmap());
+    if (!oldBackBmp_ || oldBackBmp_ == HGDI_ERROR ||
+        !oldFrozenBmp_ || oldFrozenBmp_ == HGDI_ERROR ||
+        !oldDimmedBmp_ || oldDimmedBmp_ == HGDI_ERROR) {
+        if (oldBackBmp_ == HGDI_ERROR) {
+            oldBackBmp_ = nullptr;
+        }
+        if (oldFrozenBmp_ == HGDI_ERROR) {
+            oldFrozenBmp_ = nullptr;
+        }
+        if (oldDimmedBmp_ == HGDI_ERROR) {
+            oldDimmedBmp_ = nullptr;
+        }
+        return failStart();
+    }
+
+    // Initialize backBuffer_ once from dimmedBg_ (single contiguous memcpy when widths match).
+    CopyBufferRect(dimmedBg_, backBuffer_, RECT{0, 0, vw, vh});
+
+    if (revealed_) {
+        ::SetWindowPos(
+            hwnd_,
+            HWND_TOPMOST,
+            virtualRect_.left,
+            virtualRect_.top,
+            vw,
+            vh,
+            SWP_SHOWWINDOW);
+        ::ShowWindow(hwnd_, SW_SHOW);
+        TryActivateOverlayWindow(hwnd_);
+        ::UpdateWindow(hwnd_);
+    }
+    // Otherwise the window stays hidden: RevealOverlay shows it with the resolved
+    // highlight as its first frame (or the reveal cap timer shows the logical rect).
     return true;
 }
 
@@ -905,6 +955,20 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
 
         case WM_TIMER:
+            if (wParam == kTimerRevealCap) {
+                revealTimerArmed_ = false;
+                if (awaitingReveal_) {
+                    // Bounded hidden wait expired with no applied answer (slow/hung
+                    // helper): show the overlay with the logical window-level highlight
+                    // instead of waiting longer. RevealOverlay forces the first frame.
+                    RevealOverlay();
+                }
+                return 0;
+            }
+            if (wParam == kTimerHiddenPoll) {
+                PollCursorWhileHidden();
+                return 0;
+            }
             if (wParam == kTimerHighlightHold) {
                 holdTimerArmed_ = false;
                 if (highlightHold_) {
@@ -942,8 +1006,15 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 }
             } else {
                 const RECT prevHover = hoverRect_;
+                const bool prevHold = highlightHold_;
+                const bool prevAwaiting = awaitingReveal_;
                 UpdateHoverAt(screenPt);
-                if (!::EqualRect(&prevHover, &hoverRect_)) {
+                // Repaint when the rectangle changed, when a hold cleared at the same
+                // rectangle (the painted selection goes from suppressed to shown), or
+                // when this move revealed the overlay (its first frame is forced by
+                // RevealOverlay; RequestFrameUpdate is then a harmless no-change pass).
+                if (prevAwaiting != awaitingReveal_ || prevHold != highlightHold_ ||
+                    !::EqualRect(&prevHover, &hoverRect_)) {
                     RequestFrameUpdate();
                 }
             }
@@ -953,8 +1024,16 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case kMsgElementResult:
             if (active_ && !finishing_ && !mouseDown_) {
                 const RECT prevHover = hoverRect_;
-                ApplyElementResult();
-                if (!::EqualRect(&prevHover, &hoverRect_)) {
+                const bool prevHold = highlightHold_;
+                const bool prevAwaiting = awaitingReveal_;
+                const bool applied = ApplyElementResult();
+                // An applied answer must repaint even when the resolved rectangle equals
+                // the logical one already held during the hold (e.g. the window level):
+                // clearing the hold changes the painted selection from nothing to that
+                // rectangle, which a rectangle-only comparison would miss and leave the
+                // highlight invisible until the next mouse move.
+                if (applied || prevAwaiting != awaitingReveal_ || prevHold != highlightHold_ ||
+                    !::EqualRect(&prevHover, &hoverRect_)) {
                     RequestFrameUpdate();
                 }
             }
@@ -962,7 +1041,7 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         case WM_MOUSEWHEEL:
             // Wheel up = the parent element (ends at the whole display), wheel down = back inward.
-            if (active_ && !finishing_ && !mouseDown_ && snapEnabled_ && !highlightHold_ && chain_.size() > 1) {
+            if (active_ && !finishing_ && !mouseDown_ && revealed_ && snapEnabled_ && !highlightHold_ && chain_.size() > 1) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 if (delta != 0) {
                     const RECT prevHover = hoverRect_;
@@ -1011,9 +1090,10 @@ LRESULT CaptureOverlay::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 // Snapping off: there is no visible highlight to capture and no logical
                 // rectangle either. A click without drag does nothing and the overlay
                 // stays up (drag-select, Esc or right-click still work). During a
-                // highlight hold a click instead captures the logical rectangle, as a
-                // click before the first probe answer always did; only the painted
-                // highlight and the wheel wait for the answer.
+                // transition hold (or before the deferred reveal, where real clicks
+                // cannot reach the hidden window) a click instead captures the logical
+                // rectangle, as a click before the first probe answer always did; only
+                // the painted highlight and the wheel wait for the answer.
                 return 0;
             }
             const RECT candidate = wasDragging ? dragRect_ : hoverRect_;
@@ -1139,6 +1219,12 @@ void CaptureOverlay::OnPaint() {
 
 void CaptureOverlay::RequestFrameUpdate() {
     if (!hwnd_ || !active_ || finishing_) {
+        return;
+    }
+    if (!revealed_) {
+        // Still hidden waiting for the first probe answer: nothing to present. The
+        // reveal itself forces a full first frame (see RevealOverlay).
+        dirtyPending_ = true;
         return;
     }
 
@@ -1353,10 +1439,12 @@ void CaptureOverlay::ComposeBackBuffer(std::vector<RECT>& outDirtyRects) {
     const int vh = backBuffer_.Height();
     const RECT virtualLocal{0, 0, vw, vh};
 
-    // While the highlight hold is active (and the user is not dragging) nothing is
+    // While the transition hold is active (and the user is not dragging) nothing is
     // highlighted: the frozen dimmed screen only, until the first applied probe answer
-    // reveals the resolved level in one step.
-    const RECT activeScreenRect = dragging_ ? dragRect_ : (highlightHold_ ? RECT{} : hoverRect_);
+    // reveals the resolved level in one step. While still hidden no frame is presented
+    // at all; suppressing here keeps any forced compose (WM_PRINTCLIENT) highlight-free.
+    const RECT activeScreenRect =
+        dragging_ ? dragRect_ : ((!revealed_ || highlightHold_) ? RECT{} : hoverRect_);
     const int selX = activeScreenRect.left - virtualRect_.left;
     const int selY = activeScreenRect.top - virtualRect_.top;
     const int selW = RectWidth(activeScreenRect);
@@ -1629,6 +1717,17 @@ void CaptureOverlay::CleanupResources() noexcept {
         ::KillTimer(hwnd_, kTimerHighlightHold);
     }
     holdTimerArmed_ = false;
+    if (hwnd_ && revealTimerArmed_) {
+        ::KillTimer(hwnd_, kTimerRevealCap);
+    }
+    revealTimerArmed_ = false;
+    if (hwnd_ && pollTimerArmed_) {
+        ::KillTimer(hwnd_, kTimerHiddenPoll);
+    }
+    pollTimerArmed_ = false;
+    awaitingReveal_ = false;
+    revealed_ = true;
+    hasLastPolledCursor_ = false;
     highlightHold_ = false;
     firstProbeAnswerApplied_ = false;
     dirtyPending_ = false;
@@ -1767,16 +1866,13 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                                          FindSnapshotEntryAt(snapshot_, screenPt) >= 0;
                     probe_.Request(snap->hwnd, screenPt, !snapHit);
                 }
-                // No-jump hold: until the first applied probe answer of this session the
-                // highlight stays hidden entirely (the window-level chain above is only
-                // the logical selection, never painted), so the first thing seen is the
-                // resolved default/sticky level. Across a window change the same applies
-                // briefly when the previous highlight was an inner level or a sticky size
-                // is active (the new window's window-level flash would jump again);
-                // BeginHighlightHold never extends an already-running hold.
-                if (!firstProbeAnswerApplied_) {
-                    BeginHighlightHold(kInitialHighlightHoldMs);
-                } else if (windowChanged && (prevInner || stickyTarget_.active)) {
+                // No-jump transition hold: across a window change the highlight stays
+                // suppressed briefly when the previous highlight was an inner level or a
+                // sticky size is active (the new window's window-level flash would jump
+                // again); BeginHighlightHold never extends an already-running hold. The
+                // initial wait needs no hold: while awaiting the first reveal the window
+                // itself is hidden, so nothing is painted at all.
+                if (revealed_ && windowChanged && (prevInner || stickyTarget_.active)) {
                     BeginHighlightHold(kWindowTransitionHoldMs);
                 }
                 RefreshHoverFromChain();
@@ -1818,6 +1914,9 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
             // point), so any hold from the previous window ends and this highlight shows.
             ClearHighlightHold();
             RefreshHoverFromChain();
+            if (awaitingReveal_) {
+                RevealOverlay();  // final without a probe answer: show it right away
+            }
             return;
         }
     }
@@ -1830,6 +1929,9 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
     snapshotHwnd_ = nullptr;
     chainHasDisplay_ = false;
     hoverRect_ = GetMonitorRectAtPoint(screenPt);
+    if (awaitingReveal_) {
+        RevealOverlay();  // final without a probe answer: show it right away
+    }
 }
 
 void CaptureOverlay::BeginHighlightHold(UINT durationMs) {
@@ -1898,10 +2000,10 @@ int CaptureOverlay::ChainMinSizePx() const noexcept {
     return MinElementSizePx(MonitorDpiAt(chain_[windowIdx].rect));
 }
 
-void CaptureOverlay::ApplyElementResult() {
+bool CaptureOverlay::ApplyElementResult() {
     ElementProbeResult res;
     if (!probe_.TakeResult(res) || !chainHwnd_ || res.hwnd != chainHwnd_ || chain_.empty()) {
-        return;
+        return false;
     }
     // The window rectangle this result belongs to sits below the display level when present.
     const int windowIdx = (chainHasDisplay_ && chain_.size() > 1) ? 1 : 0;
@@ -1911,7 +2013,7 @@ void CaptureOverlay::ApplyElementResult() {
     ElementChain nextWindow =
         BuildElementChainLevels(windowRect, res.elements, virtualRect_, minSize, snapSmallElements_);
     if (nextWindow.empty()) {
-        return;
+        return false;
     }
     // The display level goes back on top (also for Win32-fallback results, which arrive here).
     ElementChain next = WithDisplayLevel(nextWindow, displayRect, virtualRect_);
@@ -1924,7 +2026,7 @@ void CaptureOverlay::ApplyElementResult() {
     const bool closeEnough = std::abs(cursorScreenPt_.x - res.point.x) <= kProbeStaleSlackPx &&
                       std::abs(cursorScreenPt_.y - res.point.y) <= kProbeStaleSlackPx;
     if (!covers && !closeEnough) {
-        return;
+        return false;  // stale answer: the pending request for the current point still applies
     }
     // Default = innermost large region containing the cursor (over the page: the content area;
     // over the tabs/toolbar or a small region only: the whole window). Small levels and
@@ -1950,12 +2052,95 @@ void CaptureOverlay::ApplyElementResult() {
         levelsUp_ = newDefault;
     }
     defaultLevelsUp_ = newDefault;
-    // An applied answer reveals the highlight: for the initial hold this is the first
-    // probe-resolved level the user sees (never the window level before it); after a
-    // window transition it is the new window's resolved level.
+    // An applied answer reveals the highlight: for the deferred initial reveal this is
+    // the first probe-resolved level the user sees (never the window level before it);
+    // after a window transition it is the new window's resolved level.
     firstProbeAnswerApplied_ = true;
     ClearHighlightHold();
     RefreshHoverFromChain();
+    if (awaitingReveal_) {
+        RevealOverlay();
+    }
+    return true;
+}
+
+void CaptureOverlay::RevealOverlay() {
+    if (revealed_ || !hwnd_) {
+        return;
+    }
+    awaitingReveal_ = false;
+    revealed_ = true;
+    DisarmRevealTimers();
+    // Force a full first frame: any frame composed while hidden (forced PRINTCLIENT in
+    // tests) must not leave stale prev-rect bookkeeping that skips the highlight paint.
+    hasPrevFrame_ = false;
+    prevSelLocal_ = {};
+    prevBorderOuter_ = {};
+    prevPillLocal_ = {};
+    prevLoupeLocal_ = {};
+    dirtyPending_ = true;
+    ::SetWindowPos(
+        hwnd_,
+        HWND_TOPMOST,
+        virtualRect_.left,
+        virtualRect_.top,
+        RectWidth(virtualRect_),
+        RectHeight(virtualRect_),
+        SWP_SHOWWINDOW);
+    ::ShowWindow(hwnd_, SW_SHOW);
+    TryActivateOverlayWindow(hwnd_);
+    ::UpdateWindow(hwnd_);
+}
+
+void CaptureOverlay::PollCursorWhileHidden() {
+    if (!awaitingReveal_ || !active_ || finishing_) {
+        DisarmRevealTimers();
+        return;
+    }
+    POINT pt{};
+    if (!::GetCursorPos(&pt)) {
+        return;
+    }
+    // Only react to a real physical move since the last poll. Comparing against the
+    // hover point instead would fight synthesized moves (tests drive the overlay with
+    // SendMessage while the hardware cursor stays put).
+    if (hasLastPolledCursor_ && pt.x == lastPolledCursor_.x && pt.y == lastPolledCursor_.y) {
+        return;
+    }
+    lastPolledCursor_ = pt;
+    hasLastPolledCursor_ = true;
+    cursorScreenPt_ = ClampScreenPoint(pt);
+    // Re-resolves the point and re-requests beyond the stale slack; a final target
+    // (desktop/taskbar) reveals immediately, a probed window stays hidden.
+    UpdateHoverAt(cursorScreenPt_);
+}
+
+void CaptureOverlay::ArmRevealTimers() {
+    if (!hwnd_) {
+        return;
+    }
+    POINT pt{};
+    if (::GetCursorPos(&pt)) {
+        lastPolledCursor_ = pt;
+        hasLastPolledCursor_ = true;
+    }
+    if (::SetTimer(hwnd_, kTimerRevealCap, kRevealCapMs, nullptr) != 0) {
+        revealTimerArmed_ = true;
+    }
+    if (::SetTimer(hwnd_, kTimerHiddenPoll, kHiddenPollMs, nullptr) != 0) {
+        pollTimerArmed_ = true;
+    }
+}
+
+void CaptureOverlay::DisarmRevealTimers() noexcept {
+    if (hwnd_ && revealTimerArmed_) {
+        ::KillTimer(hwnd_, kTimerRevealCap);
+    }
+    revealTimerArmed_ = false;
+    if (hwnd_ && pollTimerArmed_) {
+        ::KillTimer(hwnd_, kTimerHiddenPoll);
+    }
+    pollTimerArmed_ = false;
 }
 
 void CaptureOverlay::RebuildChainDisplayLevel(POINT screenPt) {

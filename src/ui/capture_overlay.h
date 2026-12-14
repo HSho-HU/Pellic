@@ -63,9 +63,13 @@ public:
     bool IsActive() const noexcept;
     HWND Handle() const noexcept;
     // Visible highlight rectangle a click would capture right now (virtual-screen pixels);
-    // empty while the first-probe-answer hold suppresses the highlight, and when the
-    // snap master toggle is off. Used by tests.
-    RECT HoverRect() const noexcept { return highlightHold_ ? RECT{} : hoverRect_; }
+    // empty while the overlay is still hidden waiting for the first probe answer, while
+    // a window-transition hold suppresses the highlight, and when the snap master
+    // toggle is off. Used by tests.
+    RECT HoverRect() const noexcept { return (awaitingReveal_ || highlightHold_) ? RECT{} : hoverRect_; }
+    // True once the deferred first reveal has shown the overlay window (tests assert the
+    // window stays hidden until the first applied probe answer).
+    bool IsRevealedForTest() const noexcept { return revealed_; }
     // True once the element-probe worker session exists (tests prove the off and
     // window-only levels never start one).
     bool ProbeRunningForTest() const noexcept { return probe_.IsRunning(); }
@@ -84,7 +88,18 @@ private:
     void CleanupResources() noexcept;
 
     void UpdateHoverAt(POINT screenPt);
-    void ApplyElementResult();
+    // Applies the pending probe result; true when an answer covering the cursor was
+    // accepted (the caller must repaint even when the rectangle is unchanged, because
+    // clearing a hold or revealing changes what is painted at the same rectangle).
+    bool ApplyElementResult();
+    // Shows the overlay window for the first time (deferred reveal): forces a full
+    // first frame so the resolved highlight is the first thing seen.
+    void RevealOverlay();
+    // While hidden, polls the real cursor: a physical move re-resolves the hover point
+    // so the reveal answer covers where the cursor actually is.
+    void PollCursorWhileHidden();
+    void ArmRevealTimers();
+    void DisarmRevealTimers() noexcept;
     void RefreshHoverFromChain();
     // When a sticky wheel-size target is active, selects the chain level at screenPt
     // whose size is closest (log scale) to the target; otherwise leaves levelsUp_ alone.
@@ -93,9 +108,9 @@ private:
     // its anchor) and, on a hit below the anchor, provisionally replaces the chain so the
     // highlight moves instantly; the next real probe answer still confirms/replaces it.
     bool TryApplySnapshot(POINT screenPt);
-    // Suppresses the painted hover highlight until the first applied probe answer for the
-    // current point (initial hold) or briefly across a window change (transition hold);
-    // wheel input and non-drag clicks are swallowed meanwhile. A timer bounds the wait.
+    // Suppresses the painted hover highlight briefly across a window change (transition
+    // hold); wheel input is swallowed meanwhile. A timer bounds the wait. The initial
+    // wait for the first probe answer needs no hold: the window itself stays hidden.
     void BeginHighlightHold(UINT durationMs);
     void ClearHighlightHold() noexcept;
     // Replaces the chain's display level with the monitor rect at screenPt (the cursor can
@@ -151,10 +166,21 @@ private:
     bool snapEnabled_ = true;   // level 1: window snapping at all
     bool snapRegions_ = true;   // level 2: element regions via the probe helper (needs level 1)
     bool snapSmallElements_ = true;  // level 3: small regions/controls below the default (needs level 2)
-    // Highlight hold: while true the overlay paints no hover highlight (the frozen dimmed
-    // screen only) so the first thing seen is never a window-level flash that a late probe
-    // answer immediately replaces. Cleared when a probe answer is applied for the current
-    // point, or when the hold timer expires (bounded wait for a slow/hung helper).
+    // Deferred reveal: with element regions on, the overlay window stays hidden (the real
+    // desktop untouched) until the first probe answer covering the current cursor point
+    // is applied, so the first visible frame already carries the resolved highlight.
+    // Targets that need no probe (desktop, taskbar, no-HWND window, regions off) reveal
+    // immediately; a reveal cap timer shows the logical rectangle for a hung helper.
+    bool revealed_ = true;
+    bool awaitingReveal_ = false;
+    bool revealTimerArmed_ = false;
+    bool pollTimerArmed_ = false;
+    POINT lastPolledCursor_{};
+    bool hasLastPolledCursor_ = false;
+    // Transition hold: while true the overlay paints no hover highlight (the frozen dimmed
+    // screen only) across a window change, so the new window never flashes at window level
+    // before its first answer. Cleared when an answer is applied for the new window, a
+    // snapshot/taskbar/desktop level resolves locally, or the hold timer expires.
     bool highlightHold_ = false;
     bool holdTimerArmed_ = false;
     bool firstProbeAnswerApplied_ = false;
