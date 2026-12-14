@@ -2346,6 +2346,9 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     clickRowToggle(1);
     ASSERT_EQ(changedCount, 1);
     ASSERT_TRUE(!lastSettings.galleryAutoShow);
+    const std::wstring galleryOffPng = (screenshotsDir / L"settings_gallery_auto_show_off.png").wstring();
+    ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, galleryOffPng));
+    ASSERT_TRUE(std::filesystem::exists(galleryOffPng));
     clickAt(trackLeft + inset + segW / 2, row2Cy);
     ASSERT_EQ(changedCount, 1);
     ASSERT_EQ(lastSettings.galleryAutoHideMs, 7000u);
