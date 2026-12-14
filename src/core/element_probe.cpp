@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <new>
@@ -37,12 +38,15 @@ constexpr uint32_t kWireRequestWantSnapshot = 1;
 // request is followed by a uint32 count and that many WirePrefetchWindow entries;
 // x/y carry the cursor point the tray ordered the batch from. The helper answers
 // with tagged prefetch frames (below) from its prefetch thread, never blocking the
-// request loop: a real request arriving mid-batch cancels the remaining windows.
+// request loop: a real request arriving mid-batch pauses the batch (the window
+// being collected is cut short and retried later, capped per window) and the
+// batch resumes once real replies settle; only a new batch or shutdown ends it.
 constexpr uint32_t kWireRequestPrefetchBatch = 2;
 // WireReplyHeader.reserved tags which frame this is (the reply pipe is a stream of
 // tagged frames because prefetch frames can land between a real request and its
 // answer): 0 = a real query answer, 1 = one prefetched window snapshot,
-// 2 = prefetch batch terminator (also sent when a batch was cancelled early).
+// 2 = prefetch batch terminator, sent once when the batch really ends (all
+// windows done or given up on, a new batch superseding it, or shutdown).
 constexpr uint32_t kWireReplyReal = 0;
 constexpr uint32_t kWireReplyPrefetch = 1;
 constexpr uint32_t kWireReplyPrefetchEnd = 2;
@@ -52,6 +56,18 @@ constexpr uint32_t kWireReplyPrefetchEnd = 2;
 // alone real requests. The tray additionally abandons waiting for a batch that makes
 // no progress for kPrefetchNoProgressTimeout (a hung app inside the helper).
 constexpr auto kPrefetchWindowBudget = std::chrono::milliseconds(450);
+// Resume only after this long with no real request served. Hover moves issue a
+// real request whenever the cursor passed the probe move threshold, which during
+// continuous movement is every ~16-20 ms; a 40 ms gap (2-3 such ticks) means the
+// cursor genuinely slowed or stopped, so resuming then does not thrash UIA
+// (cut + ElementFromHandle/FindAll restart per tick), while after movement stops
+// the added latency is negligible next to the per-window budgets.
+constexpr auto kPrefetchResumeIdleGap = std::chrono::milliseconds(40);
+// Attempts per prefetch window before giving up on it: the first try plus two
+// retries after pause cuts. A window that keeps being cut short (cursor moves
+// again right after every resume) is dropped instead of looping forever; the
+// batch then continues with the next window.
+constexpr int kMaxPrefetchAttemptsPerWindow = 3;
 constexpr auto kPrefetchNoProgressTimeout = std::chrono::milliseconds(5000);
 constexpr auto kPrefetchAbsoluteTimeout = std::chrono::milliseconds(15000);
 // Whole-query budget across all descent levels. One cross-process cache build can take
@@ -724,7 +740,8 @@ RECT SnapshotNeighbourhood(POINT pt, const RECT& anchorRect) {
 
 // `hood` bounds the walk (the 600 px neighbourhood for an anchor snapshot, the whole
 // window for prefetch), `capEntries` bounds the entry count, and `cancel` (prefetch
-// only) abandons the walk at the next deadline check when a real request preempts it.
+// only) abandons the walk at the next deadline check when a real request pauses
+// prefetch (or the batch is aborted).
 void CollectSnapshotViaUia(IUIAutomationElement* anchorEl, IUIAutomationCacheRequest* cache,
                            IUIAutomationCondition* all, const RECT& anchorRect, const RECT& hood,
                            POINT pt, std::chrono::steady_clock::time_point deadline,
@@ -1317,15 +1334,103 @@ struct PrefetchJob {
     RECT rect{};
 };
 
+// Pause/resume state for one prefetch batch, shared between the request loop
+// (which serves real requests first and calls BeginReal/EndReal) and the
+// prefetch thread (which collects windows). A real request sets stopCollect so
+// the walk in progress aborts at its next child check and that window is
+// re-queued; the batch resumes only once no real request is pending and
+// kPrefetchResumeIdleGap has passed since the last real reply was written
+// (WaitResumed). Abort is the terminal state (new batch or shutdown/EOF): it
+// wakes the waiter at once and collectors stop via the same stopCollect flag,
+// so joins stay bounded by one in-flight provider call.
+struct PrefetchControl {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool abort = false;
+    bool pauseRequested = false;
+    bool realPending = false;
+    bool hasLastReal = false;
+    std::chrono::steady_clock::time_point lastRealServed{};
+    // Lock-free mirror of (abort || pauseRequested) for the collectors' polling.
+    std::atomic<bool> stopCollect{false};
+
+    void BeginReal() {
+        std::lock_guard<std::mutex> lock(mutex);
+        realPending = true;
+        pauseRequested = true;
+        stopCollect.store(true);
+    }
+    void EndReal() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            realPending = false;
+            pauseRequested = true;
+            stopCollect.store(true);
+            hasLastReal = true;
+            lastRealServed = std::chrono::steady_clock::now();
+        }
+        cv.notify_all();
+    }
+    void Abort() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            abort = true;
+            stopCollect.store(true);
+        }
+        cv.notify_all();
+    }
+    bool Aborted() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return abort;
+    }
+    bool StopRequested() const { return stopCollect.load(); }
+
+    // Blocks until the batch may resume (idle gap elapsed, clearing the pause)
+    // or the batch is aborted. False means aborted: the caller must end.
+    bool WaitResumed() {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            if (abort) {
+                return false;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const bool idleLongEnough =
+                !pauseRequested ||
+                (hasLastReal && now - lastRealServed >= kPrefetchResumeIdleGap);
+            if (!realPending && idleLongEnough) {
+                pauseRequested = false;
+                stopCollect.store(false);
+                return true;
+            }
+            auto wake = now + std::chrono::milliseconds(10);
+            if (!realPending && pauseRequested && hasLastReal) {
+                const auto resumeAt = lastRealServed + kPrefetchResumeIdleGap;
+                if (resumeAt < wake) {
+                    wake = resumeAt;
+                }
+            }
+            if (wake > now) {
+                cv.wait_for(lock, wake - now);
+            } else {
+                cv.wait_for(lock, std::chrono::milliseconds(1));
+            }
+        }
+    }
+};
+
 // Whole-window snapshot for one prefetched window: anchor entry = the (frozen) window
 // rect, then a full-window walk (hood = the window, cursor clamped inside it for the
 // nearest-first child order) under the per-window budget and the entry cap. UIA first;
 // when it enumerates nothing below the anchor (generic OLEACC windows), MSAA from the
-// window's client object. Partial results (deadline/cancel) keep the preorder entries
-// collected so far; the tray Win32-fills an anchor-only result or drops it.
+// window's client object. Partial results (deadline) keep the preorder entries
+// collected so far; the tray Win32-fills an anchor-only result or drops it. A pause
+// cut (ctrl->StopRequested() on return) is different: PrefetchMain discards the
+// partial snapshot and retries the window whole, because the preorder walk cannot
+// be resumed mid-tree.
 ElementSnapshot CollectPrefetchWindow(const UiaSession& s, const PrefetchJob& job, POINT cursorPt,
                                       std::chrono::steady_clock::time_point deadline,
-                                      const std::atomic<bool>* cancel) {
+                                      const PrefetchControl* ctrl) {
+    const std::atomic<bool>* cancel = ctrl ? &ctrl->stopCollect : nullptr;
     ElementSnapshot snap;
     snap.entries.push_back(SnapshotEntry{job.rect, ElementKind::Window, -1});
     if (RectArea(job.rect) <= 0) {
@@ -1355,23 +1460,49 @@ ElementSnapshot CollectPrefetchWindow(const UiaSession& s, const PrefetchJob& jo
 }
 
 void PrefetchMain(std::shared_ptr<OutFrames> frames, std::vector<PrefetchJob> jobs, POINT cursorPt,
-                  const std::atomic<bool>* cancel) {
+                  std::shared_ptr<PrefetchControl> ctrl) {
     UiaSession session;
     InitUiaSession(session);
     const std::vector<ElementRect> noChain;
+    // Remaining windows in batch order; a window cut short by a real request
+    // stays at the front with its attempt count and is retried whole after the
+    // idle gap, up to kMaxPrefetchAttemptsPerWindow attempts (then given up).
+    struct QueuedJob {
+        PrefetchJob job;
+        int attempts = 0;
+    };
+    std::deque<QueuedJob> queue;
     for (const PrefetchJob& job : jobs) {
-        if (cancel && cancel->load()) {
+        queue.push_back(QueuedJob{job, 0});
+    }
+    bool writeFailed = false;
+    while (!queue.empty() && !writeFailed) {
+        if (!ctrl->WaitResumed()) {
+            break;  // aborted (new batch / shutdown): terminator still goes out below
+        }
+        const PrefetchJob job = queue.front().job;
+        ElementSnapshot snap = CollectPrefetchWindow(
+            session, job, cursorPt, std::chrono::steady_clock::now() + kPrefetchWindowBudget, ctrl.get());
+        if (ctrl->Aborted()) {
+            break;  // superseded/shutting down: drop the partial snapshot
+        }
+        if (ctrl->StopRequested()) {
+            // Cut short by a real request: discard the partial walk and retry
+            // this window from the front once real replies settle. stopCollect
+            // is still set here because only WaitResumed clears a pause.
+            queue.front().attempts += 1;
+            if (queue.front().attempts >= kMaxPrefetchAttemptsPerWindow) {
+                queue.pop_front();  // repeatedly cut short: give up on this window
+            }
+            continue;
+        }
+        if (!frames->Write(kWireReplyPrefetch, job.hwnd, noChain, snap, -1)) {
+            writeFailed = true;  // tray gone: the request loop sees EOF and exits too
             break;
         }
-        ElementSnapshot snap = CollectPrefetchWindow(
-            session, job, cursorPt, std::chrono::steady_clock::now() + kPrefetchWindowBudget, cancel);
-        if (!frames->Write(kWireReplyPrefetch, job.hwnd, noChain, snap, -1)) {
-            break;  // tray gone: the request loop sees EOF and exits too
-        }
-        if (cancel && cancel->load()) {
-            break;  // preempted mid-batch: terminator still goes out below
-        }
+        queue.pop_front();
     }
+    // Exactly one terminator, when the batch really ends for whatever reason.
     frames->Write(kWireReplyPrefetchEnd, nullptr, noChain, ElementSnapshot{}, -1);
     ReleaseUiaSession(session);
 }
@@ -1381,7 +1512,7 @@ void HelperLoop(HANDLE in, HANDLE out) {
     InitUiaSession(session);
     auto frames = std::make_shared<OutFrames>();
     frames->out = out;
-    std::atomic<bool> cancelPrefetch{false};
+    std::shared_ptr<PrefetchControl> prefetchCtrl;
     std::thread prefetchThread;
     bool pointPathUseless = false;
     AnchorCacheKey lastSent;
@@ -1399,13 +1530,17 @@ void HelperLoop(HANDLE in, HANDLE out) {
             if (count > 0 && !ReadExact(in, wire.data(), static_cast<DWORD>(count * sizeof(WirePrefetchWindow)))) {
                 break;
             }
-            // A new batch supersedes any still-running one: cancel and join it (the
-            // join is bounded by the walkers' deadline/cancel checks) before spawning.
-            cancelPrefetch.store(true);
+            // A new batch supersedes any still-running one: abort and join it (the
+            // join is bounded: Abort wakes its idle wait at once and collectors
+            // stop at their next child check, one in-flight provider call aside)
+            // before spawning the new batch with a fresh control.
+            if (prefetchCtrl) {
+                prefetchCtrl->Abort();
+            }
             if (prefetchThread.joinable()) {
                 prefetchThread.join();
             }
-            cancelPrefetch.store(false);
+            prefetchCtrl = std::make_shared<PrefetchControl>();
             std::vector<PrefetchJob> jobs;
             jobs.reserve(wire.size());
             for (const WirePrefetchWindow& w : wire) {
@@ -1413,16 +1548,21 @@ void HelperLoop(HANDLE in, HANDLE out) {
             }
             try {
                 prefetchThread = std::thread(PrefetchMain, frames, std::move(jobs),
-                                             POINT{req.x, req.y}, &cancelPrefetch);
+                                             POINT{req.x, req.y}, prefetchCtrl);
             } catch (...) {
                 break;
             }
             continue;  // frames arrive asynchronously; the loop keeps serving real requests
         }
-        // A real request preempts any running prefetch batch immediately: the walk
-        // stops at its next deadline/cancel check and the remaining windows are
-        // abandoned (the prefetch thread still sends its terminator frame).
-        cancelPrefetch.store(true);
+        // A real request pauses any running prefetch batch immediately (real
+        // requests are always served first): the walk in progress stops at its
+        // next child check, that window is re-queued, and the batch resumes
+        // after the idle gap once this reply is written and no further real
+        // request is pending. Only a new batch or shutdown aborts it for good.
+        std::shared_ptr<PrefetchControl> pauseCtrl = prefetchCtrl;
+        if (pauseCtrl) {
+            pauseCtrl->BeginReal();
+        }
         UiaQueryResult query;
         if (session.Usable()) {
             query = QueryUiaChain(session.uia.p, session.cache.p, session.all.p,
@@ -1451,9 +1591,18 @@ void HelperLoop(HANDLE in, HANDLE out) {
                            elements, query.snapshot, anchorIndex)) {
             break;
         }
+        // Reply written: the idle gap for resuming prefetch runs from here.
+        if (pauseCtrl) {
+            pauseCtrl->EndReal();
+        }
     }
 
-    cancelPrefetch.store(true);
+    // Shutdown (pipe EOF / write failure): abort promptly; Abort wakes any
+    // idle-gap wait and collectors stop at their next check, so the join is
+    // bounded the same way as for a superseding batch.
+    if (prefetchCtrl) {
+        prefetchCtrl->Abort();
+    }
     if (prefetchThread.joinable()) {
         prefetchThread.join();
     }
@@ -2063,13 +2212,16 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
     };
 
     // One prefetch batch: writes the work list, then streams tagged frames as the
-    // helper's prefetch thread finishes each window. A pending real request
-    // preempts immediately (the request bytes go out now; the helper's request loop
-    // cancels the batch thread, and the trailing prefetch/terminator frames are
-    // demultiplexed by performReal). A batch that makes no progress for
-    // kPrefetchNoProgressTimeout is abandoned without closing the helper: late
-    // frames are still demultiplexed by the next real read, and a window that never
-    // answers simply keeps the normal probe path.
+    // helper's prefetch thread finishes each window. A pending real request is
+    // served first (the request bytes go out now; the helper pauses its batch
+    // thread for this reply and resumes it after an idle gap, so this function
+    // returning here does not end the batch: the prefetch/terminator frames that
+    // follow are demultiplexed by performReal and by the idle drain below via
+    // framesOutstanding, and a long pause during continuous movement simply
+    // keeps that drain waiting until the capture ends). A batch that makes no
+    // progress for kPrefetchNoProgressTimeout is abandoned without closing the
+    // helper: late frames are still demultiplexed by the next real read, and a
+    // window that never answers simply keeps the normal probe path.
     const auto performPrefetch = [&](ElementProbe::State::PendingPrefetch batch) {
         ensureHelper();
         if (!session.process || st->stop.load()) {

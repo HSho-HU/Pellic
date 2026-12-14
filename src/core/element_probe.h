@@ -63,11 +63,14 @@ public:
     // (ordered nearest-first from cursorPt, the excludeHwnd window skipped) in the
     // background and stream each finished snapshot back as an isPrefetch result,
     // followed by one isPrefetchEnd result. One batch at a time: a duplicate request
-    // while one is pending or running is dropped. A real Request preempts the batch
-    // (the helper abandons the rest); windows the helper cannot finish inside its
-    // per-window budget are skipped and keep the normal probe path. Nothing runs
-    // unless the helper session is already running (the overlay only calls this after
-    // the first real answer, with snap_regions on).
+    // while one is pending or running is dropped. A real Request is always served
+    // first but only pauses the batch: the window being collected is cut short and
+    // retried after a short idle gap with no real request, and the batch ends only
+    // when every window is done or given up on (a window cut short repeatedly is
+    // dropped after a capped number of attempts and keeps the normal probe path),
+    // when a new batch supersedes it, or at shutdown. Nothing runs unless the
+    // helper session is already running (the overlay only calls this after the
+    // first real answer, with snap_regions on).
     void RequestPrefetch(const std::vector<WindowSnapRect>& windows, POINT cursorPt,
                          HWND excludeHwnd);
     bool TakeResult(ElementProbeResult& out);
