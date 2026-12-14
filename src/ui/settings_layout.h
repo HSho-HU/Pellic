@@ -19,6 +19,9 @@ constexpr int kCardPadXDip = 16;
 constexpr int kCardRadiusDip = 10;
 constexpr int kHotkeyRowDip = 34;
 constexpr int kHotkeyCardPadDip = 6;
+// Guide colour swatches: round, right-aligned in one row of the snapping card.
+constexpr int kGuideSwatchSizeDip = 22;
+constexpr int kGuideSwatchGapDip = 10;
 constexpr int kSettingRowCount = 9;
 constexpr int kWheelStepDip = 60;
 constexpr int kWindowMarginDip = 12;
@@ -69,6 +72,34 @@ constexpr int SettingRowTopDip(int row) noexcept {
     const Card card = CardForSettingRow(row);
     const int firstRow = (card == Card::General) ? 0 : (card == Card::Saving) ? 4 : 5;
     return CardTopDip(card) + (row - firstRow) * kRowHeightDip;
+}
+
+struct SwatchRect {
+    int left;
+    int top;
+    int right;
+    int bottom;
+};
+
+// Swatch `index` of `count` in a right-aligned row that is vertically centred in the row band
+// [rowTop, rowTop + rowHeight). All arguments must share one unit (the caller scales the DIP
+// metrics to pixels first); the last swatch ends exactly at `right`, and `index` is clamped.
+inline SwatchRect SwatchRectIn(
+    int rowTop,
+    int rowHeight,
+    int right,
+    int index,
+    int count,
+    int size,
+    int gap) noexcept {
+    if (count <= 0 || size <= 0) {
+        return SwatchRect{right, rowTop, right, rowTop};
+    }
+    const int total = count * size + (count - 1) * (std::max)(0, gap);
+    const int clampedIndex = (std::clamp)(index, 0, count - 1);
+    const int left = right - total + clampedIndex * (size + (std::max)(0, gap));
+    const int top = rowTop + (rowHeight - size) / 2;
+    return SwatchRect{left, top, left + size, top + size};
 }
 
 constexpr int HotkeyRowTopDip(int index) noexcept {

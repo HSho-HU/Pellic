@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "core/gdiplus_scope.h"
+#include "core/guide_color.h"
 #include "core/hotkeys.h"
 #include "core/image_buffer.h"
 #include "ui/settings_layout.h"
@@ -89,7 +90,13 @@ enum class HitControl {
     SnapEnabledToggle,
     SnapRegionsToggle,
     SmallElementsToggle,
-    GuideColorToggle,
+    GuideSwatch0,
+    GuideSwatch1,
+    GuideSwatch2,
+    GuideSwatch3,
+    GuideSwatch4,
+    GuideSwatch5,
+    GuideSwatch6,
     HotkeyField0,
     HotkeyField1,
     HotkeyField2,
@@ -136,6 +143,20 @@ int SegmentIndexFromControl(HitControl ctrl) noexcept {
 
 HitControl ControlFromSegmentIndex(int idx) noexcept {
     return static_cast<HitControl>(static_cast<int>(HitControl::AutoHideSeg0) + idx);
+}
+
+static_assert(kGuideColorModeCount == 7, "one guide swatch hit control per preset");
+
+bool IsGuideSwatchControl(HitControl ctrl) noexcept {
+    return ctrl >= HitControl::GuideSwatch0 && ctrl <= HitControl::GuideSwatch6;
+}
+
+int GuideSwatchIndexFromControl(HitControl ctrl) noexcept {
+    return static_cast<int>(ctrl) - static_cast<int>(HitControl::GuideSwatch0);
+}
+
+HitControl ControlFromGuideSwatchIndex(int idx) noexcept {
+    return static_cast<HitControl>(static_cast<int>(HitControl::GuideSwatch0) + idx);
 }
 
 void ComputeWindowSizeForClient(int clientW, int clientH, UINT dpi, int& outWinW, int& outWinH) noexcept {
@@ -218,6 +239,8 @@ struct SettingsWindow::Impl {
     SettingsCallbacks callbacks;
     AppSettings settings;
     bool isCurrentlyElevated = false;
+    // Windows accent resolved once when the window opens, for the `system` swatch fill.
+    GuideColors systemGuideColors = DefaultGuideColors();
 
     float dpiScale = 1.0f;
     int clientW = 0;
@@ -467,6 +490,19 @@ struct SettingsWindow::Impl {
         return RECT{left, top, left + segW, top + segH};
     }
 
+    RECT GetGuideSwatchRect(int index) const noexcept {
+        const RECT row = GetRowRect(8);
+        const settings_layout::SwatchRect rc = settings_layout::SwatchRectIn(
+            row.top,
+            row.bottom - row.top,
+            row.right - Scale(kCardPadXDip),
+            index,
+            kGuideColorModeCount,
+            Scale(kGuideSwatchSizeDip),
+            Scale(kGuideSwatchGapDip));
+        return RECT{rc.left, rc.top, rc.right, rc.bottom};
+    }
+
     RECT GetHotkeyCardRect() const noexcept {
         return GetCardRect(settings_layout::Card::Hotkey);
     }
@@ -564,9 +600,11 @@ struct SettingsWindow::Impl {
             }
         }
 
-        const RECT guideColorToggle = GetToggleRectForRow(8);
-        if (::PtInRect(&guideColorToggle, pt)) {
-            return HitControl::GuideColorToggle;
+        for (int i = 0; i < kGuideColorModeCount; ++i) {
+            const RECT swatch = GetGuideSwatchRect(i);
+            if (::PtInRect(&swatch, pt)) {
+                return ControlFromGuideSwatchIndex(i);
+            }
         }
 
         return HitControl::None;
@@ -793,10 +831,16 @@ struct SettingsWindow::Impl {
             return;
         }
 
-        if (ctrl == HitControl::GuideColorToggle) {
-            settings.guideColor = settings.guideColor == GuideColorMode::System
-                ? GuideColorMode::Default
-                : GuideColorMode::System;
+        if (IsGuideSwatchControl(ctrl)) {
+            const int idx = GuideSwatchIndexFromControl(ctrl);
+            if (idx < 0 || idx >= kGuideColorModeCount) {
+                return;
+            }
+            const GuideColorMode mode = kGuideColorModes[static_cast<size_t>(idx)];
+            if (settings.guideColor == mode) {
+                return;
+            }
+            settings.guideColor = mode;
             Invalidate();
             NotifySettingsChanged();
         }
@@ -1033,7 +1077,7 @@ struct SettingsWindow::Impl {
                     hoveredControl == HitControl::SnapEnabledToggle ||
                     hoveredControl == HitControl::SnapRegionsToggle ||
                     hoveredControl == HitControl::SmallElementsToggle ||
-                    hoveredControl == HitControl::GuideColorToggle;
+                    IsGuideSwatchControl(hoveredControl);
                 DrawCardFrame(g, settings_layout::Card::General, hoverGeneral);
                 DrawCardFrame(g, settings_layout::Card::Saving,
                               hoveredControl == HitControl::LosslessToggle);
@@ -1280,21 +1324,45 @@ struct SettingsWindow::Impl {
                     disabled);
             }
 
-            // Row 9: Guide line colour (on = Windows accent colour)
+            // Row 9: Guide line colour swatches (right-aligned; `system` shows the live accent)
             {
-                const RECT toggleRc = GetToggleRectForRow(8);
-                const bool hoverToggle = (hoveredControl == HitControl::GuideColorToggle);
-                const bool pressToggle = (pressedControl == HitControl::GuideColorToggle) && hoverToggle;
-
-                DrawRowLabel(g, memDC.get(), 8, L"ガイド線にシステムの色を使う", static_cast<float>(toggleRc.left));
-
-                DrawToggleSwitch(
+                DrawRowLabel(
                     g,
-                    theme::ToGdiplusRectF(toggleRc),
-                    settings.guideColor == GuideColorMode::System,
-                    hoverToggle,
-                    pressToggle,
-                    dpiScale);
+                    memDC.get(),
+                    8,
+                    L"ガイド線の色",
+                    static_cast<float>(GetGuideSwatchRect(0).left));
+
+                for (int i = 0; i < kGuideColorModeCount; ++i) {
+                    const GuideColorMode mode = kGuideColorModes[static_cast<size_t>(i)];
+                    const Gdiplus::RectF rf = theme::ToGdiplusRectF(GetGuideSwatchRect(i));
+                    const HitControl swatchCtrl = ControlFromGuideSwatchIndex(i);
+                    const bool selected = (settings.guideColor == mode);
+                    const bool hovered = (hoveredControl == swatchCtrl);
+                    const bool pressed = (pressedControl == swatchCtrl) && hovered;
+
+                    if (hovered || pressed) {
+                        const float grow = ScaleF(4);
+                        Gdiplus::SolidBrush haloBrush(theme::ToGdiplusColor(
+                            theme::kBgSurfaceActive, pressed ? 235 : 170));
+                        g.FillEllipse(
+                            &haloBrush, rf.X - grow, rf.Y - grow, rf.Width + grow * 2.0f, rf.Height + grow * 2.0f);
+                    }
+
+                    const COLORREF fill = (mode == GuideColorMode::System)
+                        ? systemGuideColors.accent
+                        : GuideColorPresetAccent(mode);
+                    Gdiplus::SolidBrush fillBrush(theme::ToGdiplusColor(fill));
+                    g.FillEllipse(&fillBrush, rf);
+
+                    if (selected) {
+                        const float gap = ScaleF(3);
+                        Gdiplus::Pen ringPen(
+                            theme::ToGdiplusColor(theme::kTextPrimary, hovered ? 255 : 220), 1.5f * dpiScale);
+                        g.DrawEllipse(
+                            &ringPen, rf.X - gap, rf.Y - gap, rf.Width + gap * 2.0f, rf.Height + gap * 2.0f);
+                    }
+                }
             }
 
             DrawHotkeyCard(g, memDC.get());
@@ -1645,6 +1713,7 @@ bool SettingsWindow::Open(
         impl_->settings = currentSettings;
         impl_->isCurrentlyElevated = isCurrentlyElevated;
         impl_->callbacks = callbacks;
+        impl_->systemGuideColors = ResolveGuideColors(GuideColorMode::System);
         impl_->hoveredControl = HitControl::None;
         impl_->pressedControl = HitControl::None;
         impl_->scrollPx = 0;
@@ -1670,6 +1739,7 @@ bool SettingsWindow::Open(
     state->hInst = hInst;
     state->settings = currentSettings;
     state->isCurrentlyElevated = isCurrentlyElevated;
+    state->systemGuideColors = ResolveGuideColors(GuideColorMode::System);
     state->callbacks = callbacks;
     state->gdipScope.emplace();
     if (!state->gdipScope->IsActive()) {
