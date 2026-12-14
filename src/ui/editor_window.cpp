@@ -69,8 +69,9 @@ enum class ToolbarItemId {
     ToolCrop,
     ToolRectangle,
     ToolEllipse,
-    ToolMosaic,
-    ToggleFill,
+    StyleFill,
+    StyleOutline,
+    StyleMosaic,
     Swatch0,
     Swatch1,
     Swatch2,
@@ -85,6 +86,13 @@ enum class ToolbarItemId {
     SaveCopy,
     SaveOverwrite,
     Count
+};
+
+// How the Rectangle / Ellipse tools draw: a filled shape, an outline, or a mosaic of the area.
+enum class ShapeStyle {
+    Fill = 0,
+    Outline,
+    Mosaic
 };
 
 enum class DragMode {
@@ -223,7 +231,7 @@ struct EditorWindow::Impl {
 
     // Tool & style state
     EditorTool currentTool = EditorTool::View;
-    bool filled = true;
+    ShapeStyle shapeStyle = ShapeStyle::Fill;
     int selectedSwatch = 0;
     int strokeSizeIndex = 1;  // M (4px)
     int mosaicSizeIndex = 1;  // M (14px)
@@ -287,8 +295,16 @@ struct EditorWindow::Impl {
         return kMosaicBlockSizes[static_cast<size_t>(std::clamp(mosaicSizeIndex, 0, 2))];
     }
 
+    bool IsShapeTool() const noexcept {
+        return currentTool == EditorTool::Rectangle || currentTool == EditorTool::Ellipse;
+    }
+
+    bool MosaicMode() const noexcept {
+        return IsShapeTool() && shapeStyle == ShapeStyle::Mosaic;
+    }
+
     int CurrentSizeIndex() const noexcept {
-        return (currentTool == EditorTool::Mosaic) ? mosaicSizeIndex : strokeSizeIndex;
+        return MosaicMode() ? mosaicSizeIndex : strokeSizeIndex;
     }
 
     COLORREF CurrentColor() const noexcept {
@@ -542,22 +558,25 @@ struct EditorWindow::Impl {
         placeItem(ToolbarItemId::ToolRectangle, x, toolW, toolH);
         x += toolW + toolGap;
         placeItem(ToolbarItemId::ToolEllipse, x, toolW, toolH);
-        x += toolW + toolGap;
-        placeItem(ToolbarItemId::ToolMosaic, x, toolW, toolH);
         x += toolW + divGap;
 
         dividerX[0] = x;
         x += 1 + divGap;
 
-        const bool isShapeTool = (currentTool == EditorTool::Rectangle || currentTool == EditorTool::Ellipse);
-        const bool isMosaicTool = (currentTool == EditorTool::Mosaic);
+        const bool isShapeTool = IsShapeTool();
 
         if (isShapeTool) {
-            const int fillW = Scaled(46);
-            const int fillH = Scaled(30);
-            placeItem(ToolbarItemId::ToggleFill, x, fillW, fillH);
-            x += fillW + Scaled(6);
+            const int styleW = Scaled(28);
+            const int styleH = Scaled(28);
+            placeItem(ToolbarItemId::StyleFill, x, styleW, styleH);
+            x += styleW;
+            placeItem(ToolbarItemId::StyleOutline, x, styleW, styleH);
+            x += styleW;
+            placeItem(ToolbarItemId::StyleMosaic, x, styleW, styleH);
+            x += styleW + Scaled(6);
+        }
 
+        if (isShapeTool && !MosaicMode()) {
             const int swW = Scaled(20);
             const int swH = Scaled(22);
             const int swGap = Scaled(2);
@@ -569,7 +588,7 @@ struct EditorWindow::Impl {
             x += Scaled(6);
         }
 
-        if (isShapeTool || isMosaicTool) {
+        if (isShapeTool) {
             const int segW = Scaled(24);
             const int segH = Scaled(28);
             placeItem(ToolbarItemId::SizeS, x, segW, segH);
@@ -580,7 +599,7 @@ struct EditorWindow::Impl {
             x += segW + divGap;
         }
 
-        if (isShapeTool || isMosaicTool) {
+        if (isShapeTool) {
             dividerX[1] = x;
             x += 1 + divGap;
         } else {
@@ -692,10 +711,12 @@ struct EditorWindow::Impl {
             return L"四角 (R)";
         case ToolbarItemId::ToolEllipse:
             return L"丸 (E)";
-        case ToolbarItemId::ToolMosaic:
+        case ToolbarItemId::StyleFill:
+            return L"塗り";
+        case ToolbarItemId::StyleOutline:
+            return L"枠";
+        case ToolbarItemId::StyleMosaic:
             return L"モザイク (M)";
-        case ToolbarItemId::ToggleFill:
-            return filled ? L"塗りつぶし / 枠線 切替 (現在: 塗り)" : L"塗りつぶし / 枠線 切替 (現在: 枠)";
         case ToolbarItemId::Swatch0:
         case ToolbarItemId::Swatch1:
         case ToolbarItemId::Swatch2:
@@ -704,11 +725,11 @@ struct EditorWindow::Impl {
         case ToolbarItemId::Swatch5:
             return kSwatchTooltips[static_cast<size_t>(id) - static_cast<size_t>(ToolbarItemId::Swatch0)];
         case ToolbarItemId::SizeS:
-            return (currentTool == EditorTool::Mosaic) ? L"モザイク粒度: 小 (8px)" : L"線の太さ: 細 (2px)";
+            return MosaicMode() ? L"モザイク粒度: 小 (8px)" : L"線の太さ: 細 (2px)";
         case ToolbarItemId::SizeM:
-            return (currentTool == EditorTool::Mosaic) ? L"モザイク粒度: 中 (14px)" : L"線の太さ: 中 (4px)";
+            return MosaicMode() ? L"モザイク粒度: 中 (14px)" : L"線の太さ: 中 (4px)";
         case ToolbarItemId::SizeL:
-            return (currentTool == EditorTool::Mosaic) ? L"モザイク粒度: 大 (22px)" : L"線の太さ: 太 (8px)";
+            return MosaicMode() ? L"モザイク粒度: 大 (22px)" : L"線の太さ: 太 (8px)";
         case ToolbarItemId::Undo:
             return L"元に戻す (Ctrl+Z)";
         case ToolbarItemId::Redo:
@@ -737,6 +758,17 @@ struct EditorWindow::Impl {
             ::SendMessageW(tooltipHwnd, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
             ::SendMessageW(tooltipHwnd, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
         }
+    }
+
+    // Fill / outline / mosaic for the Rectangle and Ellipse tools; the layout changes (no
+    // color swatches for a mosaic), so the toolbar is laid out again.
+    void SetShapeStyle(ShapeStyle style) {
+        if (shapeStyle == style) {
+            return;
+        }
+        shapeStyle = style;
+        UpdateToolbarLayout();
+        Invalidate();
     }
 
     void SetTool(EditorTool tool) {
@@ -1019,13 +1051,14 @@ struct EditorWindow::Impl {
         case ToolbarItemId::ToolEllipse:
             SetTool(EditorTool::Ellipse);
             break;
-        case ToolbarItemId::ToolMosaic:
-            SetTool(EditorTool::Mosaic);
+        case ToolbarItemId::StyleFill:
+            SetShapeStyle(ShapeStyle::Fill);
             break;
-        case ToolbarItemId::ToggleFill:
-            filled = !filled;
-            SyncTooltips();
-            Invalidate();
+        case ToolbarItemId::StyleOutline:
+            SetShapeStyle(ShapeStyle::Outline);
+            break;
+        case ToolbarItemId::StyleMosaic:
+            SetShapeStyle(ShapeStyle::Mosaic);
             break;
         case ToolbarItemId::Swatch0:
         case ToolbarItemId::Swatch1:
@@ -1040,7 +1073,7 @@ struct EditorWindow::Impl {
         case ToolbarItemId::SizeM:
         case ToolbarItemId::SizeL: {
             const int idx = static_cast<int>(id) - static_cast<int>(ToolbarItemId::SizeS);
-            if (currentTool == EditorTool::Mosaic) {
+            if (MosaicMode()) {
                 mosaicSizeIndex = idx;
             } else {
                 strokeSizeIndex = idx;
@@ -1259,7 +1292,7 @@ struct EditorWindow::Impl {
             g.DrawEllipse(&pen, cx - d * 0.5f, cy - d * 0.5f, d, d);
             break;
         }
-        case ToolbarItemId::ToolMosaic: {
+        case ToolbarItemId::StyleMosaic: {
             const float cell = 3.8f * s;
             const float gap = 1.0f * s;
             const float total = cell * 3.0f + gap * 2.0f;
@@ -1330,12 +1363,11 @@ struct EditorWindow::Impl {
         sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
         // Tool buttons
-        constexpr std::array<std::pair<ToolbarItemId, EditorTool>, 5> toolMap = {{
+        constexpr std::array<std::pair<ToolbarItemId, EditorTool>, 4> toolMap = {{
             {ToolbarItemId::ToolView, EditorTool::View},
             {ToolbarItemId::ToolCrop, EditorTool::Crop},
             {ToolbarItemId::ToolRectangle, EditorTool::Rectangle},
             {ToolbarItemId::ToolEllipse, EditorTool::Ellipse},
-            {ToolbarItemId::ToolMosaic, EditorTool::Mosaic},
         }};
         for (const auto& [id, tool] : toolMap) {
             const size_t idx = static_cast<size_t>(id);
@@ -1369,54 +1401,66 @@ struct EditorWindow::Impl {
             DrawToolbarIcon(g, id, rf, fg);
         }
 
-        // Fill / Outline toggle
-        {
-            const size_t idx = static_cast<size_t>(ToolbarItemId::ToggleFill);
-            const auto& item = toolbarItems[idx];
-            if (item.visible) {
-                const Gdiplus::RectF rf = theme::ToGdiplusRectF(item.rect);
+        // Fill / Outline / Mosaic segmented control (Rectangle / Ellipse tools)
+        if (toolbarItems[static_cast<size_t>(ToolbarItemId::StyleFill)].visible) {
+            const RECT& fRc = toolbarItems[static_cast<size_t>(ToolbarItemId::StyleFill)].rect;
+            const RECT& mRc = toolbarItems[static_cast<size_t>(ToolbarItemId::StyleMosaic)].rect;
+            const Gdiplus::RectF groupRf(
+                static_cast<float>(fRc.left),
+                static_cast<float>(fRc.top),
+                static_cast<float>(mRc.right - fRc.left),
+                static_cast<float>(fRc.bottom - fRc.top));
+            Gdiplus::GraphicsPath groupPath;
+            theme::AddRoundedRect(groupPath, groupRf, radiusSm);
+            Gdiplus::SolidBrush groupBg(theme::ToGdiplusColor(theme::kBgWindow));
+            g.FillPath(&groupBg, &groupPath);
+            Gdiplus::Pen groupBorder(theme::ToGdiplusColor(theme::kBorderSubtle), 1.0f);
+            g.DrawPath(&groupBorder, &groupPath);
+
+            const COLORREF previewRgb = (CurrentColor() == theme::kSwatchBlack) ? theme::kTextPrimary : CurrentColor();
+            constexpr std::array<std::pair<ToolbarItemId, ShapeStyle>, 3> styleMap = {{
+                {ToolbarItemId::StyleFill, ShapeStyle::Fill},
+                {ToolbarItemId::StyleOutline, ShapeStyle::Outline},
+                {ToolbarItemId::StyleMosaic, ShapeStyle::Mosaic},
+            }};
+            for (const auto& [id, style] : styleMap) {
+                const size_t idx = static_cast<size_t>(id);
+                const Gdiplus::RectF segRf = theme::ToGdiplusRectF(toolbarItems[idx].rect);
+                const bool active = (shapeStyle == style);
                 const bool hovered = (hoverToolbarItem == static_cast<int>(idx));
-                const bool pressed = (pressedToolbarItem == static_cast<int>(idx));
-
-                Gdiplus::GraphicsPath path;
-                theme::AddRoundedRect(path, rf, radiusSm);
-                Gdiplus::SolidBrush fill(theme::ToGdiplusColor(
-                    pressed ? theme::kBgSurfaceActive : (hovered ? theme::kBgSurfaceHover : theme::kBgWindow)));
-                g.FillPath(&fill, &path);
-                Gdiplus::Pen btnBorder(theme::ToGdiplusColor(theme::kBorderSubtle), 1.0f);
-                g.DrawPath(&btnBorder, &path);
-
-                // Mini indicator icon
-                const float iconSize = 10.0f * dpiScale;
-                const float ix = rf.X + 7.5f * dpiScale;
-                const float iy = rf.Y + (rf.Height - iconSize) * 0.5f;
-                const COLORREF previewRgb = (CurrentColor() == theme::kSwatchBlack) ? theme::kTextPrimary : CurrentColor();
-                const Gdiplus::Color previewCol = theme::ToGdiplusColor(previewRgb);
-                if (currentTool == EditorTool::Ellipse) {
-                    if (filled) {
-                        Gdiplus::SolidBrush b(previewCol);
+                if (active || hovered) {
+                    Gdiplus::GraphicsPath segPath;
+                    theme::AddRoundedRect(segPath, segRf.X + 1.5f, segRf.Y + 1.5f, segRf.Width - 3.0f, segRf.Height - 3.0f, radiusSm - 1.5f);
+                    Gdiplus::SolidBrush segBrush(theme::ToGdiplusColor(active ? theme::kBgSurfaceActive : theme::kBgSurfaceHover));
+                    g.FillPath(&segBrush, &segPath);
+                }
+                const Gdiplus::Color fg = active
+                    ? theme::ToGdiplusColor(previewRgb)
+                    : theme::ToGdiplusColor(hovered ? theme::kTextPrimary : theme::kTextSecondary);
+                if (style == ShapeStyle::Mosaic) {
+                    const Gdiplus::Color mosaicFg = active ? theme::ToGdiplusColor(theme::kTextPrimary) : fg;
+                    DrawToolbarIcon(g, id, segRf, mosaicFg);
+                    continue;
+                }
+                const float iconSize = 11.0f * dpiScale;
+                const float ix = segRf.X + (segRf.Width - iconSize) * 0.5f;
+                const float iy = segRf.Y + (segRf.Height - iconSize) * 0.5f;
+                const bool ellipseIcon = (currentTool == EditorTool::Ellipse);
+                if (style == ShapeStyle::Fill) {
+                    Gdiplus::SolidBrush b(fg);
+                    if (ellipseIcon) {
                         g.FillEllipse(&b, ix, iy, iconSize, iconSize);
                     } else {
-                        Gdiplus::Pen p(previewCol, 1.6f * dpiScale);
-                        g.DrawEllipse(&p, ix, iy, iconSize, iconSize);
+                        g.FillRectangle(&b, ix, iy, iconSize, iconSize);
                     }
                 } else {
-                    if (filled) {
-                        Gdiplus::SolidBrush b(previewCol);
-                        g.FillRectangle(&b, ix, iy, iconSize, iconSize);
+                    Gdiplus::Pen pIcon(fg, 1.6f * dpiScale);
+                    if (ellipseIcon) {
+                        g.DrawEllipse(&pIcon, ix, iy, iconSize, iconSize);
                     } else {
-                        Gdiplus::Pen p(previewCol, 1.6f * dpiScale);
-                        g.DrawRectangle(&p, ix, iy, iconSize, iconSize);
+                        g.DrawRectangle(&pIcon, ix, iy, iconSize, iconSize);
                     }
                 }
-
-                const Gdiplus::RectF textRect(
-                    ix + iconSize + 2.0f * dpiScale,
-                    rf.Y,
-                    rf.GetRight() - (ix + iconSize + 4.0f * dpiScale),
-                    rf.Height);
-                Gdiplus::SolidBrush textBrush(theme::ToGdiplusColor(theme::kTextPrimary));
-                g.DrawString(filled ? L"塗り" : L"枠", -1, &fontSmall, textRect, &sfCenter, &textBrush);
             }
         }
 
@@ -1835,7 +1879,7 @@ struct EditorWindow::Impl {
                         liveAnn.bounds = dragPreviewRect;
                         liveAnn.color = CurrentColor();
                         liveAnn.strokeWidth = CurrentStrokeWidth();
-                        liveAnn.filled = filled;
+                        liveAnn.filled = (shapeStyle == ShapeStyle::Fill);
                         DrawShapeWithGraphics(
                             g,
                             liveAnn,
@@ -1846,7 +1890,8 @@ struct EditorWindow::Impl {
                         if (!patch.Empty()) {
                             patch.ApplyMosaic(
                                 RECT{0, 0, patch.Width(), patch.Height()},
-                                CurrentMosaicBlockSize());
+                                CurrentMosaicBlockSize(),
+                                currentTool == EditorTool::Ellipse);
                             Gdiplus::Bitmap patchBmp(
                                 patch.Width(),
                                 patch.Height(),
@@ -2022,14 +2067,14 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             impl->Invalidate();
             return 0;
         }
-        if (impl->dragMode == DragMode::DrawShape) {
+        if (impl->dragMode == DragMode::DrawShape || impl->dragMode == DragMode::DrawMosaic) {
             const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
             impl->dragPreviewRect = impl->ComputeDragRect(pt, shift);
             impl->hasDragPreviewRect = true;
             impl->Invalidate();
             return 0;
         }
-        if (impl->dragMode == DragMode::DrawMosaic || impl->dragMode == DragMode::CropCreate) {
+        if (impl->dragMode == DragMode::CropCreate) {
             impl->dragPreviewRect = impl->ComputeDragRect(pt, false);
             impl->hasDragPreviewRect = true;
             impl->Invalidate();
@@ -2148,9 +2193,9 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         if (impl->currentTool == EditorTool::Crop) {
             impl->dragMode = DragMode::CropCreate;
-        } else if (impl->currentTool == EditorTool::Mosaic) {
+        } else if (impl->MosaicMode()) {
             impl->dragMode = DragMode::DrawMosaic;
-        } else if (impl->currentTool == EditorTool::Rectangle || impl->currentTool == EditorTool::Ellipse) {
+        } else if (impl->IsShapeTool()) {
             impl->dragMode = DragMode::DrawShape;
         } else {
             return 0;
@@ -2214,7 +2259,7 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 ann.bounds = finalRect;
                 ann.color = impl->CurrentColor();
                 ann.strokeWidth = impl->CurrentStrokeWidth();
-                ann.filled = impl->filled;
+                ann.filled = (impl->shapeStyle == ShapeStyle::Fill);
                 impl->PushUndoAnnotationStep();
                 impl->annotations.push_back(ann);
                 impl->dirty = true;
@@ -2227,12 +2272,14 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         if (finishedMode == DragMode::DrawMosaic) {
-            const RECT finalRect = impl->ComputeDragRect(pt, false);
+            const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const RECT finalRect = impl->ComputeDragRect(pt, shift);
             if ((finalRect.right - finalRect.left) >= 2 && (finalRect.bottom - finalRect.top) >= 2) {
                 EditorAnnotation ann;
                 ann.kind = EditorTool::Mosaic;
                 ann.bounds = finalRect;
                 ann.mosaicBlockSize = impl->CurrentMosaicBlockSize();
+                ann.ellipse = (impl->currentTool == EditorTool::Ellipse);
                 impl->PushUndoAnnotationStep();
                 impl->annotations.push_back(ann);
                 impl->dirty = true;
@@ -2400,7 +2447,12 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 impl->SetTool(EditorTool::Ellipse);
                 return 0;
             case 'M':
-                impl->SetTool(EditorTool::Mosaic);
+                // Mosaic is a style of the Rectangle / Ellipse tools now: keep the shape
+                // tool in use (Rectangle from any other tool) and switch it to mosaic.
+                if (!impl->IsShapeTool()) {
+                    impl->SetTool(EditorTool::Rectangle);
+                }
+                impl->SetShapeStyle(ShapeStyle::Mosaic);
                 return 0;
             case '0':
             case VK_NUMPAD0:
@@ -2665,7 +2717,7 @@ ImageBuffer EditorWindow::RenderComposited(
         }
         if (annotations[i].kind == EditorTool::Mosaic) {
             const RECT norm = NormalizeRect(annotations[i].bounds);
-            result.ApplyMosaic(norm, (std::max)(2, annotations[i].mosaicBlockSize));
+            result.ApplyMosaic(norm, (std::max)(2, annotations[i].mosaicBlockSize), annotations[i].ellipse);
             ++i;
             continue;
         }

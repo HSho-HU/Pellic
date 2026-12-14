@@ -79,16 +79,16 @@ When Pellic is idle in the system tray:
 - Opens on double-click of a gallery item (or context menu "Edit").
 - Modern dark window (`960 x 680` DIPs default, resizable, centered on monitor).
 - Minimal top toolbar (icon + tooltip, clean active states):
-  - Tools: **Crop**, **Rectangle**, **Ellipse**, **Mosaic**
-  - Style controls (shown cleanly in toolbar): **Fill / Outline** toggle (for Rect & Ellipse), **Color swatches** (Red `#EF4444`, Amber `#F59E0B`, Green `#22C55E`, Blue `#3B82F6`, White `#F8FAFC`, Black `#0F172A`), **Size/Strength** (S / M / L — stroke width for outline, block size for mosaic).
+  - Tools: **Crop**, **Rectangle**, **Ellipse** (mosaic is a style of the two shape tools)
+  - Style controls (shown cleanly in toolbar): **Fill / Outline / Mosaic** segmented style (for Rect & Ellipse; `M` selects mosaic; an Ellipse mosaic pixelates only the inscribed ellipse; swatches are hidden for mosaic), **Color swatches** (Red `#EF4444`, Amber `#F59E0B`, Green `#22C55E`, Blue `#3B82F6`, White `#F8FAFC`, Black `#0F172A`), **Size/Strength** (S / M / L — stroke width for outline, block size for mosaic).
   - History: **Undo** (`Ctrl+Z`), **Redo** (`Ctrl+Y`).
   - Save actions (right side of toolbar): **上書き保存** (`Ctrl+S`), **コピー保存** (`Ctrl+Shift+S`).
 - Non-destructive annotation stack on top of the loaded `ImageBuffer`:
   - `RectAnnotation` (bounds, color, strokeWidth, filled)
   - `EllipseAnnotation` (bounds, color, strokeWidth, filled)
-  - `MosaicAnnotation` (bounds, blockSize)
+  - `MosaicAnnotation` (bounds, blockSize, ellipse)
   - `Crop` applies to the working canvas and is pushable onto the undo stack (store full snapshot or compact action for undo/redo so Crop + Draw + Mosaic all undo/redo cleanly!).
-- `Shift` while dragging Rectangle or Ellipse constrains to square / circle.
+- `Shift` while dragging Rectangle or Ellipse (any style, mosaic included) constrains to square / circle.
 - In Crop mode: drag to define crop rect (or drag corner/edge handles), press `Enter` or click inline Apply button to commit crop, `Esc` to cancel.
 - Save behavior:
   - **Overwrite Save** (`上書き保存`): renders final composited image, overwrites the original in its own format by extension (`.png` stays PNG, `.jpg`/`.jpeg` stays JPEG quality 92), copies to clipboard, notifies gallery to refresh thumbnail, shows brief subtle confirmation feedback.
@@ -122,7 +122,7 @@ When Pellic is idle in the system tray:
   - `bool SaveAsJpeg(const std::wstring& path, int quality = 92) const;`
   - `bool SaveAsPng(const std::wstring& path) const;` and `bool SaveAs(const std::wstring& path, ImageFormat format) const;` (JPEG 92 or lossless PNG; both write a temp file then rename, like `SaveAsJpeg`)
   - `ImageBuffer Crop(const RECT& localRect) const;`
-  - `void ApplyMosaic(const RECT& localRect, int blockSize);`
+  - `void ApplyMosaic(const RECT& localRect, int blockSize, bool ellipse = false);`
   - `bool CopyToClipboard(HWND owner = nullptr) const;`
   - `HBITMAP Bitmap() const`, `uint8_t* Pixels()`, `const uint8_t* Pixels() const`, `int Width() const`, `int Height() const`, `int Stride() const`, `bool Empty() const`.
 

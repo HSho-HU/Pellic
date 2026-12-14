@@ -17,7 +17,7 @@ enum class EditorTool {
     Crop,
     Rectangle,
     Ellipse,
-    Mosaic
+    Mosaic  // annotation kind only: the toolbar draws mosaics with the Rectangle / Ellipse tools
 };
 
 struct EditorAnnotation {
@@ -27,6 +27,7 @@ struct EditorAnnotation {
     int strokeWidth = 4;                      // For outline mode
     bool filled = true;                       // Fill vs outline for Rectangle / Ellipse
     int mosaicBlockSize = 14;                 // For Mosaic
+    bool ellipse = false;                     // For Mosaic: pixelate only the inscribed ellipse
 };
 
 struct EditorCallbacks {

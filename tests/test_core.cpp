@@ -219,6 +219,27 @@ void TestImageBufferOperations() {
     ASSERT_EQ(g, 20);
     ASSERT_EQ(r, 30);
     ASSERT_EQ(a, 255);
+
+    // Elliptical mosaic: a checkerboard in a 16x16 rect with one 16 px cell. Pixels inside
+    // the inscribed circle become the average of the inside pixels only; the corners
+    // (outside the circle) keep their checkerboard values.
+    auto round = pellic::ImageBuffer::Create(16, 16);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const uint8_t v = ((x + y) % 2 == 0) ? 0 : 200;
+            SetPixelBGRA(round, x, y, v, v, v, 255);
+        }
+    }
+    round.ApplyMosaic(RECT{0, 0, 16, 16}, 16, true);
+    GetPixelBGRA(round, 8, 8, b, g, r, a);
+    ASSERT_TRUE(b > 80 && b < 120);  // averaged (about 100)
+    uint8_t b2 = 0, g2 = 0, r2 = 0, a2 = 0;
+    GetPixelBGRA(round, 7, 8, b2, g2, r2, a2);
+    ASSERT_EQ(b2, b);  // one flat value inside
+    GetPixelBGRA(round, 0, 0, b, g, r, a);
+    ASSERT_EQ(b, 0);  // corner outside the circle untouched
+    GetPixelBGRA(round, 15, 0, b, g, r, a);
+    ASSERT_EQ(b, 200);
 }
 
 void TestImageSaveLoadThumbnailAndNoLock() {

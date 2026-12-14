@@ -43,7 +43,9 @@ public:
         const RECT& virtualRect,
         const RECT& selectedScreenRect,
         const std::vector<RECT>& monitorRects) const;
-    void ApplyMosaic(const RECT& localRect, int blockSize);
+    // Pixelates localRect in blockSize cells. With ellipse, only pixels inside the ellipse
+    // inscribed in localRect change, and each cell averages only those pixels.
+    void ApplyMosaic(const RECT& localRect, int blockSize, bool ellipse = false);
     bool CopyToClipboard(HWND owner = nullptr) const;
 
     HBITMAP Bitmap() const noexcept { return bitmap_.get(); }

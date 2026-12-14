@@ -910,10 +910,23 @@ ImageBuffer ImageBuffer::CropAndStitchMonitors(
     return out;
 }
 
-void ImageBuffer::ApplyMosaic(const RECT& localRect, int blockSize) {
+void ImageBuffer::ApplyMosaic(const RECT& localRect, int blockSize, bool ellipse) {
     if (Empty() || blockSize <= 1) {
         return;
     }
+    // Ellipse inscribed in the requested (unclamped) rectangle; pixel centres inside it.
+    const double ecx = (static_cast<double>(localRect.left) + static_cast<double>(localRect.right)) * 0.5;
+    const double ecy = (static_cast<double>(localRect.top) + static_cast<double>(localRect.bottom)) * 0.5;
+    const double erx = (std::max)(0.5, std::abs(static_cast<double>(localRect.right - localRect.left)) * 0.5);
+    const double ery = (std::max)(0.5, std::abs(static_cast<double>(localRect.bottom - localRect.top)) * 0.5);
+    const auto inside = [&](int x, int y) noexcept {
+        if (!ellipse) {
+            return true;
+        }
+        const double dx = (static_cast<double>(x) + 0.5 - ecx) / erx;
+        const double dy = (static_cast<double>(y) + 0.5 - ecy) / ery;
+        return dx * dx + dy * dy <= 1.0;
+    };
 
     const int left = std::clamp(static_cast<int>(localRect.left), 0, width_);
     const int top = std::clamp(static_cast<int>(localRect.top), 0, height_);
@@ -936,6 +949,9 @@ void ImageBuffer::ApplyMosaic(const RECT& localRect, int blockSize) {
             for (int y = by; y < cellBottom; ++y) {
                 const uint8_t* row = pixels_ + static_cast<size_t>(y) * static_cast<size_t>(stride_);
                 for (int x = bx; x < cellRight; ++x) {
+                    if (!inside(x, y)) {
+                        continue;
+                    }
                     const size_t idx = static_cast<size_t>(x) * 4;
                     sumB += row[idx + 0];
                     sumG += row[idx + 1];
@@ -957,6 +973,9 @@ void ImageBuffer::ApplyMosaic(const RECT& localRect, int blockSize) {
             for (int y = by; y < cellBottom; ++y) {
                 uint8_t* row = pixels_ + static_cast<size_t>(y) * static_cast<size_t>(stride_);
                 for (int x = bx; x < cellRight; ++x) {
+                    if (!inside(x, y)) {
+                        continue;
+                    }
                     const size_t idx = static_cast<size_t>(x) * 4;
                     row[idx + 0] = avgB;
                     row[idx + 1] = avgG;

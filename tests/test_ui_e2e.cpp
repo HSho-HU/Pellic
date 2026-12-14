@@ -2780,12 +2780,12 @@ void TestEditorWindowLiveE2E(
     dragOnCanvas(imgToClient(48, 44), imgToClient(228, 162));
     ASSERT_TRUE(getWindowTitle().find(L'\u2022') != std::wstring::npos);
 
-    // 2. Switch to Mosaic ('M') and drag a mosaic region
+    // 2. Mosaic style ('M' keeps the Rectangle tool) and drag a rectangular mosaic
     ::SendMessageW(hwnd, WM_KEYDOWN, 'M', 0);
     PumpMessages(10);
     dragOnCanvas(imgToClient(255, 72), imgToClient(475, 218));
 
-    // 3. Switch to Ellipse ('E') and drag a circle
+    // 3. Switch to Ellipse ('E'): the mosaic style carries over, so this drags a round mosaic
     ::SendMessageW(hwnd, WM_KEYDOWN, 'E', 0);
     PumpMessages(10);
     dragOnCanvas(imgToClient(380, 225), imgToClient(565, 370));
