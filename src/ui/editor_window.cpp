@@ -390,7 +390,8 @@ struct EditorWindow::Impl {
     // re-edited (hidden from the preview meanwhile), or -1 for a new text at textEditAnchor.
     HWND textEdit = nullptr;
     HFONT textEditFont = nullptr;
-    HBRUSH textEditBrush = nullptr;
+    HBRUSH textEditBrush = nullptr;      // pattern of the canvas under the edit: no visible box
+    HBITMAP textEditBgBitmap = nullptr;
     int textEditIndex = -1;
     POINT textEditAnchor{};
     COLORREF textEditColor = RGB(0xEF, 0x44, 0x44);
@@ -700,12 +701,6 @@ struct EditorWindow::Impl {
         textEditFont = ::CreateFontW(
             -px, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, theme::ResolvePreferredUiFontName());
-        const int r = GetRValue(textEditColor);
-        const int gr = GetGValue(textEditColor);
-        const int b = GetBValue(textEditColor);
-        const bool darkText = (r * 299 + gr * 587 + b * 114) / 1000 < 110;
-        textEditBrush = ::CreateSolidBrush(darkText ? RGB(0xE2, 0xE8, 0xF0) : theme::kBgSurface);
-
         const POINT pos = ImagePointToClient(anchor);
         textEdit = ::CreateWindowExW(
             0,
@@ -780,10 +775,62 @@ struct EditorWindow::Impl {
             ::DeleteObject(textEditFont);
             textEditFont = nullptr;
         }
+        ReleaseTextEditBackground();
+    }
+
+    void ReleaseTextEditBackground() noexcept {
         if (textEditBrush) {
             ::DeleteObject(textEditBrush);
             textEditBrush = nullptr;
         }
+        if (textEditBgBitmap) {
+            ::DeleteObject(textEditBgBitmap);
+            textEditBgBitmap = nullptr;
+        }
+    }
+
+    // After each canvas paint: the edit's background becomes a copy of the canvas pixels
+    // under it, so typing looks like the text drawn straight onto the image.
+    void RefreshTextEditBackground() {
+        if (!textEdit || !::IsWindow(textEdit) || backBuffer.Empty()) {
+            return;
+        }
+        RECT er{};
+        ::GetWindowRect(textEdit, &er);
+        ::MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&er), 2);
+        const int w = static_cast<int>(er.right - er.left);
+        const int h = static_cast<int>(er.bottom - er.top);
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        HDC screen = ::GetDC(hwnd);
+        if (!screen) {
+            return;
+        }
+        HBITMAP bmp = ::CreateCompatibleBitmap(screen, w, h);
+        UniqueHDC srcDC(::CreateCompatibleDC(screen));
+        UniqueHDC dstDC(::CreateCompatibleDC(screen));
+        ::ReleaseDC(hwnd, screen);
+        if (!bmp || !srcDC || !dstDC) {
+            if (bmp) {
+                ::DeleteObject(bmp);
+            }
+            return;
+        }
+        HGDIOBJ oldSrc = ::SelectObject(srcDC.get(), backBuffer.Bitmap());
+        HGDIOBJ oldDst = ::SelectObject(dstDC.get(), bmp);
+        ::BitBlt(dstDC.get(), 0, 0, w, h, srcDC.get(), er.left, er.top, SRCCOPY);
+        ::SelectObject(dstDC.get(), oldDst);
+        ::SelectObject(srcDC.get(), oldSrc);
+        HBRUSH brush = ::CreatePatternBrush(bmp);
+        if (!brush) {
+            ::DeleteObject(bmp);
+            return;
+        }
+        ReleaseTextEditBackground();
+        textEditBrush = brush;
+        textEditBgBitmap = bmp;
+        ::InvalidateRect(textEdit, nullptr, TRUE);
     }
 
     void CancelTextEdit() {
@@ -2620,6 +2667,7 @@ struct EditorWindow::Impl {
             ::BitBlt(targetDC, 0, 0, clientW, clientH, memDC.get(), 0, 0, SRCCOPY);
             ::SelectObject(memDC.get(), oldBmp);
         }
+        RefreshTextEditBackground();
     }
 
     void ReleaseResources() noexcept {
@@ -2637,10 +2685,7 @@ struct EditorWindow::Impl {
             ::DeleteObject(textEditFont);
             textEditFont = nullptr;
         }
-        if (textEditBrush) {
-            ::DeleteObject(textEditBrush);
-            textEditBrush = nullptr;
-        }
+        ReleaseTextEditBackground();
         annotations.clear();
         selectedAnnotation = -1;
         undoStack.clear();
@@ -3334,13 +3379,13 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         return 0;
 
     case WM_CTLCOLOREDIT:
-        if (impl->textEdit && reinterpret_cast<HWND>(lParam) == impl->textEdit && impl->textEditBrush) {
+        if (impl->textEdit && reinterpret_cast<HWND>(lParam) == impl->textEdit) {
             HDC dc = reinterpret_cast<HDC>(wParam);
-            LOGBRUSH lb{};
-            ::GetObjectW(impl->textEditBrush, sizeof(lb), &lb);
             ::SetTextColor(dc, impl->textEditColor);
-            ::SetBkColor(dc, lb.lbColor);
-            return reinterpret_cast<LRESULT>(impl->textEditBrush);
+            ::SetBkMode(dc, TRANSPARENT);
+            ::SetBrushOrgEx(dc, 0, 0, nullptr);
+            return reinterpret_cast<LRESULT>(
+                impl->textEditBrush ? impl->textEditBrush : static_cast<HBRUSH>(::GetStockObject(NULL_BRUSH)));
         }
         break;
 
