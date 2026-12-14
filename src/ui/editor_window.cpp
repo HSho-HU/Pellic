@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "core/gdiplus_scope.h"
+#include "core/log.h"
 #include "core/storage.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
@@ -1422,11 +1423,15 @@ struct EditorWindow::Impl {
         // gallery can tell edited images apart; the unedited file is then removed.
         const std::wstring target = EditedOverwritePath(currentPath);
         if (composited.Empty() || target.empty() || !composited.SaveAs(target, ImageFormatForPath(currentPath))) {
+            LogError(L"editor", L"overwrite save failed: " + LogFileNameOf(target));
             ShowToast(L"保存に失敗しました", true);
             return;
         }
         if (::_wcsicmp(target.c_str(), currentPath.c_str()) != 0) {
-            ::DeleteFileW(currentPath.c_str());
+            if (!::DeleteFileW(currentPath.c_str())) {
+                LogWarning(L"editor", L"unedited file was not removed: " + LogFileNameOf(currentPath) + L", " +
+                                          FormatErrorCode(::GetLastError()));
+            }
             currentPath = target;
             fileName = ExtractFileName(target);
         }
@@ -1449,6 +1454,7 @@ struct EditorWindow::Impl {
             callbacks.imageFormatForNewSave ? callbacks.imageFormatForNewSave() : ImageFormat::Jpeg;
         const std::wstring newPath = GenerateNewCapturePath(L"_edit", format);
         if (composited.Empty() || newPath.empty() || !composited.SaveAs(newPath, format)) {
+            LogError(L"editor", L"copy save failed: " + (newPath.empty() ? std::wstring(L"no file name") : LogFileNameOf(newPath)));
             ShowToast(L"保存に失敗しました", true);
             return;
         }

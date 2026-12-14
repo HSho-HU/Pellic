@@ -10,6 +10,7 @@
 
 #include "app.h"
 #include "core/element_probe.h"
+#include "core/log.h"
 #include "core/record_args.h"
 #include "core/startup_task.h"
 #include "recorder/session_ui.h"
@@ -110,6 +111,8 @@ int WINAPI wWinMain(
     PWSTR /*lpCmdLine*/,
     int /*nCmdShow*/) {
     ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // Every Pellic process (tray and helpers) leaves a local dump and a log line when it crashes.
+    pellic::InstallCrashHandler();
 
     OleScope oleScope;
 
@@ -126,6 +129,7 @@ int WINAPI wWinMain(
         for (int i = 1; argv && i < argc; ++i) {
             const std::wstring_view arg(argv.get()[i]);
             if (arg.starts_with(pellic::kRecordSessionSwitch)) {
+                pellic::SetLogProcessRole(L"record");
                 const auto sessionArgs = pellic::ParseRecordArgs(arg.substr(std::wstring_view(pellic::kRecordSessionSwitch).size()));
                 if (!sessionArgs) {
                     return pellic::kRecordExitFailed;
@@ -133,17 +137,21 @@ int WINAPI wWinMain(
                 return pellic::RunRecordSession(hInstance, *sessionArgs);
             }
             if (arg == pellic::kElementProbeSwitch) {
+                pellic::SetLogProcessRole(L"probe");
                 return pellic::RunElementProbeHelper();
             }
             if (arg.starts_with(pellic::kVideoThumbSwitch)) {
+                pellic::SetLogProcessRole(L"thumb");
                 return pellic::RunVideoThumbHelper(arg.substr(std::wstring_view(pellic::kVideoThumbSwitch).size()));
             }
             if (arg.starts_with(pellic::kStartupTaskSwitch)) {
+                pellic::SetLogProcessRole(L"startup");
                 return pellic::RunStartupTaskHelper(arg.substr(std::wstring_view(pellic::kStartupTaskSwitch).size()));
             }
         }
     }
 
+    pellic::SetLogProcessRole(L"tray");
     const pellic::AppOptions options = ParseCommandLineOptions();
     if (sizeof(pellic::PellicApp) != pellic::PellicAppObjectSize()) {
         ::MessageBoxW(nullptr, L"Pellic was linked from object files of different versions. Rebuild from a clean build directory.",

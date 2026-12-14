@@ -1,5 +1,6 @@
 #include "core/settings.h"
 
+#include "core/log.h"
 #include "core/package_identity.h"
 #include "core/portable.h"
 #include "core/startup_task.h"
@@ -279,6 +280,7 @@ bool RunSchtasks(const std::wstring& arguments, DWORD* outExitCode = nullptr) {
         &si,
         &pi);
     if (!ok) {
+        LogError(L"settings", L"schtasks could not start: " + FormatErrorCode(::GetLastError()));
         return false;
     }
 
@@ -817,6 +819,7 @@ bool RelaunchUnelevated(const std::wstring& arguments) {
             nullptr,
             &si,
             &pi)) {
+        LogError(L"settings", L"unelevated relaunch failed: " + FormatErrorCode(::GetLastError()));
         return false;
     }
 

@@ -146,6 +146,12 @@ When Pellic is idle in the system tray:
 - `void OpenFolderInExplorer(const std::wstring& dir, const std::wstring& selectFile = L"");`
 - `const wchar_t* PicturesFolderName();` (capture folder name, reused by the legacy-name migration).
 
+### `src/core/log.h`
+- Local diagnostics only (never sent): `LogInfo` / `LogWarning` / `LogError(component, message)` append one UTF-8 line (`time [role pid] LEVEL component: message`) to `pellic.log`, opening and closing the file per line under a mutex (no handle or buffer while idle; `GetLastError` is preserved). Over `kMaxLogFileBytes` (1 MB) the file moves to `pellic.1.log`. Lines carry events, error codes and at most a file name (`LogFileNameOf`), never captured content, window titles or folder names.
+- `GetLogDir`: test override, else `<storage override>\logs`, else portable `data\logs`, else for a packaged app `%LOCALAPPDATA%\Packages\<family>\LocalCache\Local\Pellic\logs` (the real folder behind the redirected writes, so Explorer can open it), else `%LOCALAPPDATA%\Pellic\logs`.
+- `InstallCrashHandler` (first thing in `wWinMain`, every process; `SetLogProcessRole` names tray / record / probe / thumb / startup) sets an unhandled-exception filter that loads `dbghelp.dll` from System32 only then, writes `crash-<time>-<pid>.dmp` (`MiniDumpNormal | MiniDumpWithThreadInfo`), logs the code and `module+offset` (maps with `build\Pellic.pdb`), keeps the newest `kMaxCrashDumps` (5), and returns `EXCEPTION_CONTINUE_SEARCH` so Windows Error Reporting still records the crash.
+- Logged today: tray start (version, Windows build, installed / portable / packaged, elevated) and exit; keyboard hook, screen grab, overlay start, save and clipboard failures; recorder launch failures and non-zero exits (the recorder child logs its own start/stop errors and saved file name); element-helper launch failures, timeouts and pipe failures; editor save failures; video-poster, startup-task and relaunch helper failures. The tray menu's 「ログフォルダを開く」 opens the folder.
+
 ### `src/core/portable.h`
 - `std::wstring PortableDataDirForExeDir(const std::wstring& exeDir);` — `<exeDir>\data` when the regular file `<exeDir>\portable` exists, otherwise empty.
 - `GetPortableDataDir()` / `IsPortableMode()` — the same check for the running executable, resolved once per process.

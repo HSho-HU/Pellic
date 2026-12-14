@@ -19,6 +19,7 @@
 #include "core/bar_placement.h"
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
+#include "core/log.h"
 #include "core/monitor_select.h"
 #include "core/record_options.h"
 #include "core/settings.h"
@@ -737,6 +738,7 @@ Hit Session::HitBar(int x, int y) const {
 }
 
 void Session::ReportError(const std::wstring& text) {
+    LogError(L"record", text);
     errorText_ = text;
     errorUntil_ = ::GetTickCount64() + 5000;
     InvalidateBar();
@@ -1398,6 +1400,7 @@ void Session::OnStarted(bool ok) {
         std::lock_guard<std::mutex> lock(resultMutex_);
         error = workerError_;
     }
+    LogError(L"record", L"recording could not start: " + (error.empty() ? std::wstring(L"no details") : error));
     if (args_.autoStart) {
         Finish(kRecordExitFailed);
         return;
@@ -1445,6 +1448,7 @@ void Session::OnStopped(bool ok) {
         std::lock_guard<std::mutex> lock(resultMutex_);
         error = workerError_;
     }
+    LogError(L"record", L"recording could not be finished: " + (error.empty() ? std::wstring(L"no details") : error));
     if (!args_.autoStart && !error.empty()) {
         ::MessageBoxW(bar_, error.c_str(), L"Pellic", MB_OK | MB_ICONERROR | MB_TOPMOST);
     }
@@ -1456,6 +1460,9 @@ void Session::Finish(int exitCode) {
         return;
     }
     exitCode_ = exitCode;
+    if (exitCode == kRecordExitSaved) {
+        LogInfo(L"record", L"saved " + LogFileNameOf(savedPath_));
+    }
     if (exitCode == kRecordExitSaved && !savedPath_.empty() && args_.ownerHwnd != 0) {
         HWND owner = reinterpret_cast<HWND>(static_cast<uintptr_t>(args_.ownerHwnd));
         if (::IsWindow(owner)) {

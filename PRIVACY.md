@@ -2,7 +2,7 @@
 
 Pellic is a screenshot and screen-recording tool for Windows.
 
-**Pellic collects no data.** It has no accounts, no analytics, no telemetry, no crash reports and no advertising, and it never makes a network connection (no update checks either). Nothing you capture or record leaves your PC unless you copy, drag or share it yourself.
+**Pellic collects no data.** It has no accounts, no analytics, no telemetry, no crash reports sent anywhere and no advertising, and it never makes a network connection (no update checks either). Nothing you capture or record leaves your PC unless you copy, drag or share it yourself.
 
 ## What is stored, and where
 
@@ -14,6 +14,9 @@ Everything stays on your PC, in your own user profile:
 | Screen recordings (MP4 / GIF) | `Videos\Pellic` |
 | Settings (shortcuts, options) | `%LOCALAPPDATA%\Pellic\settings.ini` (next to `Pellic.exe` in portable mode) |
 | Thumbnail cache | `%LOCALAPPDATA%\Pellic\thumbs` (next to `Pellic.exe` in portable mode) |
+| Diagnostic log and crash dumps | `%LOCALAPPDATA%\Pellic\logs` (next to `Pellic.exe` in portable mode) |
+
+The diagnostic log records events such as start, exit and errors (with error codes and at most a file name); it never contains what you captured, window titles or your folder names, and is capped at about 2 MB. When Pellic crashes it writes a crash dump (a snapshot of its own memory at that moment, which may include parts of what was on screen) to the same folder and keeps only the latest five. Neither is ever sent: they are there so you can attach them to a bug report yourself if you choose ("ログフォルダを開く" in the tray menu opens the folder).
 
 Captures are also copied to the Windows clipboard so you can paste them. Deleting these folders removes everything Pellic has stored; uninstalling Pellic never deletes your captures.
 
@@ -29,9 +32,11 @@ Questions about this policy: open an issue in the Pellic GitHub repository.
 
 # プライバシーポリシー（日本語）
 
-Pellic はデータを一切収集しません。アカウント、解析、テレメトリ、クラッシュレポート、広告はなく、ネットワーク接続も行いません（更新確認もありません）。撮影した画像や録画は、ユーザー自身がコピー・共有しない限り PC の外に出ません。
+Pellic はデータを一切収集しません。アカウント、解析、テレメトリ、クラッシュレポートの送信、広告はなく、ネットワーク接続も行いません（更新確認もありません）。撮影した画像や録画は、ユーザー自身がコピー・共有しない限り PC の外に出ません。
 
 保存先はすべて自分の PC のユーザープロファイル内です：スクリーンショットは `Pictures\Pellic`、録画は `Videos\Pellic`、設定とサムネイルキャッシュは `%LOCALAPPDATA%\Pellic`（ポータブル版では `Pellic.exe` と同じフォルダー）です。撮影した画像はクリップボードにもコピーされます。
+
+不具合の調査用に、動作ログとクラッシュダンプを `%LOCALAPPDATA%\Pellic\logs`（ポータブル版では `Pellic.exe` と同じフォルダーの `data\logs`）に保存します。ログには起動・終了・エラーなどの出来事とエラー番号（ファイル名まで）だけを書き、撮影内容、ウインドウのタイトル、フォルダー名は書きません。合計は約 2 MB までです。クラッシュダンプは Pellic が落ちたときのメモリの写しで、そのとき画面に出ていた内容の一部を含むことがあります。最新の 5 個だけを残します。どちらも送信されることはなく、不具合を報告するときにユーザーが自分で添付するためのものです（トレイメニューの「ログフォルダを開く」で開けます）。
 
 マイクは、録画でマイクの録音をオンにしたときだけ、その録画の間だけ使われます。音声は PC 上の録画ファイルに書き込まれるだけで、送信されません。
 

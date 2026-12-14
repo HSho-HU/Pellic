@@ -30,6 +30,7 @@
 
 #include "core/gdiplus_scope.h"
 #include "core/image_buffer.h"
+#include "core/log.h"
 #include "core/record_args.h"
 #include "core/storage.h"
 #include "core/thumbnail_cache.h"
@@ -342,6 +343,7 @@ private:
         if (!::CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
                               CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED, nullptr, nullptr,
                               &si, &pi)) {
+            LogWarning(L"gallery", L"video poster helper could not start: " + FormatErrorCode(::GetLastError()));
             return true;
         }
         {

@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include "core/log.h"
 #include "core/package_identity.h"
 #include "core/settings.h"
 
@@ -22,6 +23,7 @@ StartupTaskState RunHelper(const wchar_t* command) {
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     if (!::CreateProcessW(exePath.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        LogError(L"startup", L"startup task helper could not start: " + FormatErrorCode(::GetLastError()));
         return StartupTaskState::Unavailable;
     }
     ::CloseHandle(pi.hThread);
@@ -32,6 +34,7 @@ StartupTaskState RunHelper(const wchar_t* command) {
             state = StartupTaskStateFromExitCode(code);
         }
     } else {
+        LogError(L"startup", L"startup task helper did not finish in 30 s");
         ::TerminateProcess(pi.hProcess, 1);  // the helper this function started
     }
     ::CloseHandle(pi.hProcess);

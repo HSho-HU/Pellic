@@ -1,4 +1,5 @@
 #include "core/element_probe.h"
+#include "core/log.h"
 
 #include <objbase.h>
 #include <ole2.h>
@@ -1774,6 +1775,7 @@ bool SpawnHelper(HelperSession& s) {
     ::CloseHandle(inRead);
     ::CloseHandle(outWrite);
     if (!ok) {
+        LogError(L"probe", L"element helper could not start: " + FormatErrorCode(::GetLastError()));
         ::CloseHandle(inWrite);
         ::CloseHandle(outRead);
         return false;
@@ -2201,6 +2203,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
                 }
             }
             if (!answered && !st->stop.load()) {
+                LogWarning(L"probe", L"element helper gave no answer in time; using window snapping for this capture");
                 closeHelper();  // hung, crashed or unreadable: Win32 children only from now on
             }
         }
@@ -2265,6 +2268,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
         const uint32_t count = static_cast<uint32_t>(jobs.size());
         if (!WriteExact(session.toChild, &wire, sizeof(wire)) || !WriteExact(session.toChild, &count, sizeof(count)) ||
             (!jobs.empty() && !WriteExact(session.toChild, jobs.data(), static_cast<DWORD>(jobs.size() * sizeof(WirePrefetchWindow))))) {
+            LogWarning(L"probe", L"prefetch request could not be sent; element helper closed");
             closeHelper();
             return;
         }
@@ -2294,6 +2298,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             }
             const FrameReadStatus status = ReadNextFrame(reader, *st, sliceDeadline, frame);
             if (status == FrameReadStatus::Failed) {
+                LogWarning(L"probe", L"element helper pipe failed during prefetch; helper closed");
                 closeHelper();
                 return;
             }
@@ -2360,6 +2365,7 @@ void WorkerMain(std::shared_ptr<ElementProbe::State> st) {
             const FrameReadStatus status =
                 ReadNextFrame(reader, *st, std::chrono::steady_clock::now() + std::chrono::milliseconds(30), frame);
             if (status == FrameReadStatus::Failed) {
+                LogWarning(L"probe", L"element helper pipe failed; helper closed");
                 closeHelper();
             } else if (status == FrameReadStatus::Frame) {
                 if (frame.tag == kWireReplyPrefetch) {

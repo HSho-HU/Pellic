@@ -7,6 +7,8 @@
 #include <utility>
 
 #include "core/capture_keys.h"
+#include "core/log.h"
+#include "core/portable.h"
 #include "core/memory_trim.h"
 #include "core/migration.h"
 #include "core/package_identity.h"
@@ -37,6 +39,23 @@ constexpr UINT kCmdOpenFolder = 1003;
 constexpr UINT kCmdSettings = 1004;
 constexpr UINT kCmdExit = 1005;
 constexpr UINT kCmdRecord = 1006;
+constexpr UINT kCmdOpenLogs = 1007;
+
+// "10.0.26100" from ntdll (GetVersionEx lies without a manifest entry for every release).
+std::wstring WindowsVersionText() {
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    OSVERSIONINFOW info{};
+    info.dwOSVersionInfoSize = sizeof(info);
+    if (HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll")) {
+        if (const auto fn = reinterpret_cast<RtlGetVersionFn>(::GetProcAddress(ntdll, "RtlGetVersion"))) {
+            if (fn(&info) == 0) {
+                return std::to_wstring(info.dwMajorVersion) + L"." + std::to_wstring(info.dwMinorVersion) + L"." +
+                       std::to_wstring(info.dwBuildNumber);
+            }
+        }
+    }
+    return L"unknown";
+}
 
 constexpr int kDefaultTestCaptureWidth = 320;
 constexpr int kDefaultTestCaptureHeight = 240;
@@ -96,6 +115,12 @@ int PellicApp::Run(HINSTANCE hInstance, const AppOptions& options) {
     // Move data written under the previous product name before anything resolves a path.
     MigrateLegacyProfileAtStartup();
 
+    LogInfo(
+        L"app",
+        L"start " L"" PELLIC_FILE_VERSION_STRING L" on Windows " + WindowsVersionText() +
+            (IsPackagedApp() ? L", packaged" : (IsPortableMode() ? L", portable" : L", installed")) +
+            (IsProcessElevated() ? L", elevated" : L""));
+
     settings_ = LoadSettings();
     ApplySnapSettingsToOverlay();
     ApplyHotkeySettings();
@@ -153,6 +178,7 @@ int PellicApp::Run(HINSTANCE hInstance, const AppOptions& options) {
     taskbarCreatedMsg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
 
     if (!RegisterCoordinatorClass() || !CreateCoordinatorWindow()) {
+        LogError(L"app", L"tray window could not be created: " + FormatErrorCode(::GetLastError()));
         ShutdownResources();
         return 1;
     }
@@ -501,6 +527,9 @@ LRESULT PellicApp::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         break;
 
     case WM_DESTROY:
+        if (!shuttingDown_) {
+            LogInfo(L"app", L"exit");
+        }
         shuttingDown_ = true;
         ::KillTimer(hwnd, kTimerCaptureAfterGalleryHide);
         ::KillTimer(hwnd, kTimerIdleTrimFollowup);
@@ -651,6 +680,7 @@ void PellicApp::ShowTrayContextMenu() {
     ::AppendMenuW(menu.get(), MF_STRING | ((busyCapturing && !HasRecordSession()) ? MF_GRAYED : 0u), kCmdRecord, recordLabel.c_str());
     ::AppendMenuW(menu.get(), actionFlags, kCmdOpenGallery, L"\u30ae\u30e3\u30e9\u30ea\u30fc\u3092\u958b\u304f");
     ::AppendMenuW(menu.get(), MF_STRING, kCmdOpenFolder, L"\u4fdd\u5b58\u30d5\u30a9\u30eb\u30c0\u3092\u958b\u304f");
+    ::AppendMenuW(menu.get(), MF_STRING, kCmdOpenLogs, L"\u30ed\u30b0\u30d5\u30a9\u30eb\u30c0\u3092\u958b\u304f");
     ::AppendMenuW(menu.get(), MF_STRING, kCmdSettings, L"\u8a2d\u5b9a...");
     ::AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu.get(), MF_STRING, kCmdExit, L"\u7d42\u4e86");
@@ -690,6 +720,9 @@ void PellicApp::ShowTrayContextMenu() {
     case kCmdOpenFolder:
         OpenFolderInExplorer(GetPicturesPellicDir());
         break;
+    case kCmdOpenLogs:
+        OpenFolderInExplorer(GetLogDir());
+        break;
     case kCmdSettings:
         OpenSettings();
         break;
@@ -708,6 +741,9 @@ void PellicApp::InstallKeyboardHook() {
     s_instance_ = this;
     swallowedVk_ = 0;
     keyboardHook_ = ::SetWindowsHookExW(WH_KEYBOARD_LL, &PellicApp::LowLevelKeyboardProc, hInst_, 0);
+    if (!keyboardHook_) {
+        LogError(L"hotkey", L"keyboard hook could not be installed: " + FormatErrorCode(::GetLastError()));
+    }
 }
 
 void PellicApp::UninstallKeyboardHook() noexcept {
@@ -861,6 +897,7 @@ void PellicApp::ExecuteInstantCapture(CaptureKind kind) {
     RECT virtualRect{};
     ImageBuffer screen = ImageBuffer::CaptureVirtualScreen(virtualRect);
     if (screen.Empty()) {
+        LogError(L"capture", L"screen grab failed (instant capture)");
         MaybeTrimIdleMemory();
         return;
     }
@@ -877,6 +914,7 @@ void PellicApp::ExecuteInstantCapture(CaptureKind kind) {
     screen.Reset();
 
     if (shot.Empty()) {
+        LogError(L"capture", L"display crop was empty");
         MaybeTrimIdleMemory();
         return;
     }
@@ -891,6 +929,7 @@ void PellicApp::ExecuteCaptureSnapshot() {
     RECT virtualRect{};
     frozenScreen_ = ImageBuffer::CaptureVirtualScreen(virtualRect);
     if (frozenScreen_.Empty()) {
+        LogError(L"capture", L"screen grab failed (selection)");
         MaybeTrimIdleMemory();
         return;
     }
@@ -911,6 +950,7 @@ void PellicApp::ExecuteCaptureSnapshot() {
         });
 
     if (!started) {
+        LogError(L"capture", L"selection overlay could not start");
         frozenScreen_.Reset();
         frozenMonitorRects_.clear();
         MaybeTrimIdleMemory();
@@ -977,6 +1017,7 @@ void PellicApp::OnCaptureFinished(CaptureResult result) {
     localMonitors.clear();
 
     if (cropped.Empty()) {
+        LogError(L"capture", L"selected area was empty after cropping");
         MaybeTrimIdleMemory();
         return;
     }
@@ -994,7 +1035,12 @@ bool PellicApp::ShouldShowGalleryAfterCapture() const noexcept {
 void PellicApp::FinishScreenshot(ImageBuffer& image) {
     const std::wstring savedPath = GenerateNewCapturePath(L"", settings_.imageFormat);
     const bool saved = !savedPath.empty() && image.SaveAs(savedPath, settings_.imageFormat);
-    image.CopyToClipboard(hwnd_);
+    if (!saved) {
+        LogError(L"capture", L"save failed: " + (savedPath.empty() ? std::wstring(L"no file name") : LogFileNameOf(savedPath)));
+    }
+    if (!image.CopyToClipboard(hwnd_)) {
+        LogWarning(L"capture", L"clipboard copy failed");
+    }
     image.Reset();
 
     if (saved && ShouldShowGalleryAfterCapture()) {
@@ -1078,6 +1124,7 @@ bool PellicApp::LaunchRecordSession(const RECT& rect, RecordPreset preset, bool 
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     if (!::CreateProcessW(exePath.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        LogError(L"record", L"recorder process could not start: " + FormatErrorCode(::GetLastError()));
         return false;
     }
     ::CloseHandle(pi.hThread);
@@ -1097,6 +1144,7 @@ bool PellicApp::LaunchRecordSession(const RECT& rect, RecordPreset preset, bool 
             recordWaitCtx_.get(),
             INFINITE,
             WT_EXECUTEONLYONCE)) {
+        LogError(L"record", L"waiting for the recorder process failed: " + FormatErrorCode(::GetLastError()));
         recordWait_ = nullptr;
         ::CloseHandle(recordProcess_);
         recordProcess_ = nullptr;
@@ -1157,6 +1205,9 @@ void PellicApp::OnRecordSessionExited(DWORD pid, DWORD exitCode) {
 
     const std::wstring savedPath = std::move(recordResultPath_);
     recordResultPath_.clear();
+    if (exitCode != 0 && exitCode != 2) {  // 0 saved, 2 cancelled (src/recorder/session_ui.h)
+        LogError(L"record", L"recorder process ended with exit code " + FormatErrorCode(exitCode));
+    }
     if (shuttingDown_) {
         return;
     }

@@ -21,6 +21,7 @@
 #include "core/hotkeys.h"
 #include "core/image_buffer.h"
 #include "core/image_format.h"
+#include "core/log.h"
 #include "core/memory_trim.h"
 #include "core/migration.h"
 #include "core/monitor_select.h"
@@ -3502,6 +3503,104 @@ void TestSettingsLayout() {
     ASSERT_TRUE(sl::FitWindowExtentPx(1200, 1040, 12) <= 1040);
 }
 
+namespace {
+
+bool g_crashDumpWritten = false;
+std::wstring* g_crashDumpPath = nullptr;
+
+int CrashDumpTestFilter(EXCEPTION_POINTERS* ep) {
+    g_crashDumpWritten = pellic::WriteCrashDump(ep, g_crashDumpPath);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// No C++ objects here: __try cannot share a function with objects that need unwinding.
+void RaiseExceptionForCrashDumpTest() {
+    __try {
+        ::RaiseException(0xE0504C31, 0, 0, nullptr);
+    } __except (CrashDumpTestFilter(GetExceptionInformation())) {
+    }
+}
+
+std::string ReadFileText(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+void TestLogging() {
+    std::printf("Running TestLogging...\n");
+    ASSERT_TRUE(pellic::FormatErrorCode(5) == L"error 5 (0x00000005)");
+    ASSERT_TRUE(pellic::LogFileNameOf(L"C:\\a\\b\\Pellic_1.jpg") == L"Pellic_1.jpg");
+
+    // A storage-dir override keeps logs next to it, never in the real profile.
+    const std::filesystem::path storageDir = GetBuildTestTmpDir() / (L"logstore_" + std::to_wstring(::GetTickCount64()));
+    pellic::SetStorageDirOverrideForTest(storageDir.wstring());
+    ASSERT_TRUE(pellic::GetLogDir() == (storageDir / L"logs").wstring());
+    pellic::SetStorageDirOverrideForTest(L"");
+
+    const std::filesystem::path dir = GetBuildTestTmpDir() / (L"logs_" + std::to_wstring(::GetTickCount64()));
+    pellic::SetLogDirOverrideForTest(dir.wstring());
+    ASSERT_TRUE(pellic::GetLogDir() == dir.wstring());
+    ASSERT_TRUE(std::filesystem::is_directory(dir));
+
+    pellic::SetLogProcessRole(L"test");
+    ::SetLastError(1234);
+    pellic::LogError(L"unit", L"hello\nworld");
+    ASSERT_EQ(::GetLastError(), DWORD{1234});
+    {
+        const std::string text = ReadFileText(dir / L"pellic.log");
+        ASSERT_TRUE(text.find("[test ") != std::string::npos);
+        ASSERT_TRUE(text.find("ERROR unit: hello world\r\n") != std::string::npos);
+    }
+
+    // Rotation keeps the file under the cap and the previous part as pellic.1.log.
+    pellic::SetLogMaxBytesForTest(400);
+    for (int i = 0; i < 20; ++i) {
+        pellic::LogInfo(L"unit", L"rotation line " + std::to_wstring(i));
+    }
+    ASSERT_TRUE(std::filesystem::exists(dir / L"pellic.1.log"));
+    ASSERT_TRUE(std::filesystem::file_size(dir / L"pellic.log") <= 400);
+    ASSERT_TRUE(ReadFileText(dir / L"pellic.log").find("rotation line 19") != std::string::npos);
+    pellic::SetLogMaxBytesForTest(0);
+
+    // Crash dump: a real minidump plus a log line naming it.
+    std::wstring dumpPath;
+    g_crashDumpPath = &dumpPath;
+    g_crashDumpWritten = false;
+    RaiseExceptionForCrashDumpTest();
+    g_crashDumpPath = nullptr;
+    ASSERT_TRUE(g_crashDumpWritten);
+    ASSERT_TRUE(!dumpPath.empty() && std::filesystem::exists(dumpPath));
+    if (!dumpPath.empty() && std::filesystem::exists(dumpPath)) {
+        const std::string head = ReadFileText(dumpPath).substr(0, 4);
+        ASSERT_TRUE(head == "MDMP");
+    }
+    {
+        const std::string text = ReadFileText(dir / L"pellic.log");
+        ASSERT_TRUE(text.find("unhandled exception error 3763358769 (0xE0504C31)") != std::string::npos);
+        ASSERT_TRUE(text.find(", dump crash-") != std::string::npos);
+    }
+
+    // Pruning keeps the newest dumps (names sort by time).
+    for (int i = 1; i <= 6; ++i) {
+        std::ofstream(dir / (L"crash-20200101-00000" + std::to_wstring(i) + L"-1.dmp")) << "x";
+    }
+    pellic::PruneCrashDumps(dir.wstring(), 3);
+    int remaining = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        const std::wstring name = entry.path().filename().wstring();
+        if (name.starts_with(L"crash-") && name.ends_with(L".dmp")) {
+            ++remaining;
+        }
+    }
+    ASSERT_EQ(remaining, 3);
+    ASSERT_TRUE(!std::filesystem::exists(dir / L"crash-20200101-000001-1.dmp"));
+
+    pellic::SetLogProcessRole(L"pellic");
+    pellic::SetLogDirOverrideForTest(L"");
+}
+
 int main() {
     TestClassLayoutAgreesAcrossTranslationUnits();
     TestWinUtilsAndTheme();
@@ -3530,6 +3629,7 @@ int main() {
     TestCaptureEscapeKeyDecision();
     TestElementSnapLogic();
     TestLosslessPngSaving();
+    TestLogging();
 
     std::printf("\nSummary: %d checks, %d failed\n", g_totalChecks, g_failedChecks);
     return (g_failedChecks == 0) ? 0 : 1;

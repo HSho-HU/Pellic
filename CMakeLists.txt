@@ -38,6 +38,7 @@ add_library(pellic_core STATIC
     src/core/portable.cpp
     src/core/image_buffer.cpp
     src/core/image_format.cpp
+    src/core/log.cpp
     src/core/record_args.cpp
     src/core/record_options.cpp
     src/core/settings.cpp
@@ -63,6 +64,7 @@ target_compile_definitions(pellic_core
         _UNICODE
         WIN32_LEAN_AND_MEAN
         NOMINMAX
+        PELLIC_FILE_VERSION_STRING="${PELLIC_FILE_VERSION}"
 )
 
 if(MSVC)

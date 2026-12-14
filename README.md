@@ -41,7 +41,7 @@ A Microsoft Store (MSIX) build is built from the same sources (see [Microsoft St
 
 ## Usage
 
-Pellic lives in the tray. Left-click the tray icon to show or hide the gallery; right-click for the menu (capture, open gallery, open save folder, settings, exit).
+Pellic lives in the tray. Left-click the tray icon to show or hide the gallery; right-click for the menu (capture, open gallery, open save folder, open log folder, settings, exit).
 
 ### Capture
 
@@ -107,8 +107,9 @@ The shortcuts above are the defaults. Change them in the settings window.
 | Recordings | `Videos\Pellic` | `Videos\Pellic` |
 | Settings (`settings.ini`) | `%LOCALAPPDATA%\Pellic` | `data\` next to `Pellic.exe` |
 | Thumbnail cache | `%LOCALAPPDATA%\Pellic\thumbs` | `data\thumbs` |
+| Diagnostic log and crash dumps | `%LOCALAPPDATA%\Pellic\logs` | `data\logs` |
 
-The uninstaller never deletes captures or settings.
+The log (`pellic.log`, about 2 MB at most) records start, exit and errors with error codes, never what you captured; a crash leaves a dump next to it (the latest five are kept). Nothing is sent anywhere: attach them to a bug report yourself if you like. The uninstaller never deletes captures or settings.
 
 ### Microsoft Store build
 
