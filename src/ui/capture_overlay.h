@@ -128,8 +128,8 @@ private:
     bool probeRequested_ = false;
     int levelsUp_ = 0;        // 0 = smallest kept element, larger = parent (wheel)
     int defaultLevelsUp_ = 0; // level chosen by the last probe answer (window for a small leaf)
-    // Sticky wheel size: set by wheeling away from the default level, cleared at Start
-    // and when a wheel step lands back on the default level (see element_snap.h).
+    // Sticky wheel size: set by wheeling away from the default level, kept across
+    // captures, cleared when a wheel step lands back on the default level (see element_snap.h).
     StickySizeTarget stickyTarget_;
     // Last probe answer's anchor snapshot for chainHwnd_ (local sibling hit-testing while
     // the next answer is in flight); cleared with the chain, never kept past the overlay.

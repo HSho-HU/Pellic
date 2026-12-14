@@ -754,7 +754,6 @@ bool CaptureOverlay::Start(
     defaultLevelsUp_ = 0;
     snapshot_ = ElementSnapshot{};
     snapshotHwnd_ = nullptr;
-    stickyTarget_ = StickySizeTarget{};  // cleared when the overlay starts
     probeRequested_ = false;
     dragRect_ = {};
     prevSelLocal_ = {};
@@ -1641,7 +1640,7 @@ void CaptureOverlay::CleanupResources() noexcept {
     snapshot_.entries.shrink_to_fit();
     snapshot_.anchorPath.shrink_to_fit();
     snapshotHwnd_ = nullptr;
-    stickyTarget_ = StickySizeTarget{};
+    // stickyTarget_ is kept: the wheel size carries over to the next capture.
     chainHwnd_ = nullptr;
     notifyHwnd_ = nullptr;
     gdiplusScope_.reset();

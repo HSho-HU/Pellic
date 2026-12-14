@@ -243,8 +243,8 @@ RECT RectForLevelsUp(const ElementChain& chain, int levelsUp);
 // level containing the cursor whose size is closest to the target, comparing width
 // and height on a log scale (so 2x and 1/2x are equidistant); ties prefer the inner
 // level. The target survives leaving the rectangle, the window and the display; it is
-// cleared only at overlay start and when a wheel step lands back on the default level
-// at the wheel point. Without a target, ResolveLevelsUp is the default rule above.
+// kept across captures while the tray runs, and cleared only when a wheel step lands
+// back on the default level at the wheel point. Without a target, ResolveLevelsUp is the default rule above.
 struct StickySizeTarget {
     bool active = false;
     int width = 0;
