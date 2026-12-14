@@ -765,6 +765,7 @@ bool CaptureOverlay::Start(
     // resolved highlight. Every other initial target (desktop, taskbar, a window without
     // an HWND, regions off) needs no probe answer and is shown at the end of Start.
     active_ = true;
+    previousForeground_ = ::GetForegroundWindow();
     hwnd_ = ::CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kOverlayClassName,
@@ -1710,7 +1711,15 @@ void CaptureOverlay::Finish(CaptureResult result) {
         hwnd_ = nullptr;
         ::SetWindowLongPtrW(hwndToDestroy, GWLP_USERDATA, 0);
         ::DestroyWindow(hwndToDestroy);
+        // Destroying the active overlay lets Windows activate an arbitrary window (often
+        // one far down the z-order, e.g. Explorer); hand the focus back to the window
+        // that had it before the capture instead.
+        HWND prev = previousForeground_;
+        if (prev && ::IsWindow(prev) && ::IsWindowVisible(prev) && !::IsIconic(prev)) {
+            ::SetForegroundWindow(prev);
+        }
     }
+    previousForeground_ = nullptr;
 
     CleanupResources();
     finishing_ = false;

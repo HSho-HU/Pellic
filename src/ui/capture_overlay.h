@@ -145,6 +145,7 @@ private:
 
     HWND hwnd_ = nullptr;
     HWND notifyHwnd_ = nullptr;
+    HWND previousForeground_ = nullptr;  // foreground before the overlay; refocused when it closes
     RECT virtualRect_{};
     std::vector<WindowSnapRect> windows_;
 
