@@ -2127,8 +2127,8 @@ bool CaptureOverlay::ApplyElementResult() {
         // The reveal path is unchanged (the first answer above was served first and
         // revealed the overlay); only now does the background collection of the other
         // visible windows start, nearest first. One batch per capture: a real probe
-        // request preempts it in the helper, and windows it never reaches (or times
-        // out on) keep the normal probe path on entry.
+        // request only pauses it in the helper (resumed after a short idle gap), and
+        // windows it gives up on (or times out on) keep the normal probe path on entry.
         prefetchRequested_ = true;
         probe_.RequestPrefetch(windows_, cursorScreenPt_, chainHwnd_);
     }
