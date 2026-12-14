@@ -103,7 +103,8 @@ enum class DragMode {
     CropCreate,
     CropAdjust,
     CropButton,
-    ToolbarButton
+    ToolbarButton,
+    EditAnnotation
 };
 
 enum class CropHandle {
@@ -146,6 +147,79 @@ RECT ClampRectToImage(RECT rc, int imgW, int imgH) noexcept {
 
 bool RectEquals(const RECT& a, const RECT& b) noexcept {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+// Applies a resize-handle drag (current image point curIx/curIy) to rc, keeping at least
+// minSize on each side. Shared by the crop rectangle and annotation resizing.
+template <typename Handle>
+RECT ResizeRectByHandle(RECT rc, Handle handle, int curIx, int curIy, int minSize) noexcept {
+    switch (handle) {
+    case Handle::TopLeft:
+        rc.left = (std::min)(curIx, static_cast<int>(rc.right) - minSize);
+        rc.top = (std::min)(curIy, static_cast<int>(rc.bottom) - minSize);
+        break;
+    case Handle::Top:
+        rc.top = (std::min)(curIy, static_cast<int>(rc.bottom) - minSize);
+        break;
+    case Handle::TopRight:
+        rc.right = (std::max)(curIx, static_cast<int>(rc.left) + minSize);
+        rc.top = (std::min)(curIy, static_cast<int>(rc.bottom) - minSize);
+        break;
+    case Handle::Right:
+        rc.right = (std::max)(curIx, static_cast<int>(rc.left) + minSize);
+        break;
+    case Handle::BottomRight:
+        rc.right = (std::max)(curIx, static_cast<int>(rc.left) + minSize);
+        rc.bottom = (std::max)(curIy, static_cast<int>(rc.top) + minSize);
+        break;
+    case Handle::Bottom:
+        rc.bottom = (std::max)(curIy, static_cast<int>(rc.top) + minSize);
+        break;
+    case Handle::BottomLeft:
+        rc.left = (std::min)(curIx, static_cast<int>(rc.right) - minSize);
+        rc.bottom = (std::max)(curIy, static_cast<int>(rc.top) + minSize);
+        break;
+    case Handle::Left:
+        rc.left = (std::min)(curIx, static_cast<int>(rc.right) - minSize);
+        break;
+    default:
+        break;
+    }
+    return rc;
+}
+
+// Whether image point (fx, fy) hits an annotation: filled shapes and mosaics anywhere
+// inside their own area, outlines only near their stroke (tol image px around it), so
+// clicks inside an outline still reach what is below.
+bool AnnotationContainsPoint(const EditorAnnotation& ann, double fx, double fy, double tol) noexcept {
+    const RECT rc = NormalizeRect(ann.bounds);
+    const double l = rc.left, t = rc.top, r = rc.right, b = rc.bottom;
+    const bool solid = ann.kind == EditorTool::Mosaic || ann.filled;
+    const bool ellipse = ann.kind == EditorTool::Ellipse || (ann.kind == EditorTool::Mosaic && ann.ellipse);
+    const double half = solid ? 0.0 : (static_cast<double>((std::max)(1, ann.strokeWidth)) * 0.5 + tol);
+    if (fx < l - half - tol || fx > r + half + tol || fy < t - half - tol || fy > b + half + tol) {
+        return false;
+    }
+    if (!ellipse) {
+        if (solid) {
+            return fx >= l && fx <= r && fy >= t && fy <= b;
+        }
+        const bool insideInner = fx > l + half && fx < r - half && fy > t + half && fy < b - half;
+        return !insideInner;
+    }
+    const double cx = (l + r) * 0.5, cy = (t + b) * 0.5;
+    const double rx = (std::max)(0.5, (r - l) * 0.5), ry = (std::max)(0.5, (b - t) * 0.5);
+    const auto norm = [&](double ex, double ey) {
+        const double dx = (fx - cx) / ex, dy = (fy - cy) / ey;
+        return dx * dx + dy * dy;
+    };
+    if (solid) {
+        return norm(rx, ry) <= 1.0;
+    }
+    if (norm(rx + half, ry + half) > 1.0) {
+        return false;
+    }
+    return rx <= half || ry <= half || norm(rx - half, ry - half) >= 1.0;
 }
 
 std::wstring ExtractFileName(const std::wstring& path) {
@@ -266,6 +340,12 @@ struct EditorWindow::Impl {
     RECT cropCancelRect{};
     CropButtonId hoverCropButton = CropButtonId::None;
     CropButtonId pressedCropButton = CropButtonId::None;
+
+    // Selected annotation (click to select; drag its body to move, its handles to resize).
+    // Only annotations of this editing session: saved files are flat images.
+    int selectedAnnotation = -1;
+    CropHandle annotationHandle = CropHandle::None;
+    RECT dragStartAnnotationBounds{};
 
     // Toolbar state
     std::array<ToolbarButtonInfo, static_cast<size_t>(ToolbarItemId::Count)> toolbarItems{};
@@ -775,6 +855,16 @@ struct EditorWindow::Impl {
         if (currentTool == tool) {
             return;
         }
+        if (dragMode == DragMode::EditAnnotation) {
+            FinishAnnotationEdit();
+            dragMode = DragMode::None;
+            if (::GetCapture() == hwnd) {
+                ::ReleaseCapture();
+            }
+        }
+        if (tool == EditorTool::Crop) {
+            selectedAnnotation = -1;
+        }
         if (dragMode == DragMode::DrawShape || dragMode == DragMode::DrawMosaic ||
             dragMode == DragMode::CropCreate || dragMode == DragMode::CropAdjust) {
             dragMode = DragMode::None;
@@ -825,6 +915,7 @@ struct EditorWindow::Impl {
         }
         annotations = std::move(prev.annotations);
         dirty = prev.dirty;
+        selectedAnnotation = -1;
 
         redoStack.push_back(std::move(redoEntry));
         TrimHistoryMemory();
@@ -855,6 +946,7 @@ struct EditorWindow::Impl {
         }
         annotations = std::move(next.annotations);
         dirty = next.dirty;
+        selectedAnnotation = -1;
 
         undoStack.push_back(std::move(undoEntry));
         TrimHistoryMemory();
@@ -890,6 +982,7 @@ struct EditorWindow::Impl {
         PushUndoCropStep(std::move(baseImage));
         baseImage = std::move(cropped);
         annotations.clear();
+        selectedAnnotation = -1;
         hasCropRect = false;
         cropRect = RECT{};
         hoverCropButton = CropButtonId::None;
@@ -1148,40 +1241,159 @@ struct EditorWindow::Impl {
 
         const int curIx = std::clamp(static_cast<int>(std::lround(curFx)), 0, imgW);
         const int curIy = std::clamp(static_cast<int>(std::lround(curFy)), 0, imgH);
-
-        switch (activeCropHandle) {
-        case CropHandle::TopLeft:
-            rc.left = (std::min)(curIx, static_cast<int>(rc.right) - minSize);
-            rc.top = (std::min)(curIy, static_cast<int>(rc.bottom) - minSize);
-            break;
-        case CropHandle::Top:
-            rc.top = (std::min)(curIy, static_cast<int>(rc.bottom) - minSize);
-            break;
-        case CropHandle::TopRight:
-            rc.right = (std::max)(curIx, static_cast<int>(rc.left) + minSize);
-            rc.top = (std::min)(curIy, static_cast<int>(rc.bottom) - minSize);
-            break;
-        case CropHandle::Right:
-            rc.right = (std::max)(curIx, static_cast<int>(rc.left) + minSize);
-            break;
-        case CropHandle::BottomRight:
-            rc.right = (std::max)(curIx, static_cast<int>(rc.left) + minSize);
-            rc.bottom = (std::max)(curIy, static_cast<int>(rc.top) + minSize);
-            break;
-        case CropHandle::Bottom:
-            rc.bottom = (std::max)(curIy, static_cast<int>(rc.top) + minSize);
-            break;
-        case CropHandle::BottomLeft:
-            rc.left = (std::min)(curIx, static_cast<int>(rc.right) - minSize);
-            rc.bottom = (std::max)(curIy, static_cast<int>(rc.top) + minSize);
-            break;
-        case CropHandle::Left:
-            rc.left = (std::min)(curIx, static_cast<int>(rc.right) - minSize);
-            break;
-        default:
-            break;
-        }
+        rc = ResizeRectByHandle(rc, activeCropHandle, curIx, curIy, minSize);
         cropRect = ClampRectToImage(rc, imgW, imgH);
+    }
+
+    bool HasSelectedAnnotation() const noexcept {
+        return selectedAnnotation >= 0 && selectedAnnotation < static_cast<int>(annotations.size());
+    }
+
+    // Topmost annotation under the client point, or -1.
+    int HitTestAnnotation(POINT pt) const noexcept {
+        if (annotations.empty() || baseImage.Empty()) {
+            return -1;
+        }
+        double fx = 0.0;
+        double fy = 0.0;
+        ScreenToImageFloat(pt.x, pt.y, fx, fy);
+        const double z = (zoom > 0.0001f) ? static_cast<double>(zoom) : 1.0;
+        const double tol = static_cast<double>(Scaled(4)) / z;
+        for (int i = static_cast<int>(annotations.size()) - 1; i >= 0; --i) {
+            const auto& ann = annotations[static_cast<size_t>(i)];
+            if (ann.kind == EditorTool::View || ann.kind == EditorTool::Crop) {
+                continue;
+            }
+            if (AnnotationContainsPoint(ann, fx, fy, tol)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // Resize handle of the selected annotation under the client point.
+    CropHandle HitTestAnnotationHandle(POINT pt) const noexcept {
+        if (!HasSelectedAnnotation() || currentTool == EditorTool::Crop) {
+            return CropHandle::None;
+        }
+        const RECT screen = ImageToScreenRect(NormalizeRect(annotations[static_cast<size_t>(selectedAnnotation)].bounds));
+        const int radius = Scaled(7);
+        const auto centers = CropHandleCenters(screen);
+        constexpr std::array<CropHandle, 8> handles = {
+            CropHandle::TopLeft,
+            CropHandle::Top,
+            CropHandle::TopRight,
+            CropHandle::Right,
+            CropHandle::BottomRight,
+            CropHandle::Bottom,
+            CropHandle::BottomLeft,
+            CropHandle::Left};
+        for (size_t i = 0; i < centers.size(); ++i) {
+            if (std::abs(pt.x - centers[i].x) <= radius && std::abs(pt.y - centers[i].y) <= radius) {
+                return handles[i];
+            }
+        }
+        return CropHandle::None;
+    }
+
+    // Mouse down on the canvas (outside Crop): a handle of the selected annotation resizes
+    // it, any annotation body selects and moves it. Clicking elsewhere clears the selection
+    // and returns false so the tool's own action (draw / pan) runs.
+    bool TryBeginAnnotationEdit(POINT pt) {
+        if (currentTool == EditorTool::Crop || spaceDown) {
+            return false;
+        }
+        CropHandle handle = HitTestAnnotationHandle(pt);
+        if (handle == CropHandle::None) {
+            const int hit = HitTestAnnotation(pt);
+            if (hit < 0) {
+                if (HasSelectedAnnotation()) {
+                    selectedAnnotation = -1;
+                    Invalidate();
+                }
+                return false;
+            }
+            selectedAnnotation = hit;
+            handle = CropHandle::Move;
+        }
+        dragMode = DragMode::EditAnnotation;
+        annotationHandle = handle;
+        dragStartAnnotationBounds = NormalizeRect(annotations[static_cast<size_t>(selectedAnnotation)].bounds);
+        ScreenToImageFloat(pt.x, pt.y, dragStartImgFloatX, dragStartImgFloatY);
+        ::SetCapture(hwnd);
+        Invalidate();
+        return true;
+    }
+
+    void UpdateAnnotationFromDrag(POINT currentClient) {
+        if (!HasSelectedAnnotation()) {
+            return;
+        }
+        double curFx = 0.0;
+        double curFy = 0.0;
+        ScreenToImageFloat(currentClient.x, currentClient.y, curFx, curFy);
+        const int imgW = baseImage.Width();
+        const int imgH = baseImage.Height();
+        RECT rc = dragStartAnnotationBounds;
+        if (annotationHandle == CropHandle::Move) {
+            const int w = static_cast<int>(rc.right - rc.left);
+            const int h = static_cast<int>(rc.bottom - rc.top);
+            int dx = static_cast<int>(std::lround(curFx - dragStartImgFloatX));
+            int dy = static_cast<int>(std::lround(curFy - dragStartImgFloatY));
+            dx = std::clamp(dx, -static_cast<int>(rc.left), (std::max)(0, imgW - static_cast<int>(rc.right)));
+            dy = std::clamp(dy, -static_cast<int>(rc.top), (std::max)(0, imgH - static_cast<int>(rc.bottom)));
+            rc.left += dx;
+            rc.top += dy;
+            rc.right = rc.left + w;
+            rc.bottom = rc.top + h;
+        } else {
+            const int curIx = std::clamp(static_cast<int>(std::lround(curFx)), 0, imgW);
+            const int curIy = std::clamp(static_cast<int>(std::lround(curFy)), 0, imgH);
+            rc = ClampRectToImage(ResizeRectByHandle(rc, annotationHandle, curIx, curIy, 2), imgW, imgH);
+        }
+        auto& bounds = annotations[static_cast<size_t>(selectedAnnotation)].bounds;
+        if (!RectEquals(bounds, rc)) {
+            bounds = rc;
+            RebuildPreview();
+        }
+    }
+
+    // Mouse up after an annotation drag: one undo step for the whole move / resize.
+    void FinishAnnotationEdit() {
+        if (!HasSelectedAnnotation()) {
+            return;
+        }
+        auto& bounds = annotations[static_cast<size_t>(selectedAnnotation)].bounds;
+        const RECT finalBounds = bounds;
+        if (RectEquals(finalBounds, dragStartAnnotationBounds)) {
+            return;
+        }
+        bounds = dragStartAnnotationBounds;
+        PushUndoAnnotationStep();
+        annotations[static_cast<size_t>(selectedAnnotation)].bounds = finalBounds;
+        dirty = true;
+        RebuildPreview();
+        UpdateToolbarLayout();
+        UpdateWindowTitle();
+    }
+
+    void PaintAnnotationSelection(Gdiplus::Graphics& g) const {
+        if (!HasSelectedAnnotation() || currentTool == EditorTool::Crop) {
+            return;
+        }
+        const RECT screen = ImageToScreenRect(NormalizeRect(annotations[static_cast<size_t>(selectedAnnotation)].bounds));
+        Gdiplus::Pen framePen(theme::ToGdiplusColor(theme::kAccent, 230), 1.2f * dpiScale);
+        framePen.SetDashStyle(Gdiplus::DashStyleDash);
+        g.DrawRectangle(&framePen, theme::ToGdiplusRectF(screen));
+        const float hSize = 7.0f * dpiScale;
+        Gdiplus::SolidBrush hFill(Gdiplus::Color(255, 255, 255, 255));
+        Gdiplus::Pen hBorder(theme::ToGdiplusColor(theme::kAccent), 1.4f * dpiScale);
+        for (const POINT& c : CropHandleCenters(screen)) {
+            const float hx = static_cast<float>(c.x) - hSize * 0.5f;
+            const float hy = static_cast<float>(c.y) - hSize * 0.5f;
+            g.FillRectangle(&hFill, hx, hy, hSize, hSize);
+            g.DrawRectangle(&hBorder, hx, hy, hSize, hSize);
+        }
     }
 
     bool TryBeginToolbarButtonPress(POINT pt) {
@@ -1208,6 +1420,31 @@ struct EditorWindow::Impl {
                 return ::LoadCursorW(nullptr, IDC_HAND);
             }
             return ::LoadCursorW(nullptr, IDC_ARROW);
+        }
+        if (dragMode == DragMode::EditAnnotation || (currentTool != EditorTool::Crop && dragMode == DragMode::None)) {
+            const CropHandle handle =
+                (dragMode == DragMode::EditAnnotation) ? annotationHandle : HitTestAnnotationHandle(pt);
+            switch (handle) {
+            case CropHandle::TopLeft:
+            case CropHandle::BottomRight:
+                return ::LoadCursorW(nullptr, IDC_SIZENWSE);
+            case CropHandle::TopRight:
+            case CropHandle::BottomLeft:
+                return ::LoadCursorW(nullptr, IDC_SIZENESW);
+            case CropHandle::Top:
+            case CropHandle::Bottom:
+                return ::LoadCursorW(nullptr, IDC_SIZENS);
+            case CropHandle::Left:
+            case CropHandle::Right:
+                return ::LoadCursorW(nullptr, IDC_SIZEWE);
+            case CropHandle::Move:
+                return ::LoadCursorW(nullptr, IDC_SIZEALL);
+            default:
+                break;
+            }
+            if (HitTestAnnotation(pt) >= 0) {
+                return ::LoadCursorW(nullptr, IDC_SIZEALL);
+            }
         }
         if (currentTool == EditorTool::View) {
             return ::LoadCursorW(nullptr, IDC_HAND);
@@ -1912,6 +2149,8 @@ struct EditorWindow::Impl {
 
                 if (currentTool == EditorTool::Crop) {
                     PaintCropOverlay(g, imgScreen, canvas);
+                } else {
+                    PaintAnnotationSelection(g);
                 }
 
                 g.ResetClip();
@@ -1939,6 +2178,7 @@ struct EditorWindow::Impl {
         cachedPreview.Reset();
         backBuffer.Reset();
         annotations.clear();
+        selectedAnnotation = -1;
         undoStack.clear();
         redoStack.clear();
         gdipScope.reset();
@@ -2067,6 +2307,11 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             impl->Invalidate();
             return 0;
         }
+        if (impl->dragMode == DragMode::EditAnnotation) {
+            impl->UpdateAnnotationFromDrag(pt);
+            impl->Invalidate();
+            return 0;
+        }
         if (impl->dragMode == DragMode::DrawShape || impl->dragMode == DragMode::DrawMosaic) {
             const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
             impl->dragPreviewRect = impl->ComputeDragRect(pt, shift);
@@ -2146,6 +2391,11 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
         }
 
+        if (impl->TryBeginAnnotationEdit(pt)) {
+            ::SetCursor(impl->DesiredCursorAt(pt));
+            return 0;
+        }
+
         if (impl->spaceDown || impl->currentTool == EditorTool::View) {
             impl->dragMode = DragMode::Pan;
             impl->panByMiddleButton = false;
@@ -2205,6 +2455,25 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         return 0;
     }
 
+    case WM_RBUTTONDOWN:
+        // Right click drops the annotation selection (and cancels a move / resize in progress).
+        if (impl->dragMode == DragMode::EditAnnotation) {
+            if (impl->HasSelectedAnnotation()) {
+                impl->annotations[static_cast<size_t>(impl->selectedAnnotation)].bounds =
+                    impl->dragStartAnnotationBounds;
+                impl->RebuildPreview();
+            }
+            impl->dragMode = DragMode::None;
+            if (::GetCapture() == hwnd) {
+                ::ReleaseCapture();
+            }
+        }
+        if (impl->selectedAnnotation >= 0) {
+            impl->selectedAnnotation = -1;
+            impl->Invalidate();
+        }
+        return 0;
+
     case WM_LBUTTONUP: {
         const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         const DragMode finishedMode = impl->dragMode;
@@ -2224,6 +2493,12 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         if (::GetCapture() == hwnd) {
             ::ReleaseCapture();
+        }
+
+        if (finishedMode == DragMode::EditAnnotation) {
+            impl->FinishAnnotationEdit();
+            impl->Invalidate();
+            return 0;
         }
 
         if (finishedMode == DragMode::ToolbarButton) {
@@ -2262,6 +2537,7 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 ann.filled = (impl->shapeStyle == ShapeStyle::Fill);
                 impl->PushUndoAnnotationStep();
                 impl->annotations.push_back(ann);
+                impl->selectedAnnotation = static_cast<int>(impl->annotations.size()) - 1;
                 impl->dirty = true;
                 impl->RebuildPreview();
                 impl->UpdateToolbarLayout();
@@ -2282,6 +2558,7 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 ann.ellipse = (impl->currentTool == EditorTool::Ellipse);
                 impl->PushUndoAnnotationStep();
                 impl->annotations.push_back(ann);
+                impl->selectedAnnotation = static_cast<int>(impl->annotations.size()) - 1;
                 impl->dirty = true;
                 impl->RebuildPreview();
                 impl->UpdateToolbarLayout();
@@ -2330,6 +2607,9 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
 
     case WM_CAPTURECHANGED:
+        if (impl->dragMode == DragMode::EditAnnotation) {
+            impl->FinishAnnotationEdit();
+        }
         if (impl->dragMode != DragMode::None ||
             impl->hasDragPreviewRect ||
             impl->pressedToolbarItem != -1 ||
@@ -2469,6 +2749,11 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     if (impl->dragMode == DragMode::CropAdjust) {
                         impl->cropRect = impl->dragStartCropRect;
                     }
+                    if (impl->dragMode == DragMode::EditAnnotation && impl->HasSelectedAnnotation()) {
+                        impl->annotations[static_cast<size_t>(impl->selectedAnnotation)].bounds =
+                            impl->dragStartAnnotationBounds;
+                        impl->RebuildPreview();
+                    }
                     impl->dragMode = DragMode::None;
                     impl->panByMiddleButton = false;
                     impl->hasDragPreviewRect = false;
@@ -2487,6 +2772,11 @@ LRESULT CALLBACK EditorWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 }
                 if (impl->currentTool == EditorTool::Crop && impl->hasCropRect) {
                     impl->CancelPendingCrop();
+                    return 0;
+                }
+                if (impl->HasSelectedAnnotation()) {
+                    impl->selectedAnnotation = -1;
+                    impl->Invalidate();
                     return 0;
                 }
                 if (impl->currentTool != EditorTool::View) {

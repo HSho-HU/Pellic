@@ -85,6 +85,7 @@ The shortcuts above are the defaults. Change them in the settings window.
 | --- | --- |
 | `V` or `H` / `C` / `R` / `E` / `M` | View / crop / rectangle / ellipse / mosaic style (rectangle or ellipse) |
 | `Shift` while dragging | Constrain to a square or circle |
+| Click a shape, drag it / its handles | Move / resize it (right-click or `Esc` deselects) |
 | Mouse wheel | Zoom |
 | `Space`+drag, middle-drag | Pan |
 | `0` / `Ctrl`+`0` | Fit to window |

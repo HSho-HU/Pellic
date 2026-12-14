@@ -2780,6 +2780,58 @@ void TestEditorWindowLiveE2E(
     dragOnCanvas(imgToClient(48, 44), imgToClient(228, 162));
     ASSERT_TRUE(getWindowTitle().find(L'\u2022') != std::wstring::npos);
 
+    // 1b. The new rectangle is selected: dragging its body moves it, dragging a handle
+    // resizes it, Ctrl+Z undoes the resize, and a right click drops the selection.
+    POINT clientOrigin{0, 0};
+    ::ClientToScreen(hwnd, &clientOrigin);
+    RECT winRc{};
+    ASSERT_TRUE(::GetWindowRect(hwnd, &winRc) != FALSE);
+    auto isRedAt = [&](int ix, int iy) -> bool {
+        PumpMessages(10);
+        const pellic::ImageBuffer shot = CaptureWindowPixels(hwnd);
+        if (shot.Empty()) {
+            return false;
+        }
+        const POINT c = imgToClient(ix, iy);
+        const int x = static_cast<int>(c.x + clientOrigin.x - winRc.left);
+        const int y = static_cast<int>(c.y + clientOrigin.y - winRc.top);
+        if (x < 0 || y < 0 || x >= shot.Width() || y >= shot.Height()) {
+            return false;
+        }
+        const uint8_t* px = shot.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(shot.Stride()) +
+                            static_cast<size_t>(x) * 4;
+        return px[2] >= 170 && px[1] <= 90 && px[0] <= 90;
+    };
+    auto pressCtrl = [&](WPARAM key) {
+        BYTE origKeys[256]{};
+        ::GetKeyboardState(origKeys);
+        BYTE modKeys[256]{};
+        std::memcpy(modKeys, origKeys, sizeof(modKeys));
+        modKeys[VK_CONTROL] = 0x80;
+        modKeys[VK_SHIFT] = 0x00;
+        ::SetKeyboardState(modKeys);
+        ::SendMessageW(hwnd, WM_KEYDOWN, key, 0);
+        ::SetKeyboardState(origKeys);
+        PumpMessages(20);
+    };
+    ASSERT_TRUE(isRedAt(138, 103));
+    dragOnCanvas(imgToClient(138, 103), imgToClient(138, 303));
+    ASSERT_TRUE(!isRedAt(138, 103));
+    ASSERT_TRUE(isRedAt(138, 303));
+    ASSERT_TRUE(!isRedAt(270, 380));
+    dragOnCanvas(imgToClient(228, 362), imgToClient(300, 392));
+    ASSERT_TRUE(isRedAt(270, 380));
+    {
+        const POINT empty = imgToClient(600, 30);
+        ::SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(empty.x, empty.y));
+        ::SendMessageW(hwnd, WM_RBUTTONUP, 0, MAKELPARAM(empty.x, empty.y));
+        PumpMessages(10);
+    }
+    ASSERT_TRUE(isRedAt(270, 380));
+    pressCtrl('Z');
+    ASSERT_TRUE(!isRedAt(270, 380));
+    ASSERT_TRUE(isRedAt(138, 303));
+
     // 2. Mosaic style ('M' keeps the Rectangle tool) and drag a rectangular mosaic
     ::SendMessageW(hwnd, WM_KEYDOWN, 'M', 0);
     PumpMessages(10);
