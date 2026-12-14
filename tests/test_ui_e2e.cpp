@@ -28,6 +28,7 @@
 #include "ui/capture_overlay.h"
 #include "ui/editor_window.h"
 #include "ui/gallery_window.h"
+#include "ui/settings_layout.h"
 #include "ui/settings_window.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
@@ -2097,29 +2098,91 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, settingsPng));
     ASSERT_TRUE(std::filesystem::exists(settingsPng));
 
+    // The window never exceeds its monitor's work area.
+    {
+        HMONITOR mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        ASSERT_TRUE(mon != nullptr);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        ASSERT_TRUE(::GetMonitorInfoW(mon, &mi) != FALSE);
+        RECT winRcTmp{};
+        ASSERT_TRUE(::GetWindowRect(hwnd, &winRcTmp) != FALSE);
+        ASSERT_TRUE(winRcTmp.bottom - winRcTmp.top <= mi.rcWork.bottom - mi.rcWork.top);
+        ASSERT_TRUE(winRcTmp.right - winRcTmp.left <= mi.rcWork.right - mi.rcWork.left);
+    }
+
     RECT clientRc{};
     ASSERT_TRUE(::GetClientRect(hwnd, &clientRc) != FALSE);
-    const int clientW = static_cast<int>(clientRc.right - clientRc.left);
+    int clientW = static_cast<int>(clientRc.right - clientRc.left);
+    int clientH = static_cast<int>(clientRc.bottom - clientRc.top);
     const float dpi = pellic::GetWindowDpiScale(hwnd);
+    namespace sl = pellic::settings_layout;
 
-    const int padX = pellic::ScaleDip(16, dpi);
-    const int padTop = pellic::ScaleDip(18, dpi);
-    const int cardH = pellic::ScaleDip(76, dpi);
-    const int cardGap = pellic::ScaleDip(12, dpi);
-    const int cardPadX = pellic::ScaleDip(16, dpi);
+    const int padX = pellic::ScaleDip(sl::kOuterPadXDip, dpi);
+    const int cardPadX = pellic::ScaleDip(sl::kCardPadXDip, dpi);
+    const int toggleW = pellic::ScaleDip(44, dpi);
+    const int toggleX = (clientW - padX) - cardPadX - toggleW / 2;
+    const int rowHpx = pellic::ScaleDip(sl::kRowHeightDip, dpi);
+    const int contentPx = pellic::ScaleDip(sl::ContentHeightDip(), dpi);
 
-    const int inset = pellic::ScaleDip(3, dpi);
-    const int segW = pellic::ScaleDip(42, dpi);
-    const int segGap = pellic::ScaleDip(2, dpi);
-    const int trackW = inset * 2 + 4 * segW + 3 * segGap;
-    const int trackLeft = (clientW - padX) - cardPadX - trackW;
-    const int row1Cy = padTop + 1 * (cardH + cardGap) + cardH / 2;
+    // Tracked mirror of the window's scroll offset (only keyboard/wheel/drag
+    // actions below change it, and each updates this mirror deterministically).
+    int scrollPxNow = 0;
+    auto rowCenterY = [&](int row) {
+        return pellic::ScaleDip(sl::SettingRowTopDip(row), dpi) + rowHpx / 2 - scrollPxNow;
+    };
 
     auto clickAt = [&](int x, int y) {
         ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
         ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
         PumpMessages(20);
     };
+
+    auto refreshClient = [&]() {
+        RECT rc{};
+        ::GetClientRect(hwnd, &rc);
+        clientW = static_cast<int>(rc.right - rc.left);
+        clientH = static_cast<int>(rc.bottom - rc.top);
+        if (contentPx <= clientH) {
+            scrollPxNow = 0;
+        } else if (scrollPxNow > contentPx - clientH) {
+            scrollPxNow = contentPx - clientH;
+        }
+    };
+
+    auto scrollToTop = [&]() {
+        ::SendMessageW(hwnd, WM_KEYDOWN, VK_HOME, 0);
+        PumpMessages(20);
+        scrollPxNow = 0;
+    };
+
+    auto scrollToBottom = [&]() {
+        ::SendMessageW(hwnd, WM_KEYDOWN, VK_END, 0);
+        PumpMessages(20);
+        scrollPxNow = (std::max)(0, contentPx - clientH);
+    };
+
+    // Click a row's toggle, scrolling it into view first when it is off-screen.
+    auto clickRowToggle = [&](int row) {
+        int y = rowCenterY(row);
+        if (y < 0 || y >= clientH) {
+            const int contentCy = pellic::ScaleDip(sl::SettingRowTopDip(row), dpi) + rowHpx / 2;
+            if (contentCy - scrollPxNow >= clientH) {
+                scrollToBottom();
+            } else {
+                scrollToTop();
+            }
+            y = rowCenterY(row);
+        }
+        clickAt(toggleX, y);
+    };
+
+    const int inset = pellic::ScaleDip(3, dpi);
+    const int segW = pellic::ScaleDip(42, dpi);
+    const int segGap = pellic::ScaleDip(2, dpi);
+    const int trackW = inset * 2 + 4 * segW + 3 * segGap;
+    const int trackLeft = (clientW - padX) - cardPadX - trackW;
+    const int row1Cy = rowCenterY(1);
 
     // Click "5秒" segment (index 0)
     clickAt(trackLeft + inset + segW / 2, row1Cy);
@@ -2132,38 +2195,113 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     ASSERT_EQ(lastSettings.galleryAutoHideMs, 0u);
 
     // Click startup toggle on row 2
-    const int toggleW = pellic::ScaleDip(44, dpi);
-    const int toggleX = (clientW - padX) - cardPadX - toggleW / 2;
-    const int row2Cy = padTop + 2 * (cardH + cardGap) + cardH / 2;
-    clickAt(toggleX, row2Cy);
+    clickRowToggle(2);
     ASSERT_EQ(changedCount, 3);
     ASSERT_TRUE(lastSettings.launchAtStartup);
 
-    // Nested snap toggles (rows 4/5/6): the regions toggle is inert while the master
-    // snap toggle is off, and the small-elements toggle is inert while regions is off.
-    const int row4Cy = padTop + 4 * (cardH + cardGap) + cardH / 2;
-    const int row5Cy = padTop + 5 * (cardH + cardGap) + cardH / 2;
-    const int row6Cy = padTop + 6 * (cardH + cardGap) + cardH / 2;
+    // Nested snap toggles (rows 4/5/6 in the snap card): the regions toggle is inert
+    // while the master snap toggle is off, and the small-elements toggle is inert
+    // while regions is off.
     ASSERT_TRUE(lastSettings.snapEnabled && lastSettings.snapRegions && lastSettings.snapSmallElements);
-    clickAt(toggleX, row4Cy);
+    clickRowToggle(4);
     ASSERT_EQ(changedCount, 4);
     ASSERT_TRUE(!lastSettings.snapEnabled);
-    clickAt(toggleX, row5Cy);
+    clickRowToggle(5);
     ASSERT_EQ(changedCount, 4);
-    clickAt(toggleX, row4Cy);
+    clickRowToggle(4);
     ASSERT_EQ(changedCount, 5);
     ASSERT_TRUE(lastSettings.snapEnabled);
-    clickAt(toggleX, row5Cy);
+    clickRowToggle(5);
     ASSERT_EQ(changedCount, 6);
     ASSERT_TRUE(!lastSettings.snapRegions);
-    clickAt(toggleX, row6Cy);
+    clickRowToggle(6);
     ASSERT_EQ(changedCount, 6);
-    clickAt(toggleX, row5Cy);
+    clickRowToggle(5);
     ASSERT_EQ(changedCount, 7);
     ASSERT_TRUE(lastSettings.snapRegions);
-    clickAt(toggleX, row6Cy);
+    clickRowToggle(6);
     ASSERT_EQ(changedCount, 8);
     ASSERT_TRUE(!lastSettings.snapSmallElements);
+
+    scrollToTop();
+
+    // Shrink the window so the content overflows and scrolling is required.
+    RECT winBefore{};
+    ASSERT_TRUE(::GetWindowRect(hwnd, &winBefore) != FALSE);
+    RECT clientBefore{};
+    ASSERT_TRUE(::GetClientRect(hwnd, &clientBefore) != FALSE);
+    const int targetClientH = pellic::ScaleDip(400, dpi);
+    const int newWinH = (winBefore.bottom - winBefore.top) - (clientBefore.bottom - clientBefore.top) + targetClientH;
+    ASSERT_TRUE(::SetWindowPos(
+                    hwnd, nullptr, winBefore.left, winBefore.top, winBefore.right - winBefore.left, newWinH,
+                    SWP_NOZORDER) != FALSE);
+    PumpMessages(60);
+    refreshClient();
+    ASSERT_TRUE(clientH < contentPx);
+    ASSERT_EQ(scrollPxNow, 0);
+
+    // Mouse wheel: two notches down, then click the lossless toggle (row 3) at
+    // its scrolled offset.
+    {
+        POINT center{clientW / 2, clientH / 2};
+        ASSERT_TRUE(::ClientToScreen(hwnd, &center) != FALSE);
+        for (int i = 0; i < 2; ++i) {
+            ::SendMessageW(
+                hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-120)), MAKELPARAM(center.x, center.y));
+        }
+        PumpMessages(20);
+        scrollPxNow = 2 * pellic::ScaleDip(sl::kWheelStepDip, dpi);
+    }
+    clickAt(toggleX, rowCenterY(3));
+    ASSERT_EQ(changedCount, 9);
+    ASSERT_TRUE(lastSettings.imageFormat == pellic::ImageFormat::Png);
+
+    // End key: the last hotkey row must be reachable at the bottom.
+    scrollToBottom();
+    const std::wstring scrolledPng = (screenshotsDir / L"settings_scrolled.png").wstring();
+    ASSERT_TRUE(SaveWindowSnapshotPng(hwnd, scrolledPng));
+    ASSERT_TRUE(std::filesystem::exists(scrolledPng));
+
+    const int hotkeyRow5Cy = pellic::ScaleDip(sl::HotkeyRowTopDip(5), dpi) +
+                             pellic::ScaleDip(sl::kHotkeyRowDip, dpi) / 2 - scrollPxNow;
+    ASSERT_TRUE(hotkeyRow5Cy >= 0 && hotkeyRow5Cy < clientH);
+    // Field center X (mirrors GetHotkeyFieldRect in settings_window.cpp).
+    const int resetSize = pellic::ScaleDip(24, dpi);
+    const int resetRight = (clientW - padX) - cardPadX + pellic::ScaleDip(4, dpi);
+    const int fieldRight = (resetRight - resetSize) - pellic::ScaleDip(6, dpi);
+    const int fieldCenterX = fieldRight - pellic::ScaleDip(150, dpi) / 2;
+    clickAt(fieldCenterX, hotkeyRow5Cy);  // begins key capture on the last row
+    ASSERT_TRUE(settingsWnd.IsOpen());
+    ::SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);  // cancels capture, must not close
+    PumpMessages(20);
+    ASSERT_TRUE(settingsWnd.IsOpen());
+    ASSERT_EQ(changedCount, 9);
+
+    // Scrollbar drag: grab the thumb (at the bottom after End) and drag it up.
+    {
+        const int trackTop = pellic::ScaleDip(4, dpi);
+        const int trackH = clientH - 2 * pellic::ScaleDip(4, dpi);
+        const int minThumb = pellic::ScaleDip(24, dpi);
+        const int thumbH = sl::ScrollThumbSizePx(trackH, contentPx, clientH, minThumb);
+        const int thumbTop = sl::ScrollThumbTopPx(trackTop, trackH, contentPx, clientH, scrollPxNow, minThumb);
+        const int thumbCenterX = clientW - pellic::ScaleDip(4, dpi) - pellic::ScaleDip(6, dpi) / 2;
+        const int grabY = thumbTop + thumbH / 2;
+        const int dragY = trackTop + pellic::ScaleDip(10, dpi);
+        ::SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(thumbCenterX, grabY));
+        ::SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(thumbCenterX, dragY));
+        ::SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(thumbCenterX, dragY));
+        PumpMessages(20);
+        scrollToTop();  // thumb near the top; Home makes the offset exact
+    }
+    clickRowToggle(2);  // startup back off, at scroll 0
+    ASSERT_EQ(changedCount, 10);
+    ASSERT_TRUE(!lastSettings.launchAtStartup);
+
+    // Restore the original window height.
+    ::SetWindowPos(
+        hwnd, nullptr, winBefore.left, winBefore.top, winBefore.right - winBefore.left,
+        winBefore.bottom - winBefore.top, SWP_NOZORDER);
+    PumpMessages(40);
 
     settingsWnd.CloseAndRelease();
     PumpMessages(20);

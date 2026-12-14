@@ -36,6 +36,7 @@
 #include "ui/capture_overlay.h"
 #include "ui/editor_window.h"
 #include "ui/ole_drag_drop.h"
+#include "ui/settings_layout.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
 
@@ -3079,6 +3080,79 @@ void TestLosslessPngSaving() {
     ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
 }
 
+void TestSettingsLayout() {
+    std::printf("Running TestSettingsLayout...\n");
+    namespace sl = pellic::settings_layout;
+
+    // Grouped cards: general (3 rows), saving (1), snap (3), hotkeys (6).
+    ASSERT_EQ(sl::CardRowCount(sl::Card::General), 3);
+    ASSERT_EQ(sl::CardRowCount(sl::Card::Saving), 1);
+    ASSERT_EQ(sl::CardRowCount(sl::Card::Snap), 3);
+    ASSERT_EQ(sl::CardRowCount(sl::Card::Hotkey), pellic::kHotkeyActionCount);
+    ASSERT_EQ(sl::CardHeightDip(sl::Card::General), 3 * sl::kRowHeightDip);
+    ASSERT_EQ(sl::CardHeightDip(sl::Card::Snap), 3 * sl::kRowHeightDip);
+    const volatile int rowHeightDip = sl::kRowHeightDip;
+    ASSERT_TRUE(rowHeightDip >= 44 && rowHeightDip <= 48);
+
+    // Rows are contiguous inside their card; cards stack with one gap each.
+    ASSERT_EQ(sl::SettingRowTopDip(0), sl::kOuterPadTopDip);
+    ASSERT_EQ(sl::SettingRowTopDip(1), sl::SettingRowTopDip(0) + sl::kRowHeightDip);
+    ASSERT_EQ(sl::SettingRowTopDip(2), sl::SettingRowTopDip(1) + sl::kRowHeightDip);
+    ASSERT_EQ(sl::SettingRowTopDip(3), sl::CardTopDip(sl::Card::Saving));
+    ASSERT_EQ(sl::SettingRowTopDip(4), sl::CardTopDip(sl::Card::Snap));
+    ASSERT_EQ(sl::SettingRowTopDip(6), sl::CardTopDip(sl::Card::Snap) + 2 * sl::kRowHeightDip);
+    ASSERT_EQ(sl::CardTopDip(sl::Card::Saving),
+              sl::CardTopDip(sl::Card::General) + sl::CardHeightDip(sl::Card::General) + sl::kCardGapDip);
+    ASSERT_EQ(sl::HotkeyRowTopDip(0), sl::CardTopDip(sl::Card::Hotkey) + sl::kHotkeyCardPadDip);
+    ASSERT_EQ(sl::HotkeyRowTopDip(5), sl::HotkeyRowTopDip(0) + 5 * sl::kHotkeyRowDip);
+
+    // Content height ends exactly at the last hotkey row plus pad.
+    ASSERT_EQ(sl::ContentHeightDip(),
+              sl::HotkeyRowTopDip(5) + sl::kHotkeyRowDip + sl::kHotkeyCardPadDip + sl::kOuterPadBottomDip);
+    // The compact layout is far shorter than the old one-card-per-setting form.
+    ASSERT_TRUE(sl::ContentHeightDip() < 700);
+
+    // Scroll clamping.
+    ASSERT_EQ(sl::MaxScrollPx(1000, 400), 600);
+    ASSERT_EQ(sl::MaxScrollPx(400, 400), 0);
+    ASSERT_EQ(sl::MaxScrollPx(300, 400), 0);
+    ASSERT_EQ(sl::ClampScrollPx(-50, 1000, 400), 0);
+    ASSERT_EQ(sl::ClampScrollPx(300, 1000, 400), 300);
+    ASSERT_EQ(sl::ClampScrollPx(9999, 1000, 400), 600);
+    ASSERT_EQ(sl::ClampScrollPx(300, 400, 400), 0);
+
+    // DPI rescale keeps the same content in view.
+    ASSERT_EQ(sl::RescaleScrollPx(150, 100, 125), 187);
+    ASSERT_EQ(sl::RescaleScrollPx(150, 125, 100), 120);
+    ASSERT_EQ(sl::RescaleScrollPx(150, 0, 100), 150);
+
+    // Thumb size/top and the inverse mapping agree at both ends and in between.
+    const int content = 1200;
+    const int viewport = 400;
+    const int trackTop = 10;
+    const int track = 380;
+    const int minThumb = 24;
+    const int thumb = sl::ScrollThumbSizePx(track, content, viewport, minThumb);
+    ASSERT_TRUE(thumb >= minThumb && thumb < track);
+    ASSERT_EQ(sl::ScrollThumbTopPx(trackTop, track, content, viewport, 0, minThumb), trackTop);
+    ASSERT_EQ(sl::ScrollThumbTopPx(trackTop, track, content, viewport, 800, minThumb), trackTop + track - thumb);
+    ASSERT_EQ(sl::ScrollForThumbTopPx(trackTop, track, content, viewport, trackTop, minThumb), 0);
+    ASSERT_EQ(sl::ScrollForThumbTopPx(trackTop, track, content, viewport, trackTop + track - thumb, minThumb), 800);
+    const int midTop = sl::ScrollThumbTopPx(trackTop, track, content, viewport, 400, minThumb);
+    const int midBack = sl::ScrollForThumbTopPx(trackTop, track, content, viewport, midTop, minThumb);
+    ASSERT_TRUE(midBack >= 380 && midBack <= 420);
+    // No overflow: the thumb fills the track.
+    ASSERT_EQ(sl::ScrollThumbSizePx(track, 400, 400, minThumb), track);
+    ASSERT_EQ(sl::ScrollThumbTopPx(trackTop, track, 400, 400, 100, minThumb), trackTop);
+    ASSERT_EQ(sl::ScrollForThumbTopPx(trackTop, track, 400, 400, trackTop + 100, minThumb), 0);
+
+    // Window fitting leaves a margin and never exceeds the work area.
+    ASSERT_EQ(sl::FitWindowExtentPx(900, 1040, 12), 900);
+    ASSERT_EQ(sl::FitWindowExtentPx(1200, 1040, 12), 1040 - 24);
+    ASSERT_EQ(sl::FitWindowExtentPx(1200, 1040, 0), 1040);
+    ASSERT_TRUE(sl::FitWindowExtentPx(1200, 1040, 12) <= 1040);
+}
+
 int main() {
     TestClassLayoutAgreesAcrossTranslationUnits();
     TestWinUtilsAndTheme();
@@ -3094,6 +3168,7 @@ int main() {
     TestOleDragDropDataObject();
     TestEditorRenderComposited();
     TestSettingsPersistence();
+    TestSettingsLayout();
     TestMultiMonitorCropAndStitch();
     TestPortableMode();
     TestPackagedMode();
