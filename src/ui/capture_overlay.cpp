@@ -1710,12 +1710,19 @@ void CaptureOverlay::Finish(CaptureResult result) {
         HWND hwndToDestroy = hwnd_;
         hwnd_ = nullptr;
         ::SetWindowLongPtrW(hwndToDestroy, GWLP_USERDATA, 0);
-        ::DestroyWindow(hwndToDestroy);
-        // Destroying the active overlay lets Windows activate an arbitrary window (often
-        // one far down the z-order, e.g. Explorer); hand the focus back to the window
-        // that had it before the capture instead.
+        // Destroying the active overlay lets Windows pick a window to activate on its own
+        // (seen: the window that was active before the previous one, e.g. Explorer jumping
+        // in front). Hand the focus back to the window that had it before the capture
+        // while the overlay is still the foreground window (so the call is allowed), then
+        // destroy the then-inactive overlay, which no longer triggers that fallback.
         HWND prev = previousForeground_;
-        if (prev && ::IsWindow(prev) && ::IsWindowVisible(prev) && !::IsIconic(prev)) {
+        const bool prevUsable = prev && prev != hwndToDestroy && ::IsWindow(prev) &&
+                                ::IsWindowVisible(prev) && !::IsIconic(prev);
+        if (prevUsable && ::GetForegroundWindow() == hwndToDestroy) {
+            ::SetForegroundWindow(prev);
+        }
+        ::DestroyWindow(hwndToDestroy);
+        if (prevUsable && ::GetForegroundWindow() != prev) {
             ::SetForegroundWindow(prev);
         }
     }
