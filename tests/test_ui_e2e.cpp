@@ -873,6 +873,225 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(finishedOff && !resultOff.accepted);
     ASSERT_TRUE(!overlayOff.IsActive());
 
+    // Click during the initial hold: SendMessage only (no pumping, so no probe answer
+    // can be applied yet) -- the click captures the logical window-level rectangle,
+    // exactly as a click before the first probe answer did before the hold existed.
+    {
+        pellic::CaptureOverlay overlayClick;
+        bool finishedClick = false;
+        pellic::CaptureResult resultClick{};
+        ASSERT_TRUE(overlayClick.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finishedClick = true;
+            resultClick = r;
+        }));
+        HWND ovClick = overlayClick.Handle();
+        ASSERT_TRUE(ovClick != nullptr);
+        ::SendMessageW(ovClick, WM_MOUSEMOVE, 0, MAKELPARAM(onPane.x - virtualRect.left, onPane.y - virtualRect.top));
+        ASSERT_TRUE(overlayClick.HoverRect().right - overlayClick.HoverRect().left == 0);
+        const LPARAM lpClick = MAKELPARAM(onPane.x - virtualRect.left, onPane.y - virtualRect.top);
+        ::SendMessageW(ovClick, WM_LBUTTONDOWN, MK_LBUTTON, lpClick);
+        ::SendMessageW(ovClick, WM_LBUTTONUP, 0, lpClick);
+        PumpMessages(30);
+        ASSERT_TRUE(finishedClick && resultClick.accepted);
+        ASSERT_TRUE(NearRect(resultClick.screenRect, winRect));
+    }
+
+    // Initial highlight hold: moving onto the large pane as the first probe point, the
+    // first painted highlight must be the probe-resolved pane -- never the whole window
+    // flashing first while the cold helper spawns. Observed through WM_PRINTCLIENT
+    // frames: the accent border at the pane's top edge vs the window's top edge.
+    {
+        HWND coverFirst = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"cover",
+                                            WS_POPUP | WS_VISIBLE, winRect.left, winRect.top,
+                                            winRect.right - winRect.left, winRect.bottom - winRect.top,
+                                            nullptr, nullptr, hInst, nullptr);
+        ASSERT_TRUE(coverFirst != nullptr);
+
+        pellic::CaptureOverlay overlayFirst;
+        bool finishedFirst = false;
+        pellic::CaptureResult resultFirst{};
+        const ULONGLONG t0 = ::GetTickCount64();
+        ASSERT_TRUE(overlayFirst.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finishedFirst = true;
+            resultFirst = r;
+        }));
+        HWND ovFirst = overlayFirst.Handle();
+        ASSERT_TRUE(ovFirst != nullptr);
+        ASSERT_TRUE(overlayFirst.ProbeRunningForTest());
+        // Synthesized move onto the pane point before anything is pumped (no paint has
+        // been dispatched yet): from here the hold hides the highlight until the first
+        // probe answer for this point is applied.
+        ::SendMessageW(ovFirst, WM_MOUSEMOVE, 0, MAKELPARAM(onPane.x - virtualRect.left, onPane.y - virtualRect.top));
+        ASSERT_TRUE(overlayFirst.HoverRect().right - overlayFirst.HoverRect().left == 0);
+        ::SetWindowPos(coverFirst, HWND_TOPMOST, winRect.left, winRect.top,
+                       winRect.right - winRect.left, winRect.bottom - winRect.top, SWP_SHOWWINDOW);
+
+        pellic::ImageBuffer printBuf = pellic::ImageBuffer::Create(virtualRect.right - virtualRect.left,
+                                                                   virtualRect.bottom - virtualRect.top);
+        ASSERT_TRUE(!printBuf.Empty());
+        HDC screenDc = ::GetDC(nullptr);
+        pellic::UniqueHDC printDc(::CreateCompatibleDC(screenDc ? screenDc : nullptr));
+        if (screenDc) {
+            ::ReleaseDC(nullptr, screenDc);
+        }
+        ASSERT_TRUE(printDc.get() != nullptr);
+        HGDIOBJ oldPrintBmp = ::SelectObject(printDc.get(), printBuf.Bitmap());
+        auto pxAt = [&](int x, int y) {
+            const uint8_t* p = printBuf.Pixels() + static_cast<size_t>(y) * static_cast<size_t>(printBuf.Stride()) +
+                               static_cast<size_t>(x) * 4u;
+            return RGB(p[2], p[1], p[0]);
+        };
+        auto isAccent = [](COLORREF px) {
+            const int r = GetRValue(px);
+            const int g = GetGValue(px);
+            const int b = GetBValue(px);
+            return std::abs(r - 0x3B) <= 35 && std::abs(g - 0x82) <= 35 && std::abs(b - 0xF6) <= 35;
+        };
+        // Any accent pixel along a rect's border (the size pill can cover one spot).
+        auto hasAccentBorder = [&](const RECT& rc) {
+            const int x0 = rc.left - virtualRect.left;
+            const int x1 = rc.right - virtualRect.left;
+            const int y0 = rc.top - virtualRect.top;
+            const int y1 = rc.bottom - virtualRect.top;
+            for (int x = x0; x < x1; x += 3) {
+                if (isAccent(pxAt(x, y0)) || isAccent(pxAt(x, y0 + 1)) ||
+                    isAccent(pxAt(x, y1 - 1)) || isAccent(pxAt(x, y1 - 2))) {
+                    return true;
+                }
+            }
+            for (int y = y0; y < y1; y += 3) {
+                if (isAccent(pxAt(x0, y)) || isAccent(pxAt(x0 + 1, y)) ||
+                    isAccent(pxAt(x1 - 1, y)) || isAccent(pxAt(x1 - 2, y))) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        long long firstPaneMs = -1;
+        long long firstWinMs = -1;
+        long long hoverPaneMs = -1;
+        const ULONGLONG pollEnd = ::GetTickCount64() + 9000;
+        while (::GetTickCount64() < pollEnd && firstPaneMs < 0 && hoverPaneMs < 0) {
+            PumpMessages(2);
+            const long long elapsed = static_cast<long long>(::GetTickCount64() - t0);
+            if (hoverPaneMs < 0 && NearRect(overlayFirst.HoverRect(), paneRect)) {
+                hoverPaneMs = elapsed;
+            }
+            ::SendMessageW(ovFirst, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(printDc.get()), 0);
+            if (firstPaneMs < 0 && hasAccentBorder(paneRect)) {
+                firstPaneMs = elapsed;
+            }
+            if (firstWinMs < 0 && hasAccentBorder(winRect)) {
+                firstWinMs = elapsed;
+            }
+        }
+        std::printf("  initial highlight: first pane accent %lld ms, first window accent %lld ms, hover=pane %lld ms\n",
+                    firstPaneMs, firstWinMs, hoverPaneMs);
+        {
+            ::SendMessageW(ovFirst, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(printDc.get()), 0);
+            const int px = paneRect.left - virtualRect.left;
+            const int py = paneRect.top - virtualRect.top;
+            std::printf("  initial highlight: fresh frame border=%d cornerPx=%08lX topPx=%08lX centerPx=%08lX\n",
+                        hasAccentBorder(paneRect) ? 1 : 0,
+                        static_cast<unsigned long>(pxAt(px, py)),
+                        static_cast<unsigned long>(pxAt(px + 4, py + 1)),
+                        static_cast<unsigned long>(pxAt((paneRect.left + paneRect.right) / 2 - virtualRect.left,
+                                                         (paneRect.top + paneRect.bottom) / 2 - virtualRect.top)));
+        }
+        ::SelectObject(printDc.get(), oldPrintBmp);
+        ASSERT_TRUE(firstPaneMs >= 0);
+        ASSERT_TRUE(firstWinMs < 0 || firstWinMs > firstPaneMs);
+        ASSERT_TRUE(NearRect(overlayFirst.HoverRect(), paneRect));
+        ::DestroyWindow(coverFirst);
+        overlayFirst.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finishedFirst && !resultFirst.accepted);
+        ASSERT_TRUE(!overlayFirst.IsActive());
+    }
+
+    // Regions level off (window-only snapping): the window highlight is there
+    // synchronously on the first move (no helper, no wait), the wheel steps
+    // window <-> display only, and a persisted sticky size resolves to the window.
+    {
+        pellic::CaptureOverlay overlayWinOnly;
+        overlayWinOnly.SetSnapRegionsEnabled(false);
+        overlayWinOnly.SetStickySnapTarget(pellic::StickySizeTarget{true, 100, 40});
+        bool finishedWin = false;
+        pellic::CaptureResult resultWin{};
+        ASSERT_TRUE(overlayWinOnly.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finishedWin = true;
+            resultWin = r;
+        }));
+        HWND ovWin = overlayWinOnly.Handle();
+        ASSERT_TRUE(ovWin != nullptr);
+        ASSERT_TRUE(!overlayWinOnly.ProbeRunningForTest());
+        ::SendMessageW(ovWin, WM_MOUSEMOVE, 0, MAKELPARAM(onPane.x - virtualRect.left, onPane.y - virtualRect.top));
+        ASSERT_TRUE(NearRect(overlayWinOnly.HoverRect(), winRect));
+        PumpMessages(300);
+        ::SendMessageW(ovWin, WM_MOUSEMOVE, 0, MAKELPARAM(onPane.x - virtualRect.left, onPane.y - virtualRect.top));
+        ASSERT_TRUE(NearRect(overlayWinOnly.HoverRect(), winRect));
+        const short upDelta = static_cast<short>(WHEEL_DELTA);
+        ::SendMessageW(ovWin, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(upDelta)),
+                       MAKELPARAM(onPane.x, onPane.y));
+        ASSERT_TRUE(NearRect(overlayWinOnly.HoverRect(), monRect));
+        const short downDelta = static_cast<short>(-WHEEL_DELTA);
+        ::SendMessageW(ovWin, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(downDelta)),
+                       MAKELPARAM(onPane.x, onPane.y));
+        ASSERT_TRUE(NearRect(overlayWinOnly.HoverRect(), winRect));
+        const LPARAM lpWin = MAKELPARAM(onButton.x - virtualRect.left, onButton.y - virtualRect.top);
+        ::SendMessageW(ovWin, WM_LBUTTONDOWN, MK_LBUTTON, lpWin);
+        ::SendMessageW(ovWin, WM_LBUTTONUP, 0, lpWin);
+        PumpMessages(30);
+        ASSERT_TRUE(finishedWin && resultWin.accepted);
+        ASSERT_TRUE(NearRect(resultWin.screenRect, winRect));
+    }
+
+    // Snap master toggle off: no highlight anywhere, no probe session, the wheel does
+    // nothing, a click without drag does nothing (the overlay stays), and a drag still
+    // captures the dragged rectangle. The persisted sticky size is untouched.
+    {
+        pellic::CaptureOverlay overlaySnapOff;
+        overlaySnapOff.SetSnapEnabled(false);
+        overlaySnapOff.SetStickySnapTarget(pellic::StickySizeTarget{true, 100, 40});
+        bool finishedSnapOff = false;
+        pellic::CaptureResult resultSnapOff{};
+        ASSERT_TRUE(overlaySnapOff.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finishedSnapOff = true;
+            resultSnapOff = r;
+        }));
+        HWND ovSnapOff = overlaySnapOff.Handle();
+        ASSERT_TRUE(ovSnapOff != nullptr);
+        ASSERT_TRUE(!overlaySnapOff.ProbeRunningForTest());
+        auto emptyRect = [](const RECT& rc) { return rc.right - rc.left == 0 && rc.bottom - rc.top == 0; };
+        ASSERT_TRUE(emptyRect(overlaySnapOff.HoverRect()));
+        ::SendMessageW(ovSnapOff, WM_MOUSEMOVE, 0,
+                       MAKELPARAM(onPaneButton.x - virtualRect.left, onPaneButton.y - virtualRect.top));
+        ASSERT_TRUE(emptyRect(overlaySnapOff.HoverRect()));
+        const short downDelta = static_cast<short>(-WHEEL_DELTA);
+        ::SendMessageW(ovSnapOff, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(downDelta)),
+                       MAKELPARAM(onPaneButton.x, onPaneButton.y));
+        ASSERT_TRUE(emptyRect(overlaySnapOff.HoverRect()));
+        ASSERT_TRUE(overlaySnapOff.IsActive());
+        const LPARAM lpOff = MAKELPARAM(onPaneButton.x - virtualRect.left, onPaneButton.y - virtualRect.top);
+        ::SendMessageW(ovSnapOff, WM_LBUTTONDOWN, MK_LBUTTON, lpOff);
+        ::SendMessageW(ovSnapOff, WM_LBUTTONUP, 0, lpOff);
+        PumpMessages(30);
+        ASSERT_TRUE(!finishedSnapOff && overlaySnapOff.IsActive());
+        const POINT dragA{paneRect.left + 10, paneRect.top + 10};
+        const POINT dragB{dragA.x + 200, dragA.y + 120};
+        const LPARAM lpA = MAKELPARAM(dragA.x - virtualRect.left, dragA.y - virtualRect.top);
+        const LPARAM lpB = MAKELPARAM(dragB.x - virtualRect.left, dragB.y - virtualRect.top);
+        ::SendMessageW(ovSnapOff, WM_LBUTTONDOWN, MK_LBUTTON, lpA);
+        ::SendMessageW(ovSnapOff, WM_MOUSEMOVE, MK_LBUTTON, lpB);
+        ::SendMessageW(ovSnapOff, WM_LBUTTONUP, 0, lpB);
+        PumpMessages(30);
+        ASSERT_TRUE(finishedSnapOff && resultSnapOff.accepted);
+        ASSERT_TRUE(NearRect(resultSnapOff.screenRect, RECT{dragA.x, dragA.y, dragB.x, dragB.y}, 0));
+        ASSERT_TRUE(overlaySnapOff.StickySnapTarget().active);
+        ASSERT_TRUE(overlaySnapOff.StickySnapTarget().width == 100);
+        ASSERT_TRUE(overlaySnapOff.StickySnapTarget().height == 40);
+    }
+
     // UI Automation lives in the helper process: this process never maps UIAutomationCore.dll
     // because of the overlay (the test window's own provider side is not asserted here).
 

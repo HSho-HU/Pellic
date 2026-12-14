@@ -37,8 +37,15 @@ public:
         std::vector<WindowSnapRect> windows,
         std::function<void(CaptureResult)> onFinish);
 
-    // Element snapping (UI Automation, default on). Must be called before Start().
-    void SetElementSnapEnabled(bool enabled) noexcept { elementSnap_ = enabled; }
+    // Snap level 1 (default on): window snapping (windows, taskbars, display via wheel).
+    // Off = no highlight at all, no probe helper, immediate overlay for drag-select only.
+    // Must be called before Start().
+    void SetSnapEnabled(bool enabled) noexcept { snapEnabled_ = enabled; }
+
+    // Snap level 2 (default on, needs level 1): element regions via the probe helper.
+    // Off = window-level snapping only (wheel window <-> display), no helper, no wait.
+    // Must be called before Start().
+    void SetSnapRegionsEnabled(bool enabled) noexcept { snapRegions_ = enabled; }
 
     // Small elements (default on): when off, chains stop at the innermost large region
     // (region kinds at or above the minimum size only; see BuildElementChainLevels).
@@ -55,8 +62,13 @@ public:
     void Cancel();
     bool IsActive() const noexcept;
     HWND Handle() const noexcept;
-    // Rectangle a click would capture right now (virtual-screen pixels); used by tests.
-    RECT HoverRect() const noexcept { return hoverRect_; }
+    // Visible highlight rectangle a click would capture right now (virtual-screen pixels);
+    // empty while the first-probe-answer hold suppresses the highlight, and when the
+    // snap master toggle is off. Used by tests.
+    RECT HoverRect() const noexcept { return highlightHold_ ? RECT{} : hoverRect_; }
+    // True once the element-probe worker session exists (tests prove the off and
+    // window-only levels never start one).
+    bool ProbeRunningForTest() const noexcept { return probe_.IsRunning(); }
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -81,6 +93,11 @@ private:
     // its anchor) and, on a hit below the anchor, provisionally replaces the chain so the
     // highlight moves instantly; the next real probe answer still confirms/replaces it.
     bool TryApplySnapshot(POINT screenPt);
+    // Suppresses the painted hover highlight until the first applied probe answer for the
+    // current point (initial hold) or briefly across a window change (transition hold);
+    // wheel input and non-drag clicks are swallowed meanwhile. A timer bounds the wait.
+    void BeginHighlightHold(UINT durationMs);
+    void ClearHighlightHold() noexcept;
     // Replaces the chain's display level with the monitor rect at screenPt (the cursor can
     // cross to another display over a spanning window), keeping the wheel-selected rectangle.
     void RebuildChainDisplayLevel(POINT screenPt);
@@ -131,8 +148,16 @@ private:
     // The display level (chain_[0] when chainHasDisplay_) is the outermost wheel step above
     // the window; it is never the default highlight. Each level carries its kind and whether
     // it may be the default (large region elements and the window only; controls never).
-    bool elementSnap_ = true;
-    bool snapSmallElements_ = true;
+    bool snapEnabled_ = true;   // level 1: window snapping at all
+    bool snapRegions_ = true;   // level 2: element regions via the probe helper (needs level 1)
+    bool snapSmallElements_ = true;  // level 3: small regions/controls below the default (needs level 2)
+    // Highlight hold: while true the overlay paints no hover highlight (the frozen dimmed
+    // screen only) so the first thing seen is never a window-level flash that a late probe
+    // answer immediately replaces. Cleared when a probe answer is applied for the current
+    // point, or when the hold timer expires (bounded wait for a slow/hung helper).
+    bool highlightHold_ = false;
+    bool holdTimerArmed_ = false;
+    bool firstProbeAnswerApplied_ = false;
     ElementProbe probe_;
     HWND chainHwnd_ = nullptr;
     ElementChain chain_;

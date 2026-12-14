@@ -891,6 +891,8 @@ void PellicApp::ExecuteCaptureSnapshot() {
 }
 
 void PellicApp::ApplySnapSettingsToOverlay() {
+    captureOverlay_.SetSnapEnabled(settings_.snapEnabled);
+    captureOverlay_.SetSnapRegionsEnabled(settings_.snapRegions);
     captureOverlay_.SetSnapSmallElementsEnabled(settings_.snapSmallElements);
     captureOverlay_.SetStickySnapTarget(settings_.stickySnapTarget);
 }
