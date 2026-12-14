@@ -120,6 +120,8 @@ private:
     // Suppresses the painted hover highlight briefly across a window change (transition
     // hold); wheel input is swallowed meanwhile. A timer bounds the wait. The initial
     // wait for the first probe answer needs no hold: the window itself stays hidden.
+    // A window change resolved from the prefetch cache (or a same-window snapshot)
+    // needs no hold either: UpdateHoverAt only begins one on a cache miss.
     void BeginHighlightHold(UINT durationMs);
     void ClearHighlightHold() noexcept;
     // Replaces the chain's display level with the monitor rect at screenPt (the cursor can
