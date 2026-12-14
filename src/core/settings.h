@@ -17,7 +17,9 @@ struct AppSettings {
     uint32_t galleryAutoHideMs = 7000; // 0 = disabled (stay open until closed), otherwise e.g. 5000 / 7000 / 10000
     bool launchAtStartup = false;
     ImageFormat imageFormat = ImageFormat::Jpeg;  // new captures: JPEG 92, or lossless PNG
-    bool snapSmallElements = true;  // wheel reaches small regions/controls below the default
+    bool snapEnabled = true;  // master snap toggle: off = no window/element highlight at all, drag-select only
+    bool snapRegions = true;  // element-region snapping via the probe helper (needs snapEnabled)
+    bool snapSmallElements = true;  // wheel reaches small regions/controls below the default (needs snapRegions)
     StickySizeTarget stickySnapTarget{};  // last wheel-chosen snap size, kept across restarts
     HotkeySet hotkeys = HotkeySet::Defaults();  // global shortcuts (settings window)
     RecordOptions record;                       // last choices made in the recording bar

@@ -516,6 +516,14 @@ AppSettings LoadSettings() {
         } else if (key == "image_format") {
             // Unknown or missing values keep the JPEG default.
             ParseImageFormat(val, settings.imageFormat);
+        } else if (key == "snap_enabled") {
+            if (const auto parsed = ParseBoolValue(val)) {
+                settings.snapEnabled = *parsed;
+            }
+        } else if (key == "snap_regions") {
+            if (const auto parsed = ParseBoolValue(val)) {
+                settings.snapRegions = *parsed;
+            }
         } else if (key == "snap_small_elements") {
             if (const auto parsed = ParseBoolValue(val)) {
                 settings.snapSmallElements = *parsed;
@@ -594,7 +602,11 @@ bool SaveSettings(const AppSettings& settings) {
     payload += settings.launchAtStartup ? "1\r\n" : "0\r\n";
     payload += "image_format=";
     payload += ImageFormatIniValue(settings.imageFormat);
-    payload += "\r\nsnap_small_elements=";
+    payload += "\r\nsnap_enabled=";
+    payload += settings.snapEnabled ? "1\r\n" : "0\r\n";
+    payload += "snap_regions=";
+    payload += settings.snapRegions ? "1\r\n" : "0\r\n";
+    payload += "snap_small_elements=";
     payload += settings.snapSmallElements ? "1\r\n" : "0\r\n";
     const StickySizeTarget sticky = SanitizeStickySizeTarget(settings.stickySnapTarget);
     payload += "snap_sticky_active=";

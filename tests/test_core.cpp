@@ -1314,6 +1314,8 @@ void TestSettingsPersistence() {
     ASSERT_TRUE(!defaults.captureElevatedApps);
     ASSERT_EQ(defaults.galleryAutoHideMs, 7000u);
     ASSERT_TRUE(!defaults.launchAtStartup);
+    ASSERT_TRUE(defaults.snapEnabled);  // defaults on: current behaviour
+    ASSERT_TRUE(defaults.snapRegions);
     ASSERT_TRUE(defaults.snapSmallElements);  // default on: current behaviour
     ASSERT_TRUE(!defaults.stickySnapTarget.active);
 
@@ -1340,21 +1342,30 @@ void TestSettingsPersistence() {
     ASSERT_EQ(loadedSecond.galleryAutoHideMs, 10000u);
     ASSERT_TRUE(!loadedSecond.launchAtStartup);
 
-    // Snap settings round-trip: small elements off plus a persisted sticky size, then cleared.
+    // Snap settings round-trip: all three toggles off plus a persisted sticky size, then cleared.
     pellic::AppSettings third;
+    third.snapEnabled = false;
+    third.snapRegions = false;
     third.snapSmallElements = false;
     third.stickySnapTarget = pellic::StickySizeTarget{true, 320, 200};
     ASSERT_TRUE(pellic::SaveSettings(third));
     const pellic::AppSettings loadedThird = pellic::LoadSettings();
+    ASSERT_TRUE(!loadedThird.snapEnabled);
+    ASSERT_TRUE(!loadedThird.snapRegions);
     ASSERT_TRUE(!loadedThird.snapSmallElements);
+    // The sticky target is untouched by the toggles.
     ASSERT_TRUE(loadedThird.stickySnapTarget.active);
     ASSERT_EQ(loadedThird.stickySnapTarget.width, 320);
     ASSERT_EQ(loadedThird.stickySnapTarget.height, 200);
 
+    third.snapEnabled = true;
+    third.snapRegions = true;
     third.snapSmallElements = true;
     third.stickySnapTarget = pellic::StickySizeTarget{};
     ASSERT_TRUE(pellic::SaveSettings(third));
     const pellic::AppSettings loadedCleared = pellic::LoadSettings();
+    ASSERT_TRUE(loadedCleared.snapEnabled);
+    ASSERT_TRUE(loadedCleared.snapRegions);
     ASSERT_TRUE(loadedCleared.snapSmallElements);
     ASSERT_TRUE(!loadedCleared.stickySnapTarget.active);
     ASSERT_EQ(loadedCleared.stickySnapTarget.width, 0);
@@ -1379,10 +1390,20 @@ void TestSettingsPersistence() {
     };
     writeIni("");
     { const pellic::AppSettings got = pellic::LoadSettings();
-      ASSERT_TRUE(got.snapSmallElements && !got.stickySnapTarget.active); }
-    writeIni("snap_small_elements=banana\r\nsnap_sticky_active=banana\r\nsnap_sticky_width=12x3\r\nsnap_sticky_height=-5\r\n");
+      ASSERT_TRUE(got.snapEnabled && got.snapRegions && got.snapSmallElements && !got.stickySnapTarget.active); }
+    writeIni("snap_enabled=banana\r\nsnap_regions=banana\r\nsnap_small_elements=banana\r\nsnap_sticky_active=banana\r\nsnap_sticky_width=12x3\r\nsnap_sticky_height=-5\r\n");
     { const pellic::AppSettings got = pellic::LoadSettings();
-      ASSERT_TRUE(got.snapSmallElements && !got.stickySnapTarget.active); }
+      ASSERT_TRUE(got.snapEnabled && got.snapRegions && got.snapSmallElements && !got.stickySnapTarget.active); }
+    writeIni("snap_enabled=0\r\nsnap_regions=0\r\nsnap_small_elements=0\r\n");
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(!got.snapEnabled && !got.snapRegions && !got.snapSmallElements); }
+    // The three keys are independent on disk (the nesting is an overlay/UI concern).
+    writeIni("snap_enabled=0\r\nsnap_regions=1\r\nsnap_small_elements=1\r\n");
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(!got.snapEnabled && got.snapRegions && got.snapSmallElements); }
+    writeIni("snap_enabled=1\r\nsnap_regions=0\r\nsnap_small_elements=1\r\n");
+    { const pellic::AppSettings got = pellic::LoadSettings();
+      ASSERT_TRUE(got.snapEnabled && !got.snapRegions && got.snapSmallElements); }
     writeIni("snap_sticky_active=1\r\nsnap_sticky_width=0\r\nsnap_sticky_height=200\r\n");
     ASSERT_TRUE(!pellic::LoadSettings().stickySnapTarget.active);
     writeIni("snap_sticky_active=1\r\nsnap_sticky_width=200\r\n");
