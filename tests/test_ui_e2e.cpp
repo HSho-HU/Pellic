@@ -1442,9 +1442,11 @@ void TestElementProbeReplyTimeout(HINSTANCE hInst) {
     ::UnregisterClassW(wc.lpszClassName, hInst);
 }
 
-// Prefetch e2e: (a) with a fake helper, a real request preempts a slow prefetch batch
-// and a hung prefetch window falls back to the normal Win32 path; (b) with the real
-// helper, crossing from one real window into a second resolves instantly (synchronous
+// Prefetch e2e: (a) with a fake helper, a real request pauses a slow prefetch batch
+// and it resumes afterwards (also under repeated simulated cursor movement), a
+// window that is always cut short is given up on after the attempt cap, and a hung
+// prefetch window falls back to the normal Win32 path; (b) with the real helper,
+// crossing from one real window into a second resolves instantly (synchronous
 // SendMessage, no pumping, no transition hold) from the prefetched whole-window
 // snapshot while the confirming probe request still goes out.
 void TestElementPrefetchE2E(HINSTANCE hInst) {
@@ -1510,7 +1512,7 @@ void TestElementPrefetchE2E(HINSTANCE hInst) {
     const std::vector<pellic::ElementRect> win32B = pellic::QueryWin32ChildChain(winB, ptBButton);
     ASSERT_TRUE(!win32B.empty() && NearRect(win32B.back().rect, buttonBRect));
 
-    // --- (a1) preemption: a real request lands while the batch is still collecting ---
+    // --- (a1) pause/resume: a real request lands while the batch is still collecting ---
     {
         ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"prefetch-slow");
         pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
@@ -1542,22 +1544,204 @@ void TestElementPrefetchE2E(HINSTANCE hInst) {
                               ptA, winA);
         PumpMessages(300);  // the batch is in flight (fake sleeping on its first window)
         const ULONGLONG t0 = ::GetTickCount64();
-        probe.Request(winB, ptB);  // preempts: the batch sleeps 700 ms per window (2100 ms total)
+        probe.Request(winB, ptB);  // pauses the batch: it sleeps 700 ms per window (2100 ms total)
         ASSERT_TRUE(takeReal(winB, 4000, res));
         const ULONGLONG elapsed = ::GetTickCount64() - t0;
-        std::printf("  preempt: real answer in %llu ms (full batch would be ~2100 ms)\n",
+        std::printf("  pause: real answer in %llu ms (full batch would be ~2100 ms)\n",
                     static_cast<unsigned long long>(elapsed));
-        ASSERT_TRUE(elapsed < 1600);
+        ASSERT_TRUE(elapsed < 700);  // not delayed by the remaining batch
         ASSERT_TRUE(res.hwnd == winB);
-        // The batch was abandoned: no further prefetch frames for the skipped windows.
-        const ULONGLONG drainEnd = ::GetTickCount64() + 400;
-        while (::GetTickCount64() < drainEnd) {
+        // The batch resumed after the real reply: every window is still prefetched
+        // exactly once, followed by exactly one terminator.
+        int seen1 = 0, seen2 = 0, seen3 = 0, ends = 0;
+        const ULONGLONG gatherEnd = ::GetTickCount64() + 8000;
+        while (::GetTickCount64() < gatherEnd && ends < 1) {
             PumpMessages(10);
             pellic::ElementProbeResult r;
-            if (probe.TakeResult(r)) {
-                ASSERT_TRUE(!r.isPrefetch || (r.hwnd == fake1));
+            while (probe.TakeResult(r)) {
+                if (r.isPrefetchEnd) {
+                    ++ends;
+                } else if (r.isPrefetch && r.hwnd == fake1) {
+                    ++seen1;
+                } else if (r.isPrefetch && r.hwnd == fake2) {
+                    ++seen2;
+                } else if (r.isPrefetch && r.hwnd == fake3) {
+                    ++seen3;
+                }
+                r = pellic::ElementProbeResult{};
             }
         }
+        std::printf("  pause/resume: prefetched=%d/%d/%d terminators=%d\n", seen1, seen2, seen3, ends);
+        ASSERT_TRUE(seen1 == 1 && seen2 == 1 && seen3 == 1);
+        ASSERT_TRUE(ends == 1);
+        probe.Stop();
+    }
+
+    // --- (a1b) simulated cursor movement: real requests every ~20 ms for 1 s ---
+    {
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"prefetch-slow");
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        pellic::ElementProbe probe;
+        ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+        const HWND fake1 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xC101));
+        const HWND fake2 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xC202));
+        const HWND fake3 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xC303));
+        int seen1 = 0, seen2 = 0, seen3 = 0, ends = 0;
+        const auto tally = [&](const pellic::ElementProbeResult& r) {
+            if (r.isPrefetchEnd) {
+                ++ends;
+            } else if (r.isPrefetch && r.hwnd == fake1) {
+                ++seen1;
+            } else if (r.isPrefetch && r.hwnd == fake2) {
+                ++seen2;
+            } else if (r.isPrefetch && r.hwnd == fake3) {
+                ++seen3;
+            }
+        };
+        const auto waitReal = [&](HWND want, DWORD budgetMs, pellic::ElementProbeResult& out) {
+            const ULONGLONG end = ::GetTickCount64() + budgetMs;
+            while (::GetTickCount64() < end) {
+                PumpMessages(5);
+                pellic::ElementProbeResult r;
+                while (probe.TakeResult(r)) {
+                    if (!r.isPrefetch && !r.isPrefetchEnd && r.hwnd == want) {
+                        out = std::move(r);
+                        return true;
+                    }
+                    tally(r);
+                    r = pellic::ElementProbeResult{};
+                }
+            }
+            return false;
+        };
+        pellic::ElementProbeResult res;
+        probe.Request(winA, ptA);
+        ASSERT_TRUE(waitReal(winA, 4000, res));
+        probe.RequestPrefetch({{winA, rectA},
+                               {fake3, RECT{rectA.right + 760, rectA.top, rectA.right + 1060, rectA.top + 300}},
+                               {fake1, RECT{rectA.right + 40, rectA.top, rectA.right + 340, rectA.top + 300}},
+                               {fake2, RECT{rectA.right + 400, rectA.top, rectA.right + 700, rectA.top + 300}}},
+                              ptA, winA);
+        // Simulated movement: a real request every ~20 ms for 1 s. Each reply must
+        // stay prompt (prefetch paused, never blocking), and the batch must not be
+        // abandoned: after movement stops it resumes and delivers every window.
+        ULONGLONG maxLatency = 0;
+        int moves = 0;
+        const ULONGLONG moveStart = ::GetTickCount64();
+        const ULONGLONG moveEnd = moveStart + 1000;
+        while (::GetTickCount64() < moveEnd) {
+            const POINT pt{ptA.x + (moves % 10) * 6, ptA.y};
+            const ULONGLONG tReq = ::GetTickCount64();
+            probe.Request(winA, pt);
+            ASSERT_TRUE(waitReal(winA, 2000, res));
+            const ULONGLONG latency = ::GetTickCount64() - tReq;
+            if (latency > maxLatency) {
+                maxLatency = latency;
+            }
+            ++moves;
+            // Keep the ~20 ms cadence on an absolute schedule (reply latency must
+            // not stretch the period past the helper's base resume gap).
+            const ULONGLONG nextTick = moveStart + static_cast<ULONGLONG>(moves) * 20;
+            const ULONGLONG now = ::GetTickCount64();
+            if (nextTick > now) {
+                PumpMessages(static_cast<DWORD>(nextTick - now));
+            }
+        }
+        std::printf("  movement: %d real requests in ~1 s, max reply latency %llu ms\n", moves,
+                    static_cast<unsigned long long>(maxLatency));
+        ASSERT_TRUE(moves >= 20);
+        ASSERT_TRUE(maxLatency < 500);
+        const ULONGLONG gatherEnd = ::GetTickCount64() + 8000;
+        while (::GetTickCount64() < gatherEnd && ends < 1) {
+            PumpMessages(10);
+            pellic::ElementProbeResult r;
+            while (probe.TakeResult(r)) {
+                tally(r);
+                r = pellic::ElementProbeResult{};
+            }
+        }
+        std::printf("  movement/resume: prefetched=%d/%d/%d terminators=%d\n", seen1, seen2, seen3, ends);
+        ASSERT_TRUE(seen1 == 1 && seen2 == 1 && seen3 == 1);
+        ASSERT_TRUE(ends == 1);
+        probe.Stop();
+    }
+
+    // --- (a3) retry cap: a window always cut short is given up on, batch ends ---
+    {
+        ::SetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", L"prefetch-cut");
+        pellic::SetElementProbeHelperExeForTest(fakeExe.wstring());
+        pellic::ElementProbe probe;
+        ASSERT_TRUE(probe.Start(msgWnd, WM_APP + 50));
+        const HWND fakeCut = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xD001));
+        const HWND fakeOk1 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xD101));
+        const HWND fakeOk2 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0xD202));
+        int seenCut = 0, seenOk1 = 0, seenOk2 = 0, ends = 0;
+        const auto tally = [&](const pellic::ElementProbeResult& r) {
+            if (r.isPrefetchEnd) {
+                ++ends;
+            } else if (r.isPrefetch && r.hwnd == fakeCut) {
+                ++seenCut;
+            } else if (r.isPrefetch && r.hwnd == fakeOk1) {
+                ++seenOk1;
+            } else if (r.isPrefetch && r.hwnd == fakeOk2) {
+                ++seenOk2;
+            }
+        };
+        pellic::ElementProbeResult res;
+        probe.Request(winA, ptA);
+        {
+            const ULONGLONG end = ::GetTickCount64() + 4000;
+            bool ok = false;
+            while (::GetTickCount64() < end && !ok) {
+                PumpMessages(10);
+                pellic::ElementProbeResult r;
+                if (probe.TakeResult(r) && !r.isPrefetch && !r.isPrefetchEnd && r.hwnd == winA) {
+                    res = std::move(r);
+                    ok = true;
+                }
+            }
+            ASSERT_TRUE(ok);
+        }
+        // fakeCut is nearest, so it is the fake's first (always-cut) window.
+        probe.RequestPrefetch({{winA, rectA},
+                               {fakeOk2, RECT{rectA.right + 760, rectA.top, rectA.right + 1060, rectA.top + 300}},
+                               {fakeCut, RECT{rectA.right + 40, rectA.top, rectA.right + 340, rectA.top + 300}},
+                               {fakeOk1, RECT{rectA.right + 400, rectA.top, rectA.right + 700, rectA.top + 300}}},
+                              ptA, winA);
+        const ULONGLONG tBatch = ::GetTickCount64();
+        const ULONGLONG gatherEnd = tBatch + 8000;
+        while (::GetTickCount64() < gatherEnd && ends < 1) {
+            PumpMessages(10);
+            pellic::ElementProbeResult r;
+            while (probe.TakeResult(r)) {
+                tally(r);
+                r = pellic::ElementProbeResult{};
+            }
+        }
+        const ULONGLONG batchMs = ::GetTickCount64() - tBatch;
+        std::printf("  retry cap: cut=%d ok=%d/%d terminators=%d in %llu ms\n", seenCut, seenOk1, seenOk2,
+                    ends, static_cast<unsigned long long>(batchMs));
+        ASSERT_TRUE(seenCut == 0);  // given up on after the capped attempts, no frame
+        ASSERT_TRUE(seenOk1 == 1 && seenOk2 == 1);  // the rest of the batch still arrives
+        ASSERT_TRUE(ends == 1);  // terminator exactly once, batch really ended
+        ASSERT_TRUE(batchMs < 6000);  // bounded: no endless retry loop
+        // The helper still serves real requests promptly after giving up.
+        const ULONGLONG tReq = ::GetTickCount64();
+        probe.Request(winB, ptB);
+        bool ok = false;
+        const ULONGLONG end2 = ::GetTickCount64() + 2000;
+        while (::GetTickCount64() < end2 && !ok) {
+            PumpMessages(10);
+            pellic::ElementProbeResult r;
+            while (probe.TakeResult(r)) {
+                if (!r.isPrefetch && !r.isPrefetchEnd && r.hwnd == winB) {
+                    ok = true;
+                }
+                r = pellic::ElementProbeResult{};
+            }
+        }
+        ASSERT_TRUE(ok);
+        ASSERT_TRUE(::GetTickCount64() - tReq < 1000);
         probe.Stop();
     }
 
@@ -1659,7 +1843,7 @@ void TestElementPrefetchE2E(HINSTANCE hInst) {
         // point is re-sent like waitHover in TestElementSnapE2E: the hidden-poll timer
         // tracks the physical cursor, which is not ours to command in this harness.
         // Re-sending the same point issues no new probe request (below the 3 px move
-        // threshold), so it cannot preempt the background batch either.
+        // threshold), so it cannot pause the background batch either.
         auto holdPointA = [&]() {
             ::SendMessageW(ov, WM_MOUSEMOVE, 0,
                            MAKELPARAM(onPaneA.x - virtualRect.left, onPaneA.y - virtualRect.top));
@@ -1689,6 +1873,24 @@ void TestElementPrefetchE2E(HINSTANCE hInst) {
                         static_cast<int>(overlay.PrefetchedWindowCountForTest()));
         }
         ASSERT_TRUE(firstOk);
+        // Simulated movement right after the reveal: steps inside A's pane every
+        // ~20 ms for 1 s. Each step past the 3 px threshold issues a real probe
+        // request, which pauses the helper's prefetch batch (real first) instead
+        // of abandoning it; B must still land in the cache after movement stops.
+        {
+            const ULONGLONG moveEnd = ::GetTickCount64() + 1000;
+            int step = 0;
+            while (::GetTickCount64() < moveEnd) {
+                const int off = (step % 20) * 6;
+                ::SendMessageW(ov, WM_MOUSEMOVE, 0,
+                               MAKELPARAM(onPaneA.x + off - virtualRect.left,
+                                          onPaneA.y - virtualRect.top));
+                PumpMessages(20);
+                ++step;
+            }
+            std::printf("  overlay movement: %d steps in ~1 s, prefetchedB=%d\n", step,
+                        overlay.PrefetchedForTest(winB) ? 1 : 0);
+        }
         // Wait for B's whole-window snapshot to land in the cache.
         bool prefetchedB = false;
         {

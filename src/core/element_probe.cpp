@@ -58,11 +58,17 @@ constexpr uint32_t kWireReplyPrefetchEnd = 2;
 constexpr auto kPrefetchWindowBudget = std::chrono::milliseconds(450);
 // Resume only after this long with no real request served. Hover moves issue a
 // real request whenever the cursor passed the probe move threshold, which during
-// continuous movement is every ~16-20 ms; a 40 ms gap (2-3 such ticks) means the
+// continuous movement is every ~16-20 ms at the overlay (the helper sees them
+// coalesced by its round-trip time); a 40 ms gap (2-3 such ticks) means the
 // cursor genuinely slowed or stopped, so resuming then does not thrash UIA
 // (cut + ElementFromHandle/FindAll restart per tick), while after movement stops
-// the added latency is negligible next to the per-window budgets.
+// the added latency is negligible next to the per-window budgets. Consecutive
+// cuts double the required gap (up to kPrefetchResumeMaxIdleGap) and a completed
+// window resets it: a merely slow real-request cadence (period just over the
+// base gap) then stops triggering resumes after a cut or two instead of burning
+// every retry of every window during one continuous movement.
 constexpr auto kPrefetchResumeIdleGap = std::chrono::milliseconds(40);
+constexpr auto kPrefetchResumeMaxIdleGap = std::chrono::milliseconds(320);
 // Attempts per prefetch window before giving up on it: the first try plus two
 // retries after pause cuts. A window that keeps being cut short (cursor moves
 // again right after every resume) is dropped instead of looping forever; the
@@ -1351,8 +1357,27 @@ struct PrefetchControl {
     bool realPending = false;
     bool hasLastReal = false;
     std::chrono::steady_clock::time_point lastRealServed{};
+    int consecutiveCuts = 0;
+    std::chrono::milliseconds requiredIdle{kPrefetchResumeIdleGap};
     // Lock-free mirror of (abort || pauseRequested) for the collectors' polling.
     std::atomic<bool> stopCollect{false};
+
+    // A collection was cut short by a real request: widen the idle gap required
+    // before the next resume (doubled per consecutive cut, capped).
+    void NoteCut() {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++consecutiveCuts;
+        const int shift = consecutiveCuts < 3 ? consecutiveCuts : 3;
+        requiredIdle = kPrefetchResumeIdleGap * (1 << shift);
+        if (requiredIdle > kPrefetchResumeMaxIdleGap) {
+            requiredIdle = kPrefetchResumeMaxIdleGap;
+        }
+    }
+    void ResetIdle() {
+        std::lock_guard<std::mutex> lock(mutex);
+        consecutiveCuts = 0;
+        requiredIdle = kPrefetchResumeIdleGap;
+    }
 
     void BeginReal() {
         std::lock_guard<std::mutex> lock(mutex);
@@ -1395,8 +1420,7 @@ struct PrefetchControl {
             }
             const auto now = std::chrono::steady_clock::now();
             const bool idleLongEnough =
-                !pauseRequested ||
-                (hasLastReal && now - lastRealServed >= kPrefetchResumeIdleGap);
+                !pauseRequested || (hasLastReal && now - lastRealServed >= requiredIdle);
             if (!realPending && idleLongEnough) {
                 pauseRequested = false;
                 stopCollect.store(false);
@@ -1404,7 +1428,7 @@ struct PrefetchControl {
             }
             auto wake = now + std::chrono::milliseconds(10);
             if (!realPending && pauseRequested && hasLastReal) {
-                const auto resumeAt = lastRealServed + kPrefetchResumeIdleGap;
+                const auto resumeAt = lastRealServed + requiredIdle;
                 if (resumeAt < wake) {
                     wake = resumeAt;
                 }
@@ -1490,6 +1514,7 @@ void PrefetchMain(std::shared_ptr<OutFrames> frames, std::vector<PrefetchJob> jo
             // Cut short by a real request: discard the partial walk and retry
             // this window from the front once real replies settle. stopCollect
             // is still set here because only WaitResumed clears a pause.
+            ctrl->NoteCut();
             queue.front().attempts += 1;
             if (queue.front().attempts >= kMaxPrefetchAttemptsPerWindow) {
                 queue.pop_front();  // repeatedly cut short: give up on this window
@@ -1500,6 +1525,7 @@ void PrefetchMain(std::shared_ptr<OutFrames> frames, std::vector<PrefetchJob> jo
             writeFailed = true;  // tray gone: the request loop sees EOF and exits too
             break;
         }
+        ctrl->ResetIdle();  // a completed window resets the resume-gap ladder
         queue.pop_front();
     }
     // Exactly one terminator, when the batch really ends for whatever reason.

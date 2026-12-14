@@ -5,21 +5,36 @@
 // inherited environment variable PELLIC_FAKE_PROBE_HELPER_MODE:
 //   sleep           read one request, then sleep 30 s without replying (a hung helper)
 //   reply           answer every request immediately with one Pane element around the point
-//   prefetch-slow  real requests answered immediately; a prefetch batch sleeps 700 ms
-//                   per window, checks PeekNamedPipe between windows for a preempting
-//                   real request (aborts the batch then), and otherwise sends one
-//                   prefetch frame per window plus the terminator
-//   prefetch-hang  like prefetch-slow, but the first window sleeps 30 s (a hung app):
-//                   the tray's no-progress watchdog abandons the batch wait, and a
-//                   real request issued meanwhile hits the reply deadline because
-//                   this single-threaded stand-in never reads it in time
+//   prefetch-slow  threaded like the real helper: real requests are answered
+//                   immediately from the request loop while a prefetch thread
+//                   "collects" each window in 700 ms, pausing (cutting the
+//                   window short, retrying it whole after a 40 ms idle gap,
+//                   capped at 3 attempts per window) whenever a real request
+//                   lands, and otherwise sends one prefetch frame per window
+//                   plus exactly one terminator when the batch really ends
+//   prefetch-cut   like prefetch-slow, but the first window's collection is
+//                   always cut short after 80 ms (simulating a window that is
+//                   preempted on every attempt): it is dropped without a frame
+//                   after the attempt cap, the rest of the batch still arrives
+//   prefetch-hang  single-threaded legacy behaviour: the first window sleeps
+//                   30 s (a hung app): the tray's no-progress watchdog abandons
+//                   the batch wait, and a real request issued meanwhile hits the
+//                   reply deadline because this stand-in never reads it in time
 // Anything else acts as reply. This binary is never shipped.
 #include <windows.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cwchar>
 #include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -28,6 +43,12 @@ constexpr uint32_t kWireRequestPrefetchBatch = 2;
 constexpr uint32_t kWireReplyReal = 0;
 constexpr uint32_t kWireReplyPrefetch = 1;
 constexpr uint32_t kWireReplyPrefetchEnd = 2;
+// Mirrors of the real helper's pause/resume constants (see element_probe.cpp).
+constexpr auto kResumeIdleGap = std::chrono::milliseconds(40);
+constexpr auto kResumeMaxIdleGap = std::chrono::milliseconds(320);
+constexpr int kMaxAttemptsPerWindow = 3;
+constexpr DWORD kWindowCollectMs = 700;
+constexpr DWORD kSelfCutCollectMs = 80;
 
 #pragma pack(push, 1)
 struct WireRequest {
@@ -59,6 +80,28 @@ struct WirePrefetchWindow {
 };
 #pragma pack(pop)
 
+void FakeLog(const char* msg, long long extra = -1) {
+    wchar_t path[MAX_PATH]{};
+    DWORD n = ::GetTempPathW(MAX_PATH, path);
+    if (n == 0 || n >= MAX_PATH) {
+        return;
+    }
+    std::wstring full = std::wstring(path, n) + L"pellic_fake_debug.log";
+    HANDLE f = ::CreateFileW(full.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    char buf[256];
+    const int len = std::snprintf(buf, sizeof(buf), "[%llu] %s %lld\n",
+                                  static_cast<unsigned long long>(::GetTickCount64()), msg, extra);
+    DWORD written = 0;
+    if (len > 0) {
+        ::WriteFile(f, buf, static_cast<DWORD>(len), &written, nullptr);
+    }
+    ::CloseHandle(f);
+}
+
 bool ReadExact(HANDLE h, void* buf, DWORD size) {
     auto* p = static_cast<uint8_t*>(buf);
     while (size > 0) {
@@ -85,6 +128,9 @@ bool WriteExact(HANDLE h, const void* buf, DWORD size) {
     return true;
 }
 
+// Serializes frames from the request loop and the prefetch thread.
+std::mutex g_writeMutex;
+
 bool WriteFrame(HANDLE out, uint32_t tag, uint64_t hwnd, const WireElement* chain, uint32_t chainCount,
                 const WireSnapshotElement* snap, uint32_t snapCount) {
     WireReplyHeader header;
@@ -93,6 +139,7 @@ bool WriteFrame(HANDLE out, uint32_t tag, uint64_t hwnd, const WireElement* chai
     header.anchorIndex = -1;
     header.reserved = tag;
     header.hwnd = hwnd;
+    std::lock_guard<std::mutex> lock(g_writeMutex);
     return WriteExact(out, &header, sizeof(header)) &&
            (chainCount == 0 || WriteExact(out, chain, chainCount * sizeof(WireElement))) &&
            (snapCount == 0 || WriteExact(out, snap, snapCount * sizeof(WireSnapshotElement)));
@@ -119,6 +166,232 @@ bool RequestPending(HANDLE in) {
     return ::PeekNamedPipe(in, nullptr, 0, nullptr, &avail, nullptr) && avail >= sizeof(WireRequest);
 }
 
+// Pause/resume control mirroring the real helper's PrefetchControl.
+struct FakeControl {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool abort = false;
+    bool pauseRequested = false;
+    bool realPending = false;
+    bool hasLastReal = false;
+    std::chrono::steady_clock::time_point lastRealServed{};
+    int consecutiveCuts = 0;
+    std::chrono::milliseconds requiredIdle{kResumeIdleGap};
+    std::atomic<bool> stopCollect{false};
+
+    void NoteCut() {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++consecutiveCuts;
+        const int shift = consecutiveCuts < 3 ? consecutiveCuts : 3;
+        requiredIdle = kResumeIdleGap * (1 << shift);
+        if (requiredIdle > kResumeMaxIdleGap) {
+            requiredIdle = kResumeMaxIdleGap;
+        }
+    }
+    void ResetIdle() {
+        std::lock_guard<std::mutex> lock(mutex);
+        consecutiveCuts = 0;
+        requiredIdle = kResumeIdleGap;
+    }
+
+    void BeginReal() {
+        std::lock_guard<std::mutex> lock(mutex);
+        realPending = true;
+        pauseRequested = true;
+        stopCollect.store(true);
+    }
+    void EndReal() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            realPending = false;
+            pauseRequested = true;
+            stopCollect.store(true);
+            hasLastReal = true;
+            lastRealServed = std::chrono::steady_clock::now();
+        }
+        cv.notify_all();
+    }
+    void Abort() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            abort = true;
+            stopCollect.store(true);
+        }
+        cv.notify_all();
+    }
+    bool Aborted() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return abort;
+    }
+    bool WaitResumed() {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            if (abort) {
+                return false;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const bool idleLongEnough =
+                !pauseRequested || (hasLastReal && now - lastRealServed >= requiredIdle);
+            if (!realPending && idleLongEnough) {
+                pauseRequested = false;
+                stopCollect.store(false);
+                return true;
+            }
+            auto wake = now + std::chrono::milliseconds(10);
+            if (!realPending && pauseRequested && hasLastReal) {
+                const auto resumeAt = lastRealServed + requiredIdle;
+                if (resumeAt < wake) {
+                    wake = resumeAt;
+                }
+            }
+            if (wake > now) {
+                cv.wait_for(lock, wake - now);
+            } else {
+                cv.wait_for(lock, std::chrono::milliseconds(1));
+            }
+        }
+    }
+};
+
+enum class CollectOutcome { Done, Cut, Aborted };
+
+// One simulated window collection: sleeps in slices so a pause (real request)
+// or abort cuts it short promptly, like the real walkers' child checks.
+CollectOutcome CollectSliced(DWORD durationMs, FakeControl& ctrl) {
+    const auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        if (ctrl.Aborted()) {
+            return CollectOutcome::Aborted;
+        }
+        if (ctrl.stopCollect.load()) {
+            return CollectOutcome::Cut;
+        }
+        if (std::chrono::steady_clock::now() - start >=
+            std::chrono::milliseconds(durationMs)) {
+            return CollectOutcome::Done;
+        }
+        ::Sleep(5);
+    }
+}
+
+void PrefetchThread(HANDLE out, std::deque<WirePrefetchWindow> jobsIn, bool selfCutFirst,
+                    std::shared_ptr<FakeControl> ctrl) {
+    struct QueuedJob {
+        WirePrefetchWindow job;
+        int index = 0;
+        int attempts = 0;
+    };
+    std::deque<QueuedJob> queue;
+    for (size_t i = 0; i < jobsIn.size(); ++i) {
+        queue.push_back(QueuedJob{jobsIn[i], static_cast<int>(i), 0});
+    }
+    bool writeFailed = false;
+    while (!queue.empty() && !writeFailed) {
+        FakeLog("wait");
+        if (!ctrl->WaitResumed()) {
+            FakeLog("wait-abort");
+            break;
+        }
+        FakeLog("resumed idx", queue.front().index);
+        const QueuedJob& front = queue.front();
+        const bool selfCut = selfCutFirst && front.index == 0;
+        const CollectOutcome outcome =
+            CollectSliced(selfCut ? kSelfCutCollectMs : kWindowCollectMs, *ctrl);
+        FakeLog(outcome == CollectOutcome::Done ? "done idx" : outcome == CollectOutcome::Cut ? "CUT idx" : "ABORT idx",
+                front.index);
+        if (outcome == CollectOutcome::Aborted || ctrl->Aborted()) {
+            break;
+        }
+        // A pause cut (or, for the self-cut window, a simulated always-cut
+        // collection): retry whole after the idle gap, capped per window.
+        if (outcome == CollectOutcome::Cut || selfCut) {
+            ctrl->NoteCut();
+            queue.front().attempts += 1;
+            if (queue.front().attempts >= kMaxAttemptsPerWindow) {
+                queue.pop_front();  // given up: no frame for this window
+            }
+            continue;
+        }
+        FakeLog("write-frame idx", front.index);
+        if (!WritePrefetchFrame(out, front.job)) {
+            FakeLog("write-frame FAILED idx", front.index);
+            writeFailed = true;
+            break;
+        }
+        FakeLog("wrote-frame idx", front.index);
+        ctrl->ResetIdle();
+        queue.pop_front();
+    }
+    FakeLog("terminator");
+    WriteFrame(out, kWireReplyPrefetchEnd, 0, nullptr, 0, nullptr, 0);
+    FakeLog("terminator-done");
+}
+
+// Threaded modes (prefetch-slow / prefetch-cut): the request loop keeps
+// answering real requests immediately while the prefetch thread pauses/resumes.
+int ThreadedPrefetchMain(HANDLE in, HANDLE out, bool selfCutFirst) {
+    std::shared_ptr<FakeControl> ctrl;
+    std::thread prefetchThread;
+    const auto stopPrefetch = [&]() {
+        if (ctrl) {
+            ctrl->Abort();
+        }
+        if (prefetchThread.joinable()) {
+            prefetchThread.join();
+        }
+    };
+    int exitCode = 0;
+    for (;;) {
+        WireRequest req;
+        if (!ReadExact(in, &req, sizeof(req)) || req.magic != kWireMagic) {
+            break;
+        }
+        if ((req.reserved & kWireRequestPrefetchBatch) != 0) {
+            uint32_t count = 0;
+            if (!ReadExact(in, &count, sizeof(count)) || count > 64) {
+                exitCode = 1;
+                break;
+            }
+            WirePrefetchWindow jobs[64];
+            if (count > 0 && !ReadExact(in, jobs, count * sizeof(WirePrefetchWindow))) {
+                exitCode = 1;
+                break;
+            }
+            stopPrefetch();
+            ctrl = std::make_shared<FakeControl>();
+            std::deque<WirePrefetchWindow> queue(jobs, jobs + count);
+            FakeLog("batch-spawn count", static_cast<long long>(count));
+            try {
+                prefetchThread = std::thread(PrefetchThread, out, std::move(queue), selfCutFirst, ctrl);
+            } catch (...) {
+                exitCode = 1;
+                break;
+            }
+            continue;
+        }
+        std::shared_ptr<FakeControl> pauseCtrl = ctrl;
+        if (pauseCtrl) {
+            pauseCtrl->BeginReal();
+            FakeLog("real-begin");
+        }
+        WireElement el;
+        el.rc = RECT{req.x - 5, req.y - 5, req.x + 5, req.y + 5};
+        el.kind = 2;  // ElementKind::Pane
+        if (!WriteFrame(out, kWireReplyReal, req.hwnd, &el, 1, nullptr, 0)) {
+            exitCode = 1;
+            break;
+        }
+        if (pauseCtrl) {
+            pauseCtrl->EndReal();
+            FakeLog("real-end");
+        }
+    }
+    FakeLog("main-exit");
+    stopPrefetch();
+    FakeLog("main-stopped");
+    return exitCode;
+}
+
 }  // namespace
 
 int wmain() {
@@ -130,8 +403,13 @@ int wmain() {
     wchar_t mode[32]{};
     const DWORD modeLen = ::GetEnvironmentVariableW(L"PELLIC_FAKE_PROBE_HELPER_MODE", mode, 32);
     const std::wstring modeStr = modeLen > 0 ? std::wstring(mode, modeLen) : L"reply";
+    if (modeStr == L"prefetch-slow") {
+        return ThreadedPrefetchMain(in, out, /*selfCutFirst=*/false);
+    }
+    if (modeStr == L"prefetch-cut") {
+        return ThreadedPrefetchMain(in, out, /*selfCutFirst=*/true);
+    }
     const bool sleepFirst = modeStr == L"sleep";
-    const bool prefetchSlow = modeStr == L"prefetch-slow" || modeStr == L"prefetch-hang";
     const bool prefetchHang = modeStr == L"prefetch-hang";
     bool slept = false;
     for (;;) {
@@ -154,7 +432,7 @@ int wmain() {
                 ::Sleep((prefetchHang && i == 0) ? 30000 : 700);
                 ok = WritePrefetchFrame(out, jobs[i]);
                 if (ok && RequestPending(in)) {
-                    break;  // a real request preempts: abandon the rest of the batch
+                    break;  // legacy prefetch-hang path: abandon the rest of the batch
                 }
             }
             if (!ok || !WriteFrame(out, kWireReplyPrefetchEnd, 0, nullptr, 0, nullptr, 0)) {
@@ -162,7 +440,6 @@ int wmain() {
             }
             continue;
         }
-        (void)prefetchSlow;
         if (sleepFirst && !slept) {
             slept = true;
             // Long enough that only the tray's reply deadline (not this sleep ending)
