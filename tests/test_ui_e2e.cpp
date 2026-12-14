@@ -2545,6 +2545,9 @@ void TestCoordinatorCaptureFlowE2E(const std::filesystem::path& baseTmpDir) {
     std::filesystem::create_directories(dir / L"pics", ec);
     const std::wstring settings = (dir / L"settings.ini").wstring();
     const std::wstring storage = (dir / L"pics").wstring();
+    // Start from defaults every run: a previous run's gallery_auto_show=0 round would
+    // otherwise leak into the auto-show-on rounds below.
+    std::filesystem::remove(settings, ec);
 
     // The child inherits this: without an input desktop the screen read fails, so it gets a gray frame.
     ::SetEnvironmentVariableW(L"PELLIC_TEST_BLANK_SCREEN", L"1");
