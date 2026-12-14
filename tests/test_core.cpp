@@ -3102,7 +3102,8 @@ void TestSettingsLayout() {
     ASSERT_EQ(sl::CardRowCount(sl::Card::Saving), 1);
     ASSERT_EQ(sl::CardRowCount(sl::Card::Snap), 3);
     ASSERT_EQ(sl::CardRowCount(sl::Card::Hotkey), pellic::kHotkeyActionCount);
-    ASSERT_EQ(sl::kSettingRowCount, 8);
+    const volatile int settingRowCount = sl::kSettingRowCount;
+    ASSERT_EQ(settingRowCount, 8);
     ASSERT_EQ(sl::CardHeightDip(sl::Card::General), 4 * sl::kRowHeightDip);
     ASSERT_EQ(sl::CardHeightDip(sl::Card::Snap), 3 * sl::kRowHeightDip);
     const volatile int rowHeightDip = sl::kRowHeightDip;
