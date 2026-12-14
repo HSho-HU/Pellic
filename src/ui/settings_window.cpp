@@ -89,6 +89,7 @@ enum class HitControl {
     SnapEnabledToggle,
     SnapRegionsToggle,
     SmallElementsToggle,
+    GuideColorToggle,
     HotkeyField0,
     HotkeyField1,
     HotkeyField2,
@@ -563,6 +564,11 @@ struct SettingsWindow::Impl {
             }
         }
 
+        const RECT guideColorToggle = GetToggleRectForRow(8);
+        if (::PtInRect(&guideColorToggle, pt)) {
+            return HitControl::GuideColorToggle;
+        }
+
         return HitControl::None;
     }
 
@@ -784,6 +790,15 @@ struct SettingsWindow::Impl {
                 const AppSettings updated = settings;
                 changedCb(updated);
             }
+            return;
+        }
+
+        if (ctrl == HitControl::GuideColorToggle) {
+            settings.guideColor = settings.guideColor == GuideColorMode::System
+                ? GuideColorMode::Default
+                : GuideColorMode::System;
+            Invalidate();
+            NotifySettingsChanged();
         }
     }
 
@@ -1017,7 +1032,8 @@ struct SettingsWindow::Impl {
                 const bool hoverSnap =
                     hoveredControl == HitControl::SnapEnabledToggle ||
                     hoveredControl == HitControl::SnapRegionsToggle ||
-                    hoveredControl == HitControl::SmallElementsToggle;
+                    hoveredControl == HitControl::SmallElementsToggle ||
+                    hoveredControl == HitControl::GuideColorToggle;
                 DrawCardFrame(g, settings_layout::Card::General, hoverGeneral);
                 DrawCardFrame(g, settings_layout::Card::Saving,
                               hoveredControl == HitControl::LosslessToggle);
@@ -1028,6 +1044,7 @@ struct SettingsWindow::Impl {
                 DrawRowDivider(g, settings_layout::Card::General, 3);
                 DrawRowDivider(g, settings_layout::Card::Snap, 6);
                 DrawRowDivider(g, settings_layout::Card::Snap, 7);
+                DrawRowDivider(g, settings_layout::Card::Snap, 8);
             }
 
             // Row 1: Capture elevated apps
@@ -1261,6 +1278,23 @@ struct SettingsWindow::Impl {
                     pressToggle,
                     dpiScale,
                     disabled);
+            }
+
+            // Row 9: Guide line colour (on = Windows accent colour)
+            {
+                const RECT toggleRc = GetToggleRectForRow(8);
+                const bool hoverToggle = (hoveredControl == HitControl::GuideColorToggle);
+                const bool pressToggle = (pressedControl == HitControl::GuideColorToggle) && hoverToggle;
+
+                DrawRowLabel(g, memDC.get(), 8, L"ガイド線にシステムの色を使う", static_cast<float>(toggleRc.left));
+
+                DrawToggleSwitch(
+                    g,
+                    theme::ToGdiplusRectF(toggleRc),
+                    settings.guideColor == GuideColorMode::System,
+                    hoverToggle,
+                    pressToggle,
+                    dpiScale);
             }
 
             DrawHotkeyCard(g, memDC.get());
