@@ -1433,14 +1433,19 @@ void TestSettingsPersistence() {
     ASSERT_EQ(loadedCleared.stickySnapTarget.width, 0);
     ASSERT_EQ(loadedCleared.stickySnapTarget.height, 0);
 
-    // Guide colour round-trips and a garbage value falls back to the default blue.
-    third.guideColor = pellic::GuideColorMode::System;
-    ASSERT_TRUE(pellic::SaveSettings(third));
-    ASSERT_TRUE(ReadTextFile(settingsPath.wstring()).find("guide_color=system") != std::string::npos);
-    ASSERT_TRUE(pellic::LoadSettings().guideColor == pellic::GuideColorMode::System);
+    // Every guide colour round-trips through settings.ini under its stable lowercase name, and a
+    // garbage value falls back to the default blue.
+    for (const pellic::GuideColorMode mode : pellic::kGuideColorModes) {
+        third.guideColor = mode;
+        ASSERT_TRUE(pellic::SaveSettings(third));
+        const std::string expectedIni = std::string("guide_color=") + pellic::GuideColorModeIniValue(mode);
+        ASSERT_TRUE(ReadTextFile(settingsPath.wstring()).find(expectedIni) != std::string::npos);
+        ASSERT_TRUE(pellic::LoadSettings().guideColor == mode);
+    }
     WriteTextFile(settingsPath.wstring(), "guide_color=banana\r\n");
     ASSERT_TRUE(pellic::LoadSettings().guideColor == pellic::GuideColorMode::Default);
     third.guideColor = pellic::GuideColorMode::Default;
+    ASSERT_TRUE(pellic::SaveSettings(third));
 
     // An invalid in-memory target (active with a zero side, or dimensions while inactive)
     // saves as none.
@@ -3442,18 +3447,55 @@ void TestGuideColor() {
     std::printf("Running TestGuideColor...\n");
     using pellic::GuideColorMode;
 
-    // Parse: unknown text keeps the previous value; known values are case-insensitive.
-    GuideColorMode mode = GuideColorMode::Default;
+    // Every mode has a stable lowercase ini name, and parsing accepts any case and padding.
+    struct KnownValue {
+        GuideColorMode mode;
+        const char* name;
+    };
+    const KnownValue known[] = {
+        {GuideColorMode::Default, "default"},
+        {GuideColorMode::System, "system"},
+        {GuideColorMode::Red, "red"},
+        {GuideColorMode::Green, "green"},
+        {GuideColorMode::Yellow, "yellow"},
+        {GuideColorMode::Pink, "pink"},
+        {GuideColorMode::White, "white"},
+    };
+    for (const KnownValue& entry : known) {
+        ASSERT_EQ(std::string(pellic::GuideColorModeIniValue(entry.mode)), std::string(entry.name));
+        GuideColorMode parsed = GuideColorMode::Default;
+        ASSERT_TRUE(pellic::ParseGuideColorMode(entry.name, parsed));
+        ASSERT_TRUE(parsed == entry.mode);
+        std::string upper = entry.name;
+        for (char& ch : upper) {
+            ch = (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 'a' + 'A') : ch;
+        }
+        ASSERT_TRUE(pellic::ParseGuideColorMode("  " + upper + "\r\n", parsed));
+        ASSERT_TRUE(parsed == entry.mode);
+    }
+
+    // Unknown text keeps the previous value and reports failure.
+    GuideColorMode mode = GuideColorMode::Pink;
     ASSERT_TRUE(!pellic::ParseGuideColorMode("bogus", mode));
-    ASSERT_TRUE(mode == GuideColorMode::Default);
-    ASSERT_TRUE(pellic::ParseGuideColorMode("SYSTEM", mode));
-    ASSERT_TRUE(mode == GuideColorMode::System);
+    ASSERT_TRUE(mode == GuideColorMode::Pink);
     ASSERT_TRUE(!pellic::ParseGuideColorMode("", mode));
-    ASSERT_TRUE(mode == GuideColorMode::System);
-    ASSERT_TRUE(pellic::ParseGuideColorMode("default", mode));
-    ASSERT_TRUE(mode == GuideColorMode::Default);
-    ASSERT_EQ(std::string(pellic::GuideColorModeIniValue(GuideColorMode::System)), std::string("system"));
-    ASSERT_EQ(std::string(pellic::GuideColorModeIniValue(GuideColorMode::Default)), std::string("default"));
+    ASSERT_TRUE(mode == GuideColorMode::Pink);
+    ASSERT_TRUE(!pellic::ParseGuideColorMode("grey", mode));
+
+    // The settings-window swatch order: default, system, then the five presets.
+    const volatile int swatchModes = pellic::kGuideColorModeCount;
+    ASSERT_EQ(swatchModes, 7);
+    ASSERT_TRUE(pellic::kGuideColorModes.size() == static_cast<size_t>(swatchModes));
+    ASSERT_TRUE(pellic::kGuideColorModes[0] == GuideColorMode::Default);
+    ASSERT_TRUE(pellic::kGuideColorModes[1] == GuideColorMode::System);
+    ASSERT_TRUE(pellic::kGuideColorModes[6] == GuideColorMode::White);
+    for (const GuideColorMode listed : pellic::kGuideColorModes) {
+        bool seen = false;
+        for (const KnownValue& entry : known) {
+            seen = seen || (entry.mode == listed);
+        }
+        ASSERT_TRUE(seen);
+    }
 
     // Channel conversion: DWM AccentColor is ABGR, DwmGetColorizationColor is ARGB.
     const COLORREF fromAbgr = pellic::ColorRefFromAbgr(0xFFF6823Bu);
@@ -3470,20 +3512,55 @@ void TestGuideColor() {
     const COLORREF half = pellic::LightenColor(RGB(0, 0, 0), 50);
     ASSERT_TRUE(GetRValue(half) == 128 && GetGValue(half) == 128 && GetBValue(half) == 128);
 
-    // Default pair is the app blue; the derived hover is lighter than the accent.
+    // Default pair is the app blue, unchanged.
     const pellic::GuideColors def = pellic::DefaultGuideColors();
     ASSERT_TRUE(def.accent == RGB(0x3B, 0x82, 0xF6) && def.hover == RGB(0x60, 0xA5, 0xFA));
     ASSERT_TRUE(pellic::ResolveGuideColors(GuideColorMode::Default).accent == def.accent);
+    ASSERT_TRUE(pellic::ResolveGuideColors(GuideColorMode::Default).hover == def.hover);
+    ASSERT_TRUE(pellic::GuideColorPresetAccent(GuideColorMode::Default) == def.accent);
+
+    // Each preset keeps its exact accent, and the system/default swatches fall back to the blue.
+    ASSERT_TRUE(pellic::GuideColorPresetAccent(GuideColorMode::Red) == RGB(0xEF, 0x44, 0x44));
+    ASSERT_TRUE(pellic::GuideColorPresetAccent(GuideColorMode::Green) == RGB(0x22, 0xC5, 0x5E));
+    ASSERT_TRUE(pellic::GuideColorPresetAccent(GuideColorMode::Yellow) == RGB(0xEA, 0xB3, 0x08));
+    ASSERT_TRUE(pellic::GuideColorPresetAccent(GuideColorMode::Pink) == RGB(0xEC, 0x48, 0x99));
+    ASSERT_TRUE(pellic::GuideColorPresetAccent(GuideColorMode::White) == RGB(255, 255, 255));
+    ASSERT_TRUE(pellic::GuideColorPresetAccent(GuideColorMode::System) == def.accent);
+
+    // A preset resolves to its own accent (none is dark enough to be lifted) with a derived hover.
+    const GuideColorMode presets[] = {
+        GuideColorMode::Red,
+        GuideColorMode::Green,
+        GuideColorMode::Yellow,
+        GuideColorMode::Pink,
+        GuideColorMode::White,
+    };
+    for (const GuideColorMode preset : presets) {
+        const pellic::GuideColors colors = pellic::ResolveGuideColors(preset);
+        ASSERT_TRUE(colors.accent == pellic::GuideColorPresetAccent(preset));
+        ASSERT_TRUE(colors.hover == pellic::LightenColor(colors.accent, 18));
+        ASSERT_TRUE(GetRValue(colors.hover) >= GetRValue(colors.accent));
+        ASSERT_TRUE(GetGValue(colors.hover) >= GetGValue(colors.accent));
+        ASSERT_TRUE(GetBValue(colors.hover) >= GetBValue(colors.accent));
+    }
+    // White is the extreme: the hover cannot get lighter, so it stays equal.
+    const pellic::GuideColors white = pellic::ResolveGuideColors(GuideColorMode::White);
+    ASSERT_TRUE(white.accent == RGB(255, 255, 255) && white.hover == RGB(255, 255, 255));
+
+    // A very dark accent is lifted so the lines stay visible on the dimmed screen.
     const pellic::GuideColors derived = pellic::GuideColorsFromAccent(RGB(0xE0, 0x30, 0x30));
     ASSERT_TRUE(derived.accent == RGB(0xE0, 0x30, 0x30));
     ASSERT_TRUE(GetRValue(derived.hover) > 0xE0 && GetGValue(derived.hover) > 0x30 && GetBValue(derived.hover) > 0x30);
-    // A very dark accent is lifted so the lines stay visible on the dimmed screen.
     const pellic::GuideColors dark = pellic::GuideColorsFromAccent(RGB(0, 0, 0x30));
     ASSERT_TRUE(dark.accent != RGB(0, 0, 0x30));
     ASSERT_TRUE(GetBValue(dark.hover) > GetBValue(dark.accent));
-    // System mode always yields some colour (registry, DWM or the blue fallback).
+
+    // System mode always yields some colour (registry, DWM or the blue fallback). The hover is at
+    // least as bright in every channel - equal when the accent is already white.
     const pellic::GuideColors sys = pellic::ResolveGuideColors(GuideColorMode::System);
-    ASSERT_TRUE(sys.hover != sys.accent || sys.accent == RGB(255, 255, 255));
+    ASSERT_TRUE(GetRValue(sys.hover) >= GetRValue(sys.accent));
+    ASSERT_TRUE(GetGValue(sys.hover) >= GetGValue(sys.accent));
+    ASSERT_TRUE(GetBValue(sys.hover) >= GetBValue(sys.accent));
 }
 
 void TestSettingsLayout() {
@@ -3561,6 +3638,62 @@ void TestSettingsLayout() {
     ASSERT_EQ(sl::FitWindowExtentPx(1200, 1040, 12), 1040 - 24);
     ASSERT_EQ(sl::FitWindowExtentPx(1200, 1040, 0), 1040);
     ASSERT_TRUE(sl::FitWindowExtentPx(1200, 1040, 12) <= 1040);
+
+    // Guide colour swatches: one round cell per mode, right-aligned and vertically centred in
+    // row 8, spaced so the selected ring cannot touch its neighbour.
+    const volatile int swatchCount = pellic::kGuideColorModeCount;
+    ASSERT_EQ(swatchCount, 7);
+    const volatile int swatchSize = sl::kGuideSwatchSizeDip;
+    const volatile int swatchGap = sl::kGuideSwatchGapDip;
+    ASSERT_TRUE(swatchSize >= 18 && swatchSize <= 26);
+    ASSERT_TRUE(swatchGap >= 6 && swatchGap <= 12);
+    ASSERT_TRUE(swatchSize < sl::kRowHeightDip);
+    const int swatchRowWidth = swatchCount * swatchSize + (swatchCount - 1) * swatchGap;
+    const volatile int cardInnerLeft = sl::kOuterPadXDip + sl::kCardPadXDip;
+    const volatile int cardInnerRight = sl::kClientWidthDip - sl::kOuterPadXDip - sl::kCardPadXDip;
+    // The row fits in the card at 100% DPI and still leaves room for the label.
+    ASSERT_TRUE(cardInnerRight - swatchRowWidth > cardInnerLeft + 120);
+    const int rowTop = sl::SettingRowTopDip(8);
+    const int rowH = sl::kRowHeightDip;
+    const sl::SwatchRect firstSwatch =
+        sl::SwatchRectIn(rowTop, rowH, cardInnerRight, 0, swatchCount, swatchSize, swatchGap);
+    const sl::SwatchRect secondSwatch =
+        sl::SwatchRectIn(rowTop, rowH, cardInnerRight, 1, swatchCount, swatchSize, swatchGap);
+    const sl::SwatchRect lastSwatch =
+        sl::SwatchRectIn(rowTop, rowH, cardInnerRight, swatchCount - 1, swatchCount, swatchSize, swatchGap);
+    ASSERT_EQ(lastSwatch.right, cardInnerRight);  // flush with the card padding
+    ASSERT_EQ(firstSwatch.left, cardInnerRight - swatchRowWidth);
+    ASSERT_EQ(lastSwatch.left, firstSwatch.left + (swatchCount - 1) * (swatchSize + swatchGap));
+    ASSERT_EQ(firstSwatch.right - firstSwatch.left, swatchSize);
+    ASSERT_TRUE(firstSwatch.left >= cardInnerLeft);
+    // Even gaps between neighbours; the same vertical position for the whole row.
+    ASSERT_EQ(secondSwatch.left - firstSwatch.right, swatchGap);
+    ASSERT_EQ(secondSwatch.top, firstSwatch.top);
+    ASSERT_EQ(lastSwatch.top, firstSwatch.top);
+    // Vertically centred in the row band.
+    const int leading = firstSwatch.top - rowTop;
+    const int trailing = rowTop + rowH - firstSwatch.bottom;
+    ASSERT_TRUE(leading >= 6 && trailing >= 6);
+    ASSERT_TRUE(leading - trailing <= 1 && trailing - leading <= 1);
+    // The index is clamped, so a stale hit index cannot step outside the row.
+    ASSERT_EQ(sl::SwatchRectIn(rowTop, rowH, cardInnerRight, 99, swatchCount, swatchSize, swatchGap).left,
+              lastSwatch.left);
+    ASSERT_EQ(sl::SwatchRectIn(rowTop, rowH, cardInnerRight, -3, swatchCount, swatchSize, swatchGap).left,
+              firstSwatch.left);
+    // An empty row draws nothing.
+    const sl::SwatchRect noSwatches =
+        sl::SwatchRectIn(rowTop, rowH, cardInnerRight, 0, 0, swatchSize, swatchGap);
+    ASSERT_EQ(noSwatches.right - noSwatches.left, 0);
+    // The metrics scale with DPI: at 150% the row grows by the same factor and stays flush.
+    const sl::SwatchRect scaledFirst =
+        sl::SwatchRectIn(0, rowH * 3 / 2, cardInnerRight * 3 / 2, 0, swatchCount,
+                         swatchSize * 3 / 2, swatchGap * 3 / 2);
+    const sl::SwatchRect scaledLast =
+        sl::SwatchRectIn(0, rowH * 3 / 2, cardInnerRight * 3 / 2, swatchCount - 1, swatchCount,
+                         swatchSize * 3 / 2, swatchGap * 3 / 2);
+    ASSERT_EQ(scaledLast.bottom - scaledLast.top, swatchSize * 3 / 2);
+    ASSERT_EQ(scaledLast.right, cardInnerRight * 3 / 2);
+    ASSERT_EQ(scaledLast.right - scaledFirst.left, swatchRowWidth * 3 / 2);
 }
 
 namespace {
