@@ -178,18 +178,25 @@ int MinElementSizePx(unsigned dpi);
 // at least minSizePx) for the cap above and for mayBeDefault -- a control is never large for
 // these purposes and never mayBeDefault, however big it is. The result is empty when the window
 // itself is empty after clipping, otherwise chain[0] is the window (mayBeDefault == true).
+// With includeSmallElements == false the pre-small-elements cut-off applies instead (the chain
+// as it was before 8cef067 / cae144f): only region kinds are kept, and only when both sides
+// reach minSizePx after clipping, so at most kMaxElementLevelsBelowWindow levels sit below the
+// window and wheel-down stops at the innermost large region. The default highlight is the same
+// rectangle in both modes (innermost large region containing the cursor, else the window).
 ElementChain BuildElementChainLevels(
     const RECT& window,
     const std::vector<ElementRect>& rawInnerRects,
     const RECT& virtualRect,
-    int minSizePx = kMinElementSizeDip);
+    int minSizePx = kMinElementSizeDip,
+    bool includeSmallElements = true);
 
 // Rectangle-only view of BuildElementChainLevels (kept for callers that do not need kinds).
 std::vector<RECT> BuildElementChain(
     const RECT& window,
     const std::vector<ElementRect>& rawInnerRects,
     const RECT& virtualRect,
-    int minSizePx = kMinElementSizeDip);
+    int minSizePx = kMinElementSizeDip,
+    bool includeSmallElements = true);
 
 // Adds the whole display (the monitor rect containing the cursor, clipped to the virtual
 // screen like every other rect) as the outermost level above the window, so wheel-up from the
@@ -253,6 +260,10 @@ struct StickySizeTarget {
 
 StickySizeTarget StickyTargetForRect(const RECT& rc) noexcept;
 
+// The target usable for resolution and persistence: inactive unless active with both sides
+// positive (persisted values that are missing or garbage sanitize to none).
+StickySizeTarget SanitizeStickySizeTarget(const StickySizeTarget& target) noexcept;
+
 // |log(w/targetW)| + |log(h/targetH)|; a huge value when any side is not positive.
 double SizeLogDistance(int width, int height, int targetWidth, int targetHeight) noexcept;
 
@@ -315,6 +326,7 @@ int FindSnapshotEntryAt(const ElementSnapshot& snapshot, POINT pt);
 // Empty when no entry below the anchor contains pt or the snapshot is malformed.
 ElementChain BuildElementChainFromSnapshot(const RECT& window, const ElementSnapshot& snapshot,
                                            POINT pt, const RECT& virtualRect,
-                                           int minSizePx = kMinElementSizeDip);
+                                           int minSizePx = kMinElementSizeDip,
+                                           bool includeSmallElements = true);
 
 }  // namespace pellic

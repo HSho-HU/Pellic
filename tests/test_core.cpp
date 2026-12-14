@@ -2505,6 +2505,100 @@ void TestElementSnapLogic() {
         ASSERT_TRUE(levels3[1].kind == EK::Button);
     }
 
+    // Small elements off (snap_small_elements=0): the pre-8cef067 cut-off -- region kinds
+    // only, both sides at least the DPI-scaled minimum, at most three levels below the
+    // window. Small regions and every control drop out, so wheel-down stops at the
+    // innermost large region; the default rectangle is the same as with small elements on.
+    {
+        using EK = pellic::ElementKind;
+        const std::vector<pellic::ElementRect> raw = {
+            {{100, 181, 900, 700}, EK::Document},  // large region 1 (800x519)
+            {{110, 190, 500, 600}, EK::Pane},      // large region 2 (390x410)
+            {{150, 200, 550, 600}, EK::Edit},      // large control (350x400 after clipping)
+            {{160, 210, 480, 590}, EK::Group},     // large region 3 (320x380)
+            {{200, 250, 280, 330}, EK::Pane},      // small region (80x80)
+            {{210, 260, 270, 290}, EK::Button},    // small control (60x30)
+        };
+        const RECT groupRect{160, 210, 480, 590};
+        const RECT buttonRect{210, 260, 270, 290};
+        const auto levelsOn = pellic::BuildElementChainLevels(win, raw, virt, 120, true);
+        ASSERT_EQ(levelsOn.size(), size_t{7});
+        ASSERT_TRUE(levelsOn[3].kind == EK::Edit && !levelsOn[3].mayBeDefault);
+        ASSERT_TRUE(levelsOn[6].kind == EK::Button && ::EqualRect(&levelsOn[6].rect, &buttonRect) != FALSE);
+
+        const auto levelsOff = pellic::BuildElementChainLevels(win, raw, virt, 120, false);
+        ASSERT_EQ(levelsOff.size(), size_t{4});  // window + the three large regions only
+        ASSERT_TRUE(levelsOff[1].kind == EK::Document && levelsOff[1].mayBeDefault);
+        ASSERT_TRUE(levelsOff[2].kind == EK::Pane && levelsOff[2].mayBeDefault);
+        ASSERT_TRUE(levelsOff[3].kind == EK::Group && levelsOff[3].mayBeDefault);
+        ASSERT_TRUE(::EqualRect(&levelsOff[3].rect, &groupRect) != FALSE);
+        // Default over the button: the group in both modes (only the levelsUp numbering differs).
+        const POINT onButton{240, 275};
+        ASSERT_EQ(pellic::DefaultLevelsUp(levelsOff, onButton), 0);
+        { const RECT got = pellic::RectForLevelsUp(levelsOff, pellic::DefaultLevelsUp(levelsOff, onButton)); ASSERT_TRUE(::EqualRect(&got, &groupRect) != FALSE); }
+        { const RECT gotOn = pellic::RectForLevelsUp(levelsOn, pellic::DefaultLevelsUp(levelsOn, onButton)); const RECT gotOff = pellic::RectForLevelsUp(levelsOff, pellic::DefaultLevelsUp(levelsOff, onButton)); ASSERT_TRUE(::EqualRect(&gotOn, &gotOff) != FALSE); }
+        // Over the tabs/toolbar (window only) the default is the window in both modes.
+        { const RECT gotOn = pellic::RectForLevelsUp(levelsOn, pellic::DefaultLevelsUp(levelsOn, POINT{200, 120})); const RECT gotOff = pellic::RectForLevelsUp(levelsOff, pellic::DefaultLevelsUp(levelsOff, POINT{200, 120})); ASSERT_TRUE(::EqualRect(&gotOn, &win) != FALSE && ::EqualRect(&gotOff, &win) != FALSE); }
+        // Wheel-down is clamped at the group when off; when on it walks group -> small -> button.
+        ASSERT_EQ(pellic::StepLevelsUp(pellic::DefaultLevelsUp(levelsOff, onButton), static_cast<int>(levelsOff.size()), -1), 0);
+        { const RECT got = pellic::RectForLevelsUp(levelsOff, 0); ASSERT_TRUE(::EqualRect(&got, &groupRect) != FALSE); }
+        { const RECT got = pellic::RectForLevelsUp(levelsOn, pellic::StepLevelsUp(pellic::StepLevelsUp(pellic::DefaultLevelsUp(levelsOn, onButton), 7, -1), 7, -1)); ASSERT_TRUE(::EqualRect(&got, &buttonRect) != FALSE); }
+
+        // The Other catch-all counted as a control, not a region, even before it had siblings.
+        const std::vector<pellic::ElementRect> rawOther = {{{150, 150, 600, 600}, EK::Other}};
+        ASSERT_EQ(pellic::BuildElementChainLevels(win, rawOther, virt, 120, false).size(), size_t{1});
+        const auto otherOn = pellic::BuildElementChainLevels(win, rawOther, virt, 120, true);
+        ASSERT_EQ(otherOn.size(), size_t{2});
+        ASSERT_TRUE(otherOn[1].kind == EK::Other && !otherOn[1].mayBeDefault);
+
+        // The cut-off uses the DPI-scaled minimum per side: 170 px wide is under 180 (150%)
+        // but over 120 (100%).
+        const std::vector<pellic::ElementRect> rawNarrow = {{{150, 150, 320, 600}, EK::Pane}};
+        ASSERT_EQ(pellic::BuildElementChainLevels(win, rawNarrow, virt, pellic::MinElementSizePx(144), false).size(), size_t{1});
+        const auto narrowOff = pellic::BuildElementChainLevels(win, rawNarrow, virt, pellic::MinElementSizePx(96), false);
+        ASSERT_EQ(narrowOff.size(), size_t{2});
+        ASSERT_TRUE(narrowOff[1].mayBeDefault);
+        ASSERT_EQ(pellic::BuildElementChainLevels(win, rawNarrow, virt, pellic::MinElementSizePx(144), true).size(), size_t{2});
+
+        // A fourth large region and the small region below it: on keeps the small tail under
+        // the third large region, off stops at the third large region (the old total cap).
+        const std::vector<pellic::ElementRect> rawCap = {
+            {{100, 181, 900, 700}, EK::Document},
+            {{110, 190, 800, 690}, EK::Pane},
+            {{120, 200, 700, 680}, EK::Group},
+            {{130, 210, 600, 670}, EK::Pane},   // large 4 -> skipped in both modes
+            {{200, 300, 280, 380}, EK::Pane},   // small region below it (80x80)
+        };
+        const RECT large3{120, 200, 700, 680};
+        const auto capOn = pellic::BuildElementChainLevels(win, rawCap, virt, 120, true);
+        ASSERT_EQ(capOn.size(), size_t{5});
+        ASSERT_TRUE(capOn[4].kind == EK::Pane && !capOn[4].mayBeDefault);
+        const auto capOff = pellic::BuildElementChainLevels(win, rawCap, virt, 120, false);
+        ASSERT_EQ(capOff.size(), size_t{4});
+        ASSERT_TRUE(::EqualRect(&capOff[3].rect, &large3) != FALSE);
+        { const RECT gotOn = pellic::RectForLevelsUp(capOn, pellic::DefaultLevelsUp(capOn, POINT{240, 340})); const RECT gotOff = pellic::RectForLevelsUp(capOff, pellic::DefaultLevelsUp(capOff, POINT{240, 340})); ASSERT_TRUE(::EqualRect(&gotOn, &large3) != FALSE && ::EqualRect(&gotOff, &large3) != FALSE); }
+
+        // A persisted sticky size below the off cut-off (a 60x30 button chosen while small
+        // elements were on) resolves to the closest allowed level: the group, not the button.
+        const pellic::StickySizeTarget buttonTarget{true, 60, 30};
+        { const RECT got = pellic::RectForLevelsUp(levelsOff, pellic::ResolveLevelsUp(levelsOff, onButton, false, 120, buttonTarget)); ASSERT_TRUE(::EqualRect(&got, &groupRect) != FALSE); }
+        { const RECT got = pellic::RectForLevelsUp(levelsOn, pellic::ResolveLevelsUp(levelsOn, onButton, false, 120, buttonTarget)); ASSERT_TRUE(::EqualRect(&got, &buttonRect) != FALSE); }
+        // Wheeling down (clamped at the default group) clears a stale small target; wheeling
+        // up from the group remembers the pane size.
+        pellic::StickySizeTarget offTarget = buttonTarget;
+        pellic::UpdateStickyTargetAfterWheel(levelsOff, onButton, false, 120, 0, offTarget);
+        ASSERT_TRUE(!offTarget.active);
+        pellic::UpdateStickyTargetAfterWheel(levelsOff, onButton, false, 120, 1, offTarget);
+        ASSERT_TRUE(offTarget.active && offTarget.width == 390 && offTarget.height == 410);
+
+        // Sanitizing persisted targets: only active with both sides positive survives.
+        ASSERT_TRUE(pellic::SanitizeStickySizeTarget(pellic::StickySizeTarget{true, 320, 200}).width == 320);
+        ASSERT_TRUE(!pellic::SanitizeStickySizeTarget(pellic::StickySizeTarget{}).active);
+        ASSERT_TRUE(!pellic::SanitizeStickySizeTarget(pellic::StickySizeTarget{false, 320, 200}).active);
+        ASSERT_TRUE(!pellic::SanitizeStickySizeTarget(pellic::StickySizeTarget{true, 0, 200}).active);
+        ASSERT_TRUE(!pellic::SanitizeStickySizeTarget(pellic::StickySizeTarget{true, 320, -1}).active);
+    }
+
     // Sticky wheel size: 1 < 2 = 3 < 4 (2 and 3 are siblings inside 4). Wheeling onto 2
     // remembers its size; crossing the gap over 4 shows 4; reaching 3 snaps to 3.
     {
@@ -2693,6 +2787,18 @@ void TestElementSnapLogic() {
         ASSERT_EQ(pellic::ClosestLevelsUpToSize(chainB, onB, sizeA.width, sizeA.height), 1);
         { const RECT got = pellic::RectForLevelsUp(chainB, pellic::ClosestLevelsUpToSize(chainB, onB, sizeA.width, sizeA.height)); ASSERT_TRUE(::EqualRect(&got, &btnB) != FALSE); }
         ASSERT_EQ(pellic::ResolveLevelsUp(chainB, onB, false, 120, sizeA), 1);
+        // With small elements off the snapshot chain stops at the anchor pane: the button
+        // and text entries drop out, and a sticky button-size target resolves to the pane
+        // (the closest allowed level) instead of snapping onto the sibling button.
+        const auto chainSnapOff = pellic::BuildElementChainFromSnapshot(win, snap, onB, virt, 120, false);
+        ASSERT_EQ(chainSnapOff.size(), size_t{3});
+        ASSERT_TRUE(chainSnapOff[2].kind == EK::Pane && chainSnapOff[2].mayBeDefault);
+        ASSERT_TRUE(::EqualRect(&chainSnapOff[2].rect, &pane) != FALSE);
+        { const RECT got = pellic::RectForLevelsUp(chainSnapOff, pellic::ResolveLevelsUp(chainSnapOff, onB, false, 120, sizeA)); ASSERT_TRUE(::EqualRect(&got, &pane) != FALSE); }
+        // Same through the small wide region entry: off keeps only window -> document -> pane.
+        const auto chainWideOff = pellic::BuildElementChainFromSnapshot(win, snap, onWideBtn, virt, 120, false);
+        ASSERT_EQ(chainWideOff.size(), size_t{3});
+        ASSERT_TRUE(::EqualRect(&chainWideOff.back().rect, &pane) != FALSE);
         // No entry below the anchor at the gap/outside points: no provisional chain.
         ASSERT_TRUE(pellic::BuildElementChainFromSnapshot(win, snap, onGap, virt, 120).empty());
         ASSERT_TRUE(pellic::BuildElementChainFromSnapshot(win, snap, outside, virt, 120).empty());

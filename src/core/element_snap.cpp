@@ -91,7 +91,8 @@ ElementChain BuildElementChainLevels(
     const RECT& window,
     const std::vector<ElementRect>& rawInnerRects,
     const RECT& virtualRect,
-    int minSizePx) {
+    int minSizePx,
+    bool includeSmallElements) {
     ElementChain chain;
     RECT outer{};
     if (!::IntersectRect(&outer, &window, &virtualRect) || IsEmpty(outer)) {
@@ -126,6 +127,11 @@ ElementChain BuildElementChainLevels(
         // still kept (clipped to the last kept level), so they stay reachable by wheel-down.
         // Controls never count as large and never mayBeDefault, however big they are.
         const bool region = IsRegionElementKind(raw.kind);
+        // Small elements off: the pre-8cef067 cut-off -- region kinds only, and only when both
+        // sides reach the minimum size, so wheel-down stops at the innermost large region.
+        if (!includeSmallElements && (!region || !IsLargeLevel(clipped, minSizePx))) {
+            continue;
+        }
         const bool largeRegion = region && IsLargeLevel(clipped, minSizePx);
         if (largeRegion && largeBelowWindow >= kMaxElementLevelsBelowWindow) {
             continue;
@@ -142,8 +148,10 @@ std::vector<RECT> BuildElementChain(
     const RECT& window,
     const std::vector<ElementRect>& rawInnerRects,
     const RECT& virtualRect,
-    int minSizePx) {
-    const ElementChain levels = BuildElementChainLevels(window, rawInnerRects, virtualRect, minSizePx);
+    int minSizePx,
+    bool includeSmallElements) {
+    const ElementChain levels =
+        BuildElementChainLevels(window, rawInnerRects, virtualRect, minSizePx, includeSmallElements);
     std::vector<RECT> chain;
     chain.reserve(levels.size());
     for (const ElementLevel& level : levels) {
@@ -288,6 +296,13 @@ StickySizeTarget StickyTargetForRect(const RECT& rc) noexcept {
         return StickySizeTarget{};
     }
     return StickySizeTarget{true, w, h};
+}
+
+StickySizeTarget SanitizeStickySizeTarget(const StickySizeTarget& target) noexcept {
+    if (!target.active || target.width <= 0 || target.height <= 0) {
+        return StickySizeTarget{};
+    }
+    return target;
 }
 
 double SizeLogDistance(int width, int height, int targetWidth, int targetHeight) noexcept {
@@ -490,7 +505,8 @@ int FindSnapshotEntryAt(const ElementSnapshot& snapshot, POINT pt) {
 }
 
 ElementChain BuildElementChainFromSnapshot(const RECT& window, const ElementSnapshot& snapshot,
-                                           POINT pt, const RECT& virtualRect, int minSizePx) {
+                                           POINT pt, const RECT& virtualRect, int minSizePx,
+                                           bool includeSmallElements) {
     const int best = FindSnapshotEntryAt(snapshot, pt);
     if (best < 0) {
         return {};
@@ -503,7 +519,7 @@ ElementChain BuildElementChainFromSnapshot(const RECT& window, const ElementSnap
     }
     std::reverse(ancestry.begin(), ancestry.end());
     raw.insert(raw.end(), ancestry.begin(), ancestry.end());
-    return BuildElementChainLevels(window, raw, virtualRect, minSizePx);
+    return BuildElementChainLevels(window, raw, virtualRect, minSizePx, includeSmallElements);
 }
 
 }  // namespace pellic
