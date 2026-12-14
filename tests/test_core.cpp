@@ -18,6 +18,7 @@
 #include "core/element_probe.h"
 #include "core/element_snap.h"
 #include "core/gdiplus_scope.h"
+#include "core/guide_color.h"
 #include "core/hotkeys.h"
 #include "core/image_buffer.h"
 #include "core/image_format.h"
@@ -1369,6 +1370,7 @@ void TestSettingsPersistence() {
     ASSERT_TRUE(defaults.snapEnabled);  // defaults on: current behaviour
     ASSERT_TRUE(defaults.snapRegions);
     ASSERT_TRUE(defaults.snapSmallElements);  // default on: current behaviour
+    ASSERT_TRUE(defaults.guideColor == pellic::GuideColorMode::Default);  // existing users keep the blue
     ASSERT_TRUE(!defaults.stickySnapTarget.active);
 
     pellic::AppSettings custom;
@@ -1429,6 +1431,15 @@ void TestSettingsPersistence() {
     ASSERT_TRUE(!loadedCleared.stickySnapTarget.active);
     ASSERT_EQ(loadedCleared.stickySnapTarget.width, 0);
     ASSERT_EQ(loadedCleared.stickySnapTarget.height, 0);
+
+    // Guide colour round-trips and a garbage value falls back to the default blue.
+    third.guideColor = pellic::GuideColorMode::System;
+    ASSERT_TRUE(pellic::SaveSettings(third));
+    ASSERT_TRUE(ReadTextFile(settingsPath.wstring()).find("guide_color=system") != std::string::npos);
+    ASSERT_TRUE(pellic::LoadSettings().guideColor == pellic::GuideColorMode::System);
+    WriteTextFile(settingsPath.wstring(), "guide_color=banana\r\n");
+    ASSERT_TRUE(pellic::LoadSettings().guideColor == pellic::GuideColorMode::Default);
+    third.guideColor = pellic::GuideColorMode::Default;
 
     // An invalid in-memory target (active with a zero side, or dimensions while inactive)
     // saves as none.
@@ -3426,19 +3437,67 @@ void TestLosslessPngSaving() {
     ASSERT_EQ(pellic::GdiplusScope::ActiveRefCount(), size_t{0});
 }
 
+void TestGuideColor() {
+    std::printf("Running TestGuideColor...\n");
+    using pellic::GuideColorMode;
+
+    // Parse: unknown text keeps the previous value; known values are case-insensitive.
+    GuideColorMode mode = GuideColorMode::Default;
+    ASSERT_TRUE(!pellic::ParseGuideColorMode("bogus", mode));
+    ASSERT_TRUE(mode == GuideColorMode::Default);
+    ASSERT_TRUE(pellic::ParseGuideColorMode("SYSTEM", mode));
+    ASSERT_TRUE(mode == GuideColorMode::System);
+    ASSERT_TRUE(!pellic::ParseGuideColorMode("", mode));
+    ASSERT_TRUE(mode == GuideColorMode::System);
+    ASSERT_TRUE(pellic::ParseGuideColorMode("default", mode));
+    ASSERT_TRUE(mode == GuideColorMode::Default);
+    ASSERT_EQ(std::string(pellic::GuideColorModeIniValue(GuideColorMode::System)), std::string("system"));
+    ASSERT_EQ(std::string(pellic::GuideColorModeIniValue(GuideColorMode::Default)), std::string("default"));
+
+    // Channel conversion: DWM AccentColor is ABGR, DwmGetColorizationColor is ARGB.
+    const COLORREF fromAbgr = pellic::ColorRefFromAbgr(0xFFF6823Bu);
+    ASSERT_TRUE(GetRValue(fromAbgr) == 0x3B && GetGValue(fromAbgr) == 0x82 && GetBValue(fromAbgr) == 0xF6);
+    const COLORREF fromArgb = pellic::ColorRefFromArgb(0xC43B82F6u);
+    ASSERT_TRUE(GetRValue(fromArgb) == 0x3B && GetGValue(fromArgb) == 0x82 && GetBValue(fromArgb) == 0xF6);
+
+    // Lighten: 0 keeps, 100 is white, 50 is halfway, out-of-range is clamped.
+    const COLORREF base = RGB(0x20, 0x40, 0x80);
+    ASSERT_TRUE(pellic::LightenColor(base, 0) == base);
+    ASSERT_TRUE(pellic::LightenColor(base, 100) == RGB(255, 255, 255));
+    ASSERT_TRUE(pellic::LightenColor(base, 500) == RGB(255, 255, 255));
+    ASSERT_TRUE(pellic::LightenColor(base, -5) == base);
+    const COLORREF half = pellic::LightenColor(RGB(0, 0, 0), 50);
+    ASSERT_TRUE(GetRValue(half) == 128 && GetGValue(half) == 128 && GetBValue(half) == 128);
+
+    // Default pair is the app blue; the derived hover is lighter than the accent.
+    const pellic::GuideColors def = pellic::DefaultGuideColors();
+    ASSERT_TRUE(def.accent == RGB(0x3B, 0x82, 0xF6) && def.hover == RGB(0x60, 0xA5, 0xFA));
+    ASSERT_TRUE(pellic::ResolveGuideColors(GuideColorMode::Default).accent == def.accent);
+    const pellic::GuideColors derived = pellic::GuideColorsFromAccent(RGB(0xE0, 0x30, 0x30));
+    ASSERT_TRUE(derived.accent == RGB(0xE0, 0x30, 0x30));
+    ASSERT_TRUE(GetRValue(derived.hover) > 0xE0 && GetGValue(derived.hover) > 0x30 && GetBValue(derived.hover) > 0x30);
+    // A very dark accent is lifted so the lines stay visible on the dimmed screen.
+    const pellic::GuideColors dark = pellic::GuideColorsFromAccent(RGB(0, 0, 0x30));
+    ASSERT_TRUE(dark.accent != RGB(0, 0, 0x30));
+    ASSERT_TRUE(GetBValue(dark.hover) > GetBValue(dark.accent));
+    // System mode always yields some colour (registry, DWM or the blue fallback).
+    const pellic::GuideColors sys = pellic::ResolveGuideColors(GuideColorMode::System);
+    ASSERT_TRUE(sys.hover != sys.accent || sys.accent == RGB(255, 255, 255));
+}
+
 void TestSettingsLayout() {
     std::printf("Running TestSettingsLayout...\n");
     namespace sl = pellic::settings_layout;
 
-    // Grouped cards: general (4 rows), saving (1), snap (3), hotkeys (6).
+    // Grouped cards: general (4 rows), saving (1), snap (4), hotkeys (6).
     ASSERT_EQ(sl::CardRowCount(sl::Card::General), 4);
     ASSERT_EQ(sl::CardRowCount(sl::Card::Saving), 1);
-    ASSERT_EQ(sl::CardRowCount(sl::Card::Snap), 3);
+    ASSERT_EQ(sl::CardRowCount(sl::Card::Snap), 4);
     ASSERT_EQ(sl::CardRowCount(sl::Card::Hotkey), pellic::kHotkeyActionCount);
     const volatile int settingRowCount = sl::kSettingRowCount;
-    ASSERT_EQ(settingRowCount, 8);
+    ASSERT_EQ(settingRowCount, 9);
     ASSERT_EQ(sl::CardHeightDip(sl::Card::General), 4 * sl::kRowHeightDip);
-    ASSERT_EQ(sl::CardHeightDip(sl::Card::Snap), 3 * sl::kRowHeightDip);
+    ASSERT_EQ(sl::CardHeightDip(sl::Card::Snap), 4 * sl::kRowHeightDip);
     const volatile int rowHeightDip = sl::kRowHeightDip;
     ASSERT_TRUE(rowHeightDip >= 44 && rowHeightDip <= 48);
 
@@ -3450,6 +3509,7 @@ void TestSettingsLayout() {
     ASSERT_EQ(sl::SettingRowTopDip(4), sl::CardTopDip(sl::Card::Saving));
     ASSERT_EQ(sl::SettingRowTopDip(5), sl::CardTopDip(sl::Card::Snap));
     ASSERT_EQ(sl::SettingRowTopDip(7), sl::CardTopDip(sl::Card::Snap) + 2 * sl::kRowHeightDip);
+    ASSERT_EQ(sl::SettingRowTopDip(8), sl::CardTopDip(sl::Card::Snap) + 3 * sl::kRowHeightDip);
     ASSERT_EQ(sl::CardTopDip(sl::Card::Saving),
               sl::CardTopDip(sl::Card::General) + sl::CardHeightDip(sl::Card::General) + sl::kCardGapDip);
     ASSERT_EQ(sl::HotkeyRowTopDip(0), sl::CardTopDip(sl::Card::Hotkey) + sl::kHotkeyCardPadDip);
@@ -3517,6 +3577,7 @@ int main() {
     TestOleDragDropDataObject();
     TestEditorRenderComposited();
     TestSettingsPersistence();
+    TestGuideColor();
     TestSettingsLayout();
     TestMultiMonitorCropAndStitch();
     TestPortableMode();

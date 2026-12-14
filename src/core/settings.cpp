@@ -533,6 +533,9 @@ AppSettings LoadSettings() {
             if (const auto parsed = ParseBoolValue(val)) {
                 settings.snapSmallElements = *parsed;
             }
+        } else if (key == "guide_color") {
+            // Unknown or missing values keep the default blue.
+            ParseGuideColorMode(val, settings.guideColor);
         } else if (key == "snap_sticky_active") {
             if (const auto parsed = ParseBoolValue(val)) {
                 stickyActive = *parsed;
@@ -621,6 +624,9 @@ bool SaveSettings(const AppSettings& settings) {
     payload += settings.snapRegions ? "1\r\n" : "0\r\n";
     payload += "snap_small_elements=";
     payload += settings.snapSmallElements ? "1\r\n" : "0\r\n";
+    payload += "guide_color=";
+    payload += GuideColorModeIniValue(settings.guideColor);
+    payload += "\r\n";
     const StickySizeTarget sticky = SanitizeStickySizeTarget(settings.stickySnapTarget);
     payload += "snap_sticky_active=";
     payload += sticky.active ? "1\r\n" : "0\r\n";
