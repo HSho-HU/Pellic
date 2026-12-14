@@ -16,6 +16,7 @@
 #include "core/gdiplus_scope.h"
 #include "core/hotkeys.h"
 #include "core/image_buffer.h"
+#include "ui/settings_layout.h"
 #include "ui/theme.h"
 #include "util/win_utils.h"
 
@@ -23,18 +24,12 @@ namespace pellic {
 
 namespace {
 
+using namespace settings_layout;
+
 constexpr wchar_t kSettingsWindowClass[] = L"Pellic_Settings_Wnd";
 constexpr wchar_t kSettingsWindowTitle[] = L"Pellic 設定";
-constexpr DWORD kWindowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-
-constexpr int kClientWidthDip = 500;
-
-constexpr int kOuterPadXDip = 16;
-constexpr int kOuterPadTopDip = 18;
-constexpr int kCardHeightDip = 76;
-constexpr int kCardGapDip = 12;
-constexpr int kCardPadXDip = 16;
-constexpr int kCardRadiusDip = 10;
+constexpr DWORD kWindowStyle =
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN;
 
 constexpr int kToggleWidthDip = 44;
 constexpr int kToggleHeightDip = 24;
@@ -45,17 +40,13 @@ constexpr int kPillHeightDip = 22;
 constexpr int kPillGapDip = 10;
 
 // Shortcut block: one card under the setting rows, one compact row per action.
-constexpr int kHotkeyRowDip = 34;
-constexpr int kHotkeyCardPadDip = 6;
 constexpr int kHotkeyFieldWidthDip = 150;
 constexpr int kHotkeyFieldHeightDip = 24;
 constexpr int kHotkeyResetSizeDip = 24;
 constexpr int kHotkeyResetGapDip = 6;
-constexpr int kOuterPadBottomDip = 18;
-constexpr int kSettingRowCount = 7;
-constexpr int kHotkeyCardHeightDip = kHotkeyActionCount * kHotkeyRowDip + 2 * kHotkeyCardPadDip;
-constexpr int kClientHeightDip =
-    kOuterPadTopDip + kSettingRowCount * (kCardHeightDip + kCardGapDip) + kHotkeyCardHeightDip + kOuterPadBottomDip;
+constexpr int kScrollbarWidthDip = 6;
+constexpr int kScrollbarInsetDip = 4;
+constexpr int kScrollbarMinThumbDip = 24;
 
 constexpr UINT_PTR kTimerFeedbackExpire = 1;
 constexpr UINT_PTR kTimerCaptureTimeout = 2;
@@ -242,6 +233,14 @@ struct SettingsWindow::Impl {
     bool trackingMouseLeave = false;
     bool releasing = false;
 
+    // Scroll state (pixels). All content rects are in unscrolled coordinates;
+    // rendering translates by -scrollPx and hit testing adds it back.
+    int scrollPx = 0;
+    int wheelRemainder = 0;
+    bool scrollbarDragging = false;
+    bool scrollbarHovered = false;
+    int scrollbarGrabOffsetPx = 0;
+
     int captureIndex = -1;       // shortcut field waiting for a key combination
     int feedbackIndex = -1;      // field showing a refusal message
     const wchar_t* feedbackText = nullptr;
@@ -326,27 +325,112 @@ struct SettingsWindow::Impl {
         }
     }
 
-    RECT GetCardRect(int rowIndex) const noexcept {
+    int ContentHeightPx() const noexcept {
+        return Scale(ContentHeightDip());
+    }
+
+    int MaxScrollPxNow() const noexcept {
+        return settings_layout::MaxScrollPx(ContentHeightPx(), clientH);
+    }
+
+    void ClampScroll() noexcept {
+        scrollPx = settings_layout::ClampScrollPx(scrollPx, ContentHeightPx(), clientH);
+    }
+
+    // Keep the window inside its monitor's work area (with the layout margin)
+    // after a DPI change moves it to another display.
+    void ClampWindowToWorkArea() noexcept {
+        if (!hwnd || !::IsWindow(hwnd)) {
+            return;
+        }
+        HMONITOR monitor = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!monitor || !::GetMonitorInfoW(monitor, &mi)) {
+            return;
+        }
+        RECT win{};
+        if (!::GetWindowRect(hwnd, &win)) {
+            return;
+        }
+        const int margin = Scale(kWindowMarginDip);
+        const int workW = mi.rcWork.right - mi.rcWork.left;
+        const int workH = mi.rcWork.bottom - mi.rcWork.top;
+        int w = win.right - win.left;
+        int h = win.bottom - win.top;
+        w = settings_layout::FitWindowExtentPx(w, workW, margin);
+        h = settings_layout::FitWindowExtentPx(h, workH, margin);
+        const int x = (std::clamp)(
+            win.left, mi.rcWork.left + margin, (std::max)(mi.rcWork.left + margin, mi.rcWork.right - margin - w));
+        const int y = (std::clamp)(
+            win.top, mi.rcWork.top + margin, (std::max)(mi.rcWork.top + margin, mi.rcWork.bottom - margin - h));
+        if (x != win.left || y != win.top || w != win.right - win.left || h != win.bottom - win.top) {
+            ::SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    void SetScrollPx(int requestedPx) noexcept {
+        const int clamped = settings_layout::ClampScrollPx(requestedPx, ContentHeightPx(), clientH);
+        if (clamped != scrollPx) {
+            scrollPx = clamped;
+            Invalidate();
+        }
+    }
+
+    bool ScrollbarVisible() const noexcept {
+        return MaxScrollPxNow() > 0;
+    }
+
+    RECT GetScrollbarTrackRect() const noexcept {
+        const int w = Scale(kScrollbarWidthDip);
+        const int inset = Scale(kScrollbarInsetDip);
+        const int top = Scale(kScrollbarInsetDip);
+        const int h = (std::max)(0, clientH - top - Scale(kScrollbarInsetDip));
+        const int right = clientW - inset;
+        return RECT{right - w, top, right, top + h};
+    }
+
+    int ScrollbarMinThumbPx() const noexcept {
+        return Scale(kScrollbarMinThumbDip);
+    }
+
+    RECT GetScrollbarThumbRect() const noexcept {
+        const RECT track = GetScrollbarTrackRect();
+        const int trackH = track.bottom - track.top;
+        const int thumbH =
+            settings_layout::ScrollThumbSizePx(trackH, ContentHeightPx(), clientH, ScrollbarMinThumbPx());
+        const int thumbTop = settings_layout::ScrollThumbTopPx(
+            track.top, trackH, ContentHeightPx(), clientH, scrollPx, ScrollbarMinThumbPx());
+        return RECT{track.left, thumbTop, track.right, thumbTop + thumbH};
+    }
+
+    // All rects below are in unscrolled content coordinates.
+    RECT GetCardRect(settings_layout::Card card) const noexcept {
         const int padX = Scale(kOuterPadXDip);
-        const int padTop = Scale(kOuterPadTopDip);
-        const int cardH = Scale(kCardHeightDip);
-        const int gap = Scale(kCardGapDip);
-        const int top = padTop + rowIndex * (cardH + gap);
+        const int top = Scale(settings_layout::CardTopDip(card));
+        const int cardH = Scale(settings_layout::CardHeightDip(card));
         return RECT{padX, top, (std::max)(padX + 1, clientW - padX), top + cardH};
     }
 
+    RECT GetRowRect(int rowIndex) const noexcept {
+        const RECT card = GetCardRect(CardForSettingRow(rowIndex));
+        const int top = Scale(SettingRowTopDip(rowIndex));
+        const int rowH = Scale(kRowHeightDip);
+        return RECT{card.left, top, card.right, top + rowH};
+    }
+
     RECT GetToggleRectForRow(int rowIndex) const noexcept {
-        const RECT card = GetCardRect(rowIndex);
+        const RECT row = GetRowRect(rowIndex);
         const int toggleW = Scale(kToggleWidthDip);
         const int toggleH = Scale(kToggleHeightDip);
-        const int right = card.right - Scale(kCardPadXDip);
+        const int right = row.right - Scale(kCardPadXDip);
         const int left = right - toggleW;
-        const int top = card.top + ((card.bottom - card.top) - toggleH) / 2;
+        const int top = row.top + ((row.bottom - row.top) - toggleH) / 2;
         return RECT{left, top, right, top + toggleH};
     }
 
     RECT GetStatusPillRect() const noexcept {
-        const RECT card = GetCardRect(0);
+        const RECT card = GetRowRect(0);
         const RECT toggle = GetToggleRectForRow(0);
         const int pillW = Scale(kPillWidthDip);
         const int pillH = Scale(kPillHeightDip);
@@ -357,7 +441,7 @@ struct SettingsWindow::Impl {
     }
 
     RECT GetSegmentedTrackRect() const noexcept {
-        const RECT card = GetCardRect(1);
+        const RECT card = GetRowRect(1);
         const int inset = Scale(kSegmentInsetDip);
         const int segW = Scale(kSegmentItemWidthDip);
         const int segH = Scale(kSegmentHeightDip);
@@ -382,9 +466,7 @@ struct SettingsWindow::Impl {
     }
 
     RECT GetHotkeyCardRect() const noexcept {
-        const int padX = Scale(kOuterPadXDip);
-        const int top = Scale(kOuterPadTopDip) + kSettingRowCount * (Scale(kCardHeightDip) + Scale(kCardGapDip));
-        return RECT{padX, top, (std::max)(padX + 1, clientW - padX), top + Scale(kHotkeyCardHeightDip)};
+        return GetCardRect(settings_layout::Card::Hotkey);
     }
 
     RECT GetHotkeyRowRect(int index) const noexcept {
@@ -416,8 +498,9 @@ struct SettingsWindow::Impl {
         return settings.hotkeys[action] == DefaultHotkey(action);
     }
 
+    // x/y are client (viewport) coordinates; content rects are unscrolled.
     HitControl HitTestControl(int x, int y) const noexcept {
-        const POINT pt{x, y};
+        const POINT pt{x, y + scrollPx};
 
         for (int i = 0; i < kHotkeyActionCount; ++i) {
             const RECT field = GetHotkeyFieldRect(i);
@@ -681,39 +764,52 @@ struct SettingsWindow::Impl {
         }
     }
 
-    void DrawRowCard(
+    void DrawCardFrame(
         Gdiplus::Graphics& g,
-        HDC memDC,
-        int rowIndex,
-        const wchar_t* label,
-        float rightContentLeft,
-        bool rowHovered,
-        int labelIndentDip = 0,
-        bool labelDisabled = false) {
-        const RECT cardRc = GetCardRect(rowIndex);
+        settings_layout::Card card,
+        bool cardHovered) {
+        const RECT cardRc = GetCardRect(card);
         const Gdiplus::RectF cardRf = theme::ToGdiplusRectF(cardRc);
         const float radius = ScaleF(kCardRadiusDip);
 
         Gdiplus::GraphicsPath cardPath;
         theme::AddRoundedRect(cardPath, cardRf, radius);
 
-        const Gdiplus::Color cardBg = theme::ToGdiplusColor(theme::kBgSurface);
-        Gdiplus::SolidBrush cardBrush(cardBg);
+        Gdiplus::SolidBrush cardBrush(theme::ToGdiplusColor(theme::kBgSurface));
         g.FillPath(&cardBrush, &cardPath);
 
-        const Gdiplus::Color borderColor = rowHovered
+        const Gdiplus::Color borderColor = cardHovered
             ? theme::ToGdiplusColor(theme::RgbHex(0x36, 0x3E, 0x4E))
             : theme::ToGdiplusColor(theme::kBorderSubtle);
         Gdiplus::Pen borderPen(borderColor, 1.0f);
         g.DrawPath(&borderPen, &cardPath);
+    }
 
+    void DrawRowDivider(Gdiplus::Graphics& g, settings_layout::Card card, int rowIndex) {
+        const RECT cardRc = GetCardRect(card);
+        const float y = static_cast<float>(GetRowRect(rowIndex).top);
+        Gdiplus::Pen sep(theme::ToGdiplusColor(theme::kBorderSubtle, 150), 1.0f);
+        g.DrawLine(&sep, static_cast<float>(cardRc.left) + ScaleF(kCardPadXDip), y,
+                   static_cast<float>(cardRc.right) - ScaleF(kCardPadXDip), y);
+    }
+
+    void DrawRowLabel(
+        Gdiplus::Graphics& g,
+        HDC memDC,
+        int rowIndex,
+        const wchar_t* label,
+        float rightContentLeft,
+        int labelIndentDip = 0,
+        bool labelDisabled = false) {
+        const RECT rowRc = GetRowRect(rowIndex);
+        const Gdiplus::RectF rowRf = theme::ToGdiplusRectF(rowRc);
         const float padLeft = ScaleF(kCardPadXDip) + ScaleF(labelIndentDip);
-        const float labelRight = (std::max)(cardRf.X + padLeft + 20.0f, rightContentLeft - ScaleF(10));
+        const float labelRight = (std::max)(rowRf.X + padLeft + 20.0f, rightContentLeft - ScaleF(10));
         const Gdiplus::RectF labelRf(
-            cardRf.X + padLeft,
-            cardRf.Y,
-            labelRight - (cardRf.X + padLeft),
-            cardRf.Height);
+            rowRf.X + padLeft,
+            rowRf.Y,
+            labelRight - (rowRf.X + padLeft),
+            rowRf.Height);
 
         Gdiplus::Font labelFont(memDC, fontLabel.get());
         Gdiplus::SolidBrush labelBrush(
@@ -749,16 +845,23 @@ struct SettingsWindow::Impl {
         g.FillPolygon(&brush, tri, 3);
     }
 
+    void DrawScrollbar(Gdiplus::Graphics& g) {
+        if (!ScrollbarVisible()) {
+            return;
+        }
+        const RECT thumbRc = GetScrollbarThumbRect();
+        const Gdiplus::RectF thumbRf = theme::ToGdiplusRectF(thumbRc);
+        const bool active = scrollbarDragging || scrollbarHovered;
+        Gdiplus::GraphicsPath thumbPath;
+        theme::AddRoundedRect(thumbPath, thumbRf, thumbRf.Width * 0.5f);
+        Gdiplus::SolidBrush thumbBrush(
+            theme::ToGdiplusColor(theme::RgbHex(0x4B, 0x55, 0x68), active ? 255 : 170));
+        g.FillPath(&thumbBrush, &thumbPath);
+    }
+
+    // Frame is drawn by DrawCardFrame; this draws the hotkey rows only.
     void DrawHotkeyCard(Gdiplus::Graphics& g, HDC memDC) {
         const RECT cardRc = GetHotkeyCardRect();
-        const Gdiplus::RectF cardRf = theme::ToGdiplusRectF(cardRc);
-        Gdiplus::GraphicsPath cardPath;
-        theme::AddRoundedRect(cardPath, cardRf, ScaleF(kCardRadiusDip));
-        Gdiplus::SolidBrush cardBrush(theme::ToGdiplusColor(theme::kBgSurface));
-        g.FillPath(&cardBrush, &cardPath);
-        Gdiplus::Pen cardPen(theme::ToGdiplusColor(theme::kBorderSubtle), 1.0f);
-        g.DrawPath(&cardPen, &cardPath);
-
         Gdiplus::Font labelFont(memDC, fontSegment.get());
         Gdiplus::Font keyFont(memDC, fontPill.get());
         Gdiplus::StringFormat labelFmt;
@@ -879,6 +982,29 @@ struct SettingsWindow::Impl {
 
             g.Clear(theme::ToGdiplusColor(theme::kBgWindow));
 
+            // Content is drawn in unscrolled coordinates; the scrollbar is
+            // drawn afterwards in viewport coordinates.
+            g.TranslateTransform(0.0f, -static_cast<float>(scrollPx));
+
+            {
+                const bool hoverGeneral =
+                    hoveredControl == HitControl::ElevationToggle || IsSegmentControl(hoveredControl) ||
+                    hoveredControl == HitControl::StartupToggle;
+                const bool hoverSnap =
+                    hoveredControl == HitControl::SnapEnabledToggle ||
+                    hoveredControl == HitControl::SnapRegionsToggle ||
+                    hoveredControl == HitControl::SmallElementsToggle;
+                DrawCardFrame(g, settings_layout::Card::General, hoverGeneral);
+                DrawCardFrame(g, settings_layout::Card::Saving,
+                              hoveredControl == HitControl::LosslessToggle);
+                DrawCardFrame(g, settings_layout::Card::Snap, hoverSnap);
+                DrawCardFrame(g, settings_layout::Card::Hotkey, false);
+                DrawRowDivider(g, settings_layout::Card::General, 1);
+                DrawRowDivider(g, settings_layout::Card::General, 2);
+                DrawRowDivider(g, settings_layout::Card::Snap, 5);
+                DrawRowDivider(g, settings_layout::Card::Snap, 6);
+            }
+
             // Row 1: Capture elevated apps
             {
                 const RECT pillRc = GetStatusPillRect();
@@ -886,13 +1012,7 @@ struct SettingsWindow::Impl {
                 const bool hoverToggle = (hoveredControl == HitControl::ElevationToggle);
                 const bool pressToggle = (pressedControl == HitControl::ElevationToggle) && hoverToggle;
 
-                DrawRowCard(
-                    g,
-                    memDC.get(),
-                    0,
-                    L"管理者権限アプリ上でも撮影",
-                    static_cast<float>(pillRc.left),
-                    hoverToggle);
+                DrawRowLabel(g, memDC.get(), 0, L"管理者権限アプリ上でも撮影", static_cast<float>(pillRc.left));
 
                 const Gdiplus::RectF pillRf = theme::ToGdiplusRectF(pillRc);
                 Gdiplus::GraphicsPath pillPath;
@@ -939,15 +1059,8 @@ struct SettingsWindow::Impl {
             // Row 2: Gallery auto-hide segmented control
             {
                 const RECT trackRc = GetSegmentedTrackRect();
-                const bool hoverAnySeg = IsSegmentControl(hoveredControl);
 
-                DrawRowCard(
-                    g,
-                    memDC.get(),
-                    1,
-                    L"ギャラリー自動非表示",
-                    static_cast<float>(trackRc.left),
-                    hoverAnySeg);
+                DrawRowLabel(g, memDC.get(), 1, L"ギャラリー自動非表示", static_cast<float>(trackRc.left));
 
                 const Gdiplus::RectF trackRf = theme::ToGdiplusRectF(trackRc);
                 Gdiplus::GraphicsPath trackPath;
@@ -1014,13 +1127,8 @@ struct SettingsWindow::Impl {
                 const bool hoverToggle = (hoveredControl == HitControl::StartupToggle);
                 const bool pressToggle = (pressedControl == HitControl::StartupToggle) && hoverToggle;
 
-                DrawRowCard(
-                    g,
-                    memDC.get(),
-                    2,
-                    L"Windows 起動時に自動起動",
-                    static_cast<float>(toggleRc.left),
-                    hoverToggle);
+                DrawRowLabel(
+                    g, memDC.get(), 2, L"Windows 起動時に自動起動", static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1037,13 +1145,7 @@ struct SettingsWindow::Impl {
                 const bool hoverToggle = (hoveredControl == HitControl::LosslessToggle);
                 const bool pressToggle = (pressedControl == HitControl::LosslessToggle) && hoverToggle;
 
-                DrawRowCard(
-                    g,
-                    memDC.get(),
-                    3,
-                    L"ロスレス (PNG) で保存",
-                    static_cast<float>(toggleRc.left),
-                    hoverToggle);
+                DrawRowLabel(g, memDC.get(), 3, L"ロスレス (PNG) で保存", static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1060,13 +1162,7 @@ struct SettingsWindow::Impl {
                 const bool hoverToggle = (hoveredControl == HitControl::SnapEnabledToggle);
                 const bool pressToggle = (pressedControl == HitControl::SnapEnabledToggle) && hoverToggle;
 
-                DrawRowCard(
-                    g,
-                    memDC.get(),
-                    4,
-                    L"吸着",
-                    static_cast<float>(toggleRc.left),
-                    hoverToggle);
+                DrawRowLabel(g, memDC.get(), 4, L"吸着", static_cast<float>(toggleRc.left));
 
                 DrawToggleSwitch(
                     g,
@@ -1084,15 +1180,8 @@ struct SettingsWindow::Impl {
                 const bool hoverToggle = !disabled && (hoveredControl == HitControl::SnapRegionsToggle);
                 const bool pressToggle = !disabled && (pressedControl == HitControl::SnapRegionsToggle) && hoverToggle;
 
-                DrawRowCard(
-                    g,
-                    memDC.get(),
-                    5,
-                    L"領域単位で吸着",
-                    static_cast<float>(toggleRc.left),
-                    hoverToggle,
-                    18,
-                    disabled);
+                DrawRowLabel(
+                    g, memDC.get(), 5, L"領域単位で吸着", static_cast<float>(toggleRc.left), 18, disabled);
 
                 DrawToggleSwitch(
                     g,
@@ -1111,15 +1200,8 @@ struct SettingsWindow::Impl {
                 const bool hoverToggle = !disabled && (hoveredControl == HitControl::SmallElementsToggle);
                 const bool pressToggle = !disabled && (pressedControl == HitControl::SmallElementsToggle) && hoverToggle;
 
-                DrawRowCard(
-                    g,
-                    memDC.get(),
-                    6,
-                    L"部品単位で吸着",
-                    static_cast<float>(toggleRc.left),
-                    hoverToggle,
-                    36,
-                    disabled);
+                DrawRowLabel(
+                    g, memDC.get(), 6, L"部品単位で吸着", static_cast<float>(toggleRc.left), 36, disabled);
 
                 DrawToggleSwitch(
                     g,
@@ -1132,6 +1214,9 @@ struct SettingsWindow::Impl {
             }
 
             DrawHotkeyCard(g, memDC.get());
+
+            g.ResetTransform();
+            DrawScrollbar(g);
         }
 
         ::SelectObject(memDC.get(), oldBmp);
@@ -1161,14 +1246,55 @@ struct SettingsWindow::Impl {
             case WM_SIZE: {
                 clientW = LOWORD(lParam);
                 clientH = HIWORD(lParam);
+                ClampScroll();
                 backBuffer.Reset();
+                Invalidate();
+                return 0;
+            }
+
+            case WM_GETMINMAXINFO: {
+                auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+                UINT dpi = ::GetDpiForWindow(hwnd);
+                int minWinW = 0;
+                int minWinH = 0;
+                ComputeWindowSizeForClient(
+                    ScaleDip(340, dpiScale), ScaleDip(280, dpiScale), dpi > 0 ? dpi : 96u, minWinW, minWinH);
+                mmi->ptMinTrackSize.x = minWinW;
+                mmi->ptMinTrackSize.y = minWinH;
+                return 0;
+            }
+
+            case WM_MOUSEWHEEL: {
+                if (scrollbarDragging) {
+                    return 0;
+                }
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                wheelRemainder += delta;
+                const int stepPx = Scale(kWheelStepDip);
+                while (wheelRemainder >= 120) {
+                    wheelRemainder -= 120;
+                    SetScrollPx(scrollPx - stepPx);
+                }
+                while (wheelRemainder <= -120) {
+                    wheelRemainder += 120;
+                    SetScrollPx(scrollPx + stepPx);
+                }
+                POINT screenPt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                if (::ScreenToClient(hwnd, &screenPt)) {
+                    hoveredControl = HitTestControl(screenPt.x, screenPt.y);
+                }
                 Invalidate();
                 return 0;
             }
 
             case WM_DPICHANGED: {
                 const UINT newDpi = HIWORD(wParam);
+                const float oldScale = dpiScale;
                 dpiScale = (newDpi > 0) ? (static_cast<float>(newDpi) / 96.0f) : GetWindowDpiScale(hwnd);
+                if (dpiScale != oldScale && oldScale > 0.0f) {
+                    scrollPx = settings_layout::RescaleScrollPx(
+                        scrollPx, static_cast<int>(oldScale * 100.0f), static_cast<int>(dpiScale * 100.0f));
+                }
                 RecreateFonts();
 
                 const auto* suggested = reinterpret_cast<const RECT*>(lParam);
@@ -1182,6 +1308,8 @@ struct SettingsWindow::Impl {
                         suggested->bottom - suggested->top,
                         SWP_NOZORDER | SWP_NOACTIVATE);
                 }
+                ClampWindowToWorkArea();
+                ClampScroll();
                 Invalidate();
                 return 0;
             }
@@ -1202,6 +1330,29 @@ struct SettingsWindow::Impl {
                 const int y = GET_Y_LPARAM(lParam);
                 ArmMouseLeaveTracking();
 
+                if (scrollbarDragging) {
+                    const RECT track = GetScrollbarTrackRect();
+                    const int wantedThumbTop = y - scrollbarGrabOffsetPx;
+                    const int newScroll = settings_layout::ScrollForThumbTopPx(
+                        track.top,
+                        track.bottom - track.top,
+                        ContentHeightPx(),
+                        clientH,
+                        wantedThumbTop,
+                        ScrollbarMinThumbPx());
+                    SetScrollPx(newScroll);
+                    return 0;
+                }
+
+                bool hoverBar = false;
+                if (ScrollbarVisible()) {
+                    const RECT track = GetScrollbarTrackRect();
+                    hoverBar = ::PtInRect(&track, POINT{x, y}) != FALSE;
+                }
+                if (hoverBar != scrollbarHovered) {
+                    scrollbarHovered = hoverBar;
+                    Invalidate();
+                }
                 const HitControl hit = HitTestControl(x, y);
                 if (hit != hoveredControl) {
                     hoveredControl = hit;
@@ -1212,8 +1363,9 @@ struct SettingsWindow::Impl {
 
             case WM_MOUSELEAVE: {
                 trackingMouseLeave = false;
-                if (hoveredControl != HitControl::None) {
+                if (hoveredControl != HitControl::None || scrollbarHovered) {
                     hoveredControl = HitControl::None;
+                    scrollbarHovered = false;
                     Invalidate();
                 }
                 return 0;
@@ -1248,6 +1400,34 @@ struct SettingsWindow::Impl {
                 ::SetFocus(hwnd);
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
+
+                if (ScrollbarVisible()) {
+                    const RECT track = GetScrollbarTrackRect();
+                    if (::PtInRect(&track, POINT{x, y})) {
+                        EndKeyCapture();  // a scrollbar grab abandons a key capture, like any click
+                        scrollbarDragging = true;
+                        ::SetCapture(hwnd);
+                        const RECT thumb = GetScrollbarThumbRect();
+                        if (::PtInRect(&thumb, POINT{x, y})) {
+                            scrollbarGrabOffsetPx = y - thumb.top;
+                        } else {
+                            // Center the thumb on the click, then keep that grab offset.
+                            const int thumbH = thumb.bottom - thumb.top;
+                            const int newScroll = settings_layout::ScrollForThumbTopPx(
+                                track.top,
+                                track.bottom - track.top,
+                                ContentHeightPx(),
+                                clientH,
+                                y - thumbH / 2,
+                                ScrollbarMinThumbPx());
+                            SetScrollPx(newScroll);
+                            scrollbarGrabOffsetPx = y - GetScrollbarThumbRect().top;
+                        }
+                        Invalidate();
+                        return 0;
+                    }
+                }
+
                 const HitControl hit = HitTestControl(x, y);
                 if (captureIndex >= 0 && !(IsHotkeyFieldControl(hit) && HotkeyIndexFromControl(hit) == captureIndex)) {
                     EndKeyCapture();  // a click anywhere else abandons the capture
@@ -1263,6 +1443,15 @@ struct SettingsWindow::Impl {
             case WM_LBUTTONUP: {
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
+
+                if (scrollbarDragging) {
+                    scrollbarDragging = false;
+                    if (::GetCapture() == hwnd) {
+                        ::ReleaseCapture();
+                    }
+                    Invalidate();
+                    return 0;
+                }
 
                 // Copy pressed state and clear member BEFORE ReleaseCapture() so WM_CAPTURECHANGED never swallows clicks.
                 const HitControl releasedControl = pressedControl;
@@ -1280,8 +1469,9 @@ struct SettingsWindow::Impl {
             }
 
             case WM_CAPTURECHANGED: {
-                if (pressedControl != HitControl::None) {
+                if (pressedControl != HitControl::None || scrollbarDragging) {
                     pressedControl = HitControl::None;
+                    scrollbarDragging = false;
                     Invalidate();
                 }
                 return 0;
@@ -1297,6 +1487,32 @@ struct SettingsWindow::Impl {
                         owner->CloseAndRelease();
                     }
                     return 0;
+                }
+                // While recording a shortcut every key belongs to the capture.
+                if (captureIndex < 0) {
+                    const int pagePx = (std::max)(Scale(kRowHeightDip), clientH - Scale(kRowHeightDip));
+                    switch (wParam) {
+                        case VK_NEXT:
+                            SetScrollPx(scrollPx + pagePx);
+                            return 0;
+                        case VK_PRIOR:
+                            SetScrollPx(scrollPx - pagePx);
+                            return 0;
+                        case VK_HOME:
+                            SetScrollPx(0);
+                            return 0;
+                        case VK_END:
+                            SetScrollPx(MaxScrollPxNow());
+                            return 0;
+                        case VK_DOWN:
+                            SetScrollPx(scrollPx + Scale(kRowHeightDip));
+                            return 0;
+                        case VK_UP:
+                            SetScrollPx(scrollPx - Scale(kRowHeightDip));
+                            return 0;
+                        default:
+                            break;
+                    }
                 }
                 break;
             }
@@ -1347,6 +1563,9 @@ bool SettingsWindow::Open(
         impl_->callbacks = callbacks;
         impl_->hoveredControl = HitControl::None;
         impl_->pressedControl = HitControl::None;
+        impl_->scrollPx = 0;
+        impl_->wheelRemainder = 0;
+        impl_->scrollbarDragging = false;
         impl_->EndKeyCapture();
         impl_->Invalidate();
         ::ShowWindow(impl_->hwnd, SW_SHOW);
@@ -1420,15 +1639,16 @@ bool SettingsWindow::Open(
     state->RecreateFonts();
 
     const int desiredClientW = ScaleDip(kClientWidthDip, state->dpiScale);
-    const int desiredClientH = ScaleDip(kClientHeightDip, state->dpiScale);
+    const int desiredClientH = ScaleDip(ContentHeightDip(), state->dpiScale);
     int winW = desiredClientW;
     int winH = desiredClientH;
     ComputeWindowSizeForClient(desiredClientW, desiredClientH, dpi > 0 ? dpi : 96u, winW, winH);
 
     const int workW = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
     const int workH = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
-    const int finalW = (std::min)(winW, (std::max)(240, workW));
-    const int finalH = (std::min)(winH, (std::max)(200, workH));
+    const int marginPx = ScaleDip(kWindowMarginDip, state->dpiScale);
+    const int finalW = settings_layout::FitWindowExtentPx(winW, workW, marginPx);
+    const int finalH = settings_layout::FitWindowExtentPx(winH, workH, marginPx);
     const int finalX = static_cast<int>(mi.rcWork.left) + (workW - finalW) / 2;
     const int finalY = static_cast<int>(mi.rcWork.top) + (workH - finalH) / 2;
 

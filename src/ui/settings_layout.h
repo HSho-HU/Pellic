@@ -1,0 +1,140 @@
+#pragma once
+
+// Pure layout and scroll math for the settings window. Positions are in DIPs;
+// scroll functions take already-scaled pixel values so they stay DPI-agnostic.
+
+#include <algorithm>
+
+#include "core/hotkeys.h"
+
+namespace pellic::settings_layout {
+
+constexpr int kClientWidthDip = 500;
+constexpr int kOuterPadXDip = 16;
+constexpr int kOuterPadTopDip = 16;
+constexpr int kOuterPadBottomDip = 16;
+constexpr int kRowHeightDip = 46;
+constexpr int kCardGapDip = 12;
+constexpr int kCardPadXDip = 16;
+constexpr int kCardRadiusDip = 10;
+constexpr int kHotkeyRowDip = 34;
+constexpr int kHotkeyCardPadDip = 6;
+constexpr int kSettingRowCount = 7;
+constexpr int kWheelStepDip = 60;
+constexpr int kWindowMarginDip = 12;
+
+// Cards in display order: general (rows 0-2), saving (row 3), snapping
+// (rows 4-6, nested sub-rows indented), hotkeys (one row per action).
+enum class Card { General, Saving, Snap, Hotkey };
+
+constexpr int CardRowCount(Card card) noexcept {
+    switch (card) {
+        case Card::General: return 3;
+        case Card::Saving: return 1;
+        case Card::Snap: return 3;
+        case Card::Hotkey: return kHotkeyActionCount;
+    }
+    return 0;
+}
+
+constexpr int CardHeightDip(Card card) noexcept {
+    if (card == Card::Hotkey) {
+        return kHotkeyActionCount * kHotkeyRowDip + 2 * kHotkeyCardPadDip;
+    }
+    return CardRowCount(card) * kRowHeightDip;
+}
+
+constexpr int CardTopDip(Card card) noexcept {
+    constexpr int kGeneral = kOuterPadTopDip;
+    constexpr int kSaving = kGeneral + CardHeightDip(Card::General) + kCardGapDip;
+    constexpr int kSnap = kSaving + CardHeightDip(Card::Saving) + kCardGapDip;
+    constexpr int kHotkey = kSnap + CardHeightDip(Card::Snap) + kCardGapDip;
+    switch (card) {
+        case Card::General: return kGeneral;
+        case Card::Saving: return kSaving;
+        case Card::Snap: return kSnap;
+        case Card::Hotkey: return kHotkey;
+    }
+    return kOuterPadTopDip;
+}
+
+constexpr Card CardForSettingRow(int row) noexcept {
+    if (row <= 2) return Card::General;
+    if (row == 3) return Card::Saving;
+    return Card::Snap;
+}
+
+// Top of a setting row (0..kSettingRowCount-1) in content coordinates.
+constexpr int SettingRowTopDip(int row) noexcept {
+    const Card card = CardForSettingRow(row);
+    const int firstRow = (card == Card::General) ? 0 : (card == Card::Saving) ? 3 : 4;
+    return CardTopDip(card) + (row - firstRow) * kRowHeightDip;
+}
+
+constexpr int HotkeyRowTopDip(int index) noexcept {
+    return CardTopDip(Card::Hotkey) + kHotkeyCardPadDip + index * kHotkeyRowDip;
+}
+
+constexpr int ContentHeightDip() noexcept {
+    return CardTopDip(Card::Hotkey) + CardHeightDip(Card::Hotkey) + kOuterPadBottomDip;
+}
+
+// --- Scroll math (pixels) ---
+
+inline int MaxScrollPx(int contentPx, int viewportPx) noexcept {
+    return (std::max)(0, contentPx - viewportPx);
+}
+
+inline int ClampScrollPx(int requestedPx, int contentPx, int viewportPx) noexcept {
+    return (std::clamp)(requestedPx, 0, MaxScrollPx(contentPx, viewportPx));
+}
+
+// Scale a scroll offset across a DPI change so the same content stays in view.
+inline int RescaleScrollPx(int scrollPx, int oldScaleDip, int newScaleDip) noexcept {
+    if (oldScaleDip <= 0) return scrollPx;
+    return scrollPx * newScaleDip / oldScaleDip;
+}
+
+// Thumb size for a track of trackPx showing viewportPx of contentPx (at least minPx).
+inline int ScrollThumbSizePx(int trackPx, int contentPx, int viewportPx, int minPx) noexcept {
+    if (trackPx <= 0 || contentPx <= 0 || viewportPx >= contentPx) {
+        return (std::max)(0, trackPx);
+    }
+    const int size = viewportPx * trackPx / contentPx;
+    return (std::clamp)(size, (std::min)(minPx, trackPx), trackPx);
+}
+
+inline int ScrollThumbTopPx(int trackTopPx, int trackPx, int contentPx, int viewportPx, int scrollPx, int minPx) noexcept {
+    const int thumb = ScrollThumbSizePx(trackPx, contentPx, viewportPx, minPx);
+    const int travel = trackPx - thumb;
+    const int maxScroll = MaxScrollPx(contentPx, viewportPx);
+    if (travel <= 0 || maxScroll <= 0) {
+        return trackTopPx;
+    }
+    const int clamped = ClampScrollPx(scrollPx, contentPx, viewportPx);
+    return trackTopPx + clamped * travel / maxScroll;
+}
+
+// Inverse of ScrollThumbTopPx: scroll offset that puts the thumb top at thumbTopPx.
+inline int ScrollForThumbTopPx(int trackTopPx, int trackPx, int contentPx, int viewportPx, int thumbTopPx, int minPx) noexcept {
+    const int thumb = ScrollThumbSizePx(trackPx, contentPx, viewportPx, minPx);
+    const int travel = trackPx - thumb;
+    const int maxScroll = MaxScrollPx(contentPx, viewportPx);
+    if (travel <= 0 || maxScroll <= 0) {
+        return 0;
+    }
+    const int clampedTop = (std::clamp)(thumbTopPx, trackTopPx, trackTopPx + travel);
+    return (clampedTop - trackTopPx) * maxScroll / travel;
+}
+
+// Largest window extent that fits a work area with a margin on both sides.
+// desiredPx is the wanted full-window size; the result never exceeds the work area.
+inline int FitWindowExtentPx(int desiredPx, int workPx, int marginPx) noexcept {
+    const int avail = workPx - 2 * (std::max)(0, marginPx);
+    if (avail <= 0) {
+        return (std::max)(1, workPx);
+    }
+    return (std::min)(desiredPx, avail);
+}
+
+}  // namespace pellic::settings_layout
