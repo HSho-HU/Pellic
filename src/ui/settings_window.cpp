@@ -44,7 +44,7 @@ constexpr int kPillWidthDip = 52;
 constexpr int kPillHeightDip = 22;
 constexpr int kPillGapDip = 10;
 
-// Shortcut block: one card under the three setting rows, one compact row per action.
+// Shortcut block: one card under the setting rows, one compact row per action.
 constexpr int kHotkeyRowDip = 34;
 constexpr int kHotkeyCardPadDip = 6;
 constexpr int kHotkeyFieldWidthDip = 150;
@@ -52,7 +52,7 @@ constexpr int kHotkeyFieldHeightDip = 24;
 constexpr int kHotkeyResetSizeDip = 24;
 constexpr int kHotkeyResetGapDip = 6;
 constexpr int kOuterPadBottomDip = 18;
-constexpr int kSettingRowCount = 5;
+constexpr int kSettingRowCount = 7;
 constexpr int kHotkeyCardHeightDip = kHotkeyActionCount * kHotkeyRowDip + 2 * kHotkeyCardPadDip;
 constexpr int kClientHeightDip =
     kOuterPadTopDip + kSettingRowCount * (kCardHeightDip + kCardGapDip) + kHotkeyCardHeightDip + kOuterPadBottomDip;
@@ -94,6 +94,8 @@ enum class HitControl {
     AutoHideSeg3,
     StartupToggle,
     LosslessToggle,
+    SnapEnabledToggle,
+    SnapRegionsToggle,
     SmallElementsToggle,
     HotkeyField0,
     HotkeyField1,
@@ -160,7 +162,8 @@ void DrawToggleSwitch(
     bool checked,
     bool hovered,
     bool pressed,
-    float dpiScale) {
+    float dpiScale,
+    bool disabled = false) {
     const float radius = rect.Height * 0.5f;
     Gdiplus::GraphicsPath trackPath;
     theme::AddRoundedRect(trackPath, rect, radius);
@@ -184,6 +187,12 @@ void DrawToggleSwitch(
         } else {
             trackFill = theme::ToGdiplusColor(theme::RgbHex(0x26, 0x2C, 0x38));
         }
+        trackBorder = theme::ToGdiplusColor(theme::RgbHex(0x3D, 0x46, 0x58));
+    }
+    if (disabled) {
+        // Nested snap toggle whose parent is off: dimmed track regardless of its value,
+        // knob still shows the stored setting.
+        trackFill = theme::ToGdiplusColor(theme::RgbHex(0x1E, 0x24, 0x30));
         trackBorder = theme::ToGdiplusColor(theme::RgbHex(0x3D, 0x46, 0x58));
     }
 
@@ -443,9 +452,23 @@ struct SettingsWindow::Impl {
             return HitControl::LosslessToggle;
         }
 
-        const RECT smallElementsToggle = GetToggleRectForRow(4);
-        if (::PtInRect(&smallElementsToggle, pt)) {
-            return HitControl::SmallElementsToggle;
+        const RECT snapToggle = GetToggleRectForRow(4);
+        if (::PtInRect(&snapToggle, pt)) {
+            return HitControl::SnapEnabledToggle;
+        }
+
+        // Nested snap toggles are inert (not hit-tested at all) while a parent is off.
+        if (settings.snapEnabled) {
+            const RECT snapRegionsToggle = GetToggleRectForRow(5);
+            if (::PtInRect(&snapRegionsToggle, pt)) {
+                return HitControl::SnapRegionsToggle;
+            }
+            if (settings.snapRegions) {
+                const RECT smallElementsToggle = GetToggleRectForRow(6);
+                if (::PtInRect(&smallElementsToggle, pt)) {
+                    return HitControl::SmallElementsToggle;
+                }
+            }
         }
 
         return HitControl::None;
@@ -619,7 +642,35 @@ struct SettingsWindow::Impl {
             return;
         }
 
+        if (ctrl == HitControl::SnapEnabledToggle) {
+            settings.snapEnabled = !settings.snapEnabled;
+            Invalidate();
+            auto changedCb = callbacks.onSettingsChanged;
+            if (changedCb) {
+                const AppSettings updated = settings;
+                changedCb(updated);
+            }
+            return;
+        }
+
+        if (ctrl == HitControl::SnapRegionsToggle) {
+            if (!settings.snapEnabled) {
+                return;  // disabled while the master snap toggle is off
+            }
+            settings.snapRegions = !settings.snapRegions;
+            Invalidate();
+            auto changedCb = callbacks.onSettingsChanged;
+            if (changedCb) {
+                const AppSettings updated = settings;
+                changedCb(updated);
+            }
+            return;
+        }
+
         if (ctrl == HitControl::SmallElementsToggle) {
+            if (!settings.snapEnabled || !settings.snapRegions) {
+                return;  // disabled while a parent snap toggle is off
+            }
             settings.snapSmallElements = !settings.snapSmallElements;
             Invalidate();
             auto changedCb = callbacks.onSettingsChanged;
@@ -636,7 +687,9 @@ struct SettingsWindow::Impl {
         int rowIndex,
         const wchar_t* label,
         float rightContentLeft,
-        bool rowHovered) {
+        bool rowHovered,
+        int labelIndentDip = 0,
+        bool labelDisabled = false) {
         const RECT cardRc = GetCardRect(rowIndex);
         const Gdiplus::RectF cardRf = theme::ToGdiplusRectF(cardRc);
         const float radius = ScaleF(kCardRadiusDip);
@@ -654,7 +707,7 @@ struct SettingsWindow::Impl {
         Gdiplus::Pen borderPen(borderColor, 1.0f);
         g.DrawPath(&borderPen, &cardPath);
 
-        const float padLeft = ScaleF(kCardPadXDip);
+        const float padLeft = ScaleF(kCardPadXDip) + ScaleF(labelIndentDip);
         const float labelRight = (std::max)(cardRf.X + padLeft + 20.0f, rightContentLeft - ScaleF(10));
         const Gdiplus::RectF labelRf(
             cardRf.X + padLeft,
@@ -663,7 +716,8 @@ struct SettingsWindow::Impl {
             cardRf.Height);
 
         Gdiplus::Font labelFont(memDC, fontLabel.get());
-        Gdiplus::SolidBrush labelBrush(theme::ToGdiplusColor(theme::kTextPrimary));
+        Gdiplus::SolidBrush labelBrush(
+            theme::ToGdiplusColor(theme::kTextPrimary, labelDisabled ? 90 : 255));
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentNear);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -1000,19 +1054,72 @@ struct SettingsWindow::Impl {
                     dpiScale);
             }
 
-            // Row 5: Snap to small elements (buttons and other small parts)
+            // Row 5: Snap on/off (master toggle for the two nested rows below)
             {
                 const RECT toggleRc = GetToggleRectForRow(4);
-                const bool hoverToggle = (hoveredControl == HitControl::SmallElementsToggle);
-                const bool pressToggle = (pressedControl == HitControl::SmallElementsToggle) && hoverToggle;
+                const bool hoverToggle = (hoveredControl == HitControl::SnapEnabledToggle);
+                const bool pressToggle = (pressedControl == HitControl::SnapEnabledToggle) && hoverToggle;
 
                 DrawRowCard(
                     g,
                     memDC.get(),
                     4,
-                    L"ボタンなど小さな部品にも吸着",
+                    L"吸着",
                     static_cast<float>(toggleRc.left),
                     hoverToggle);
+
+                DrawToggleSwitch(
+                    g,
+                    theme::ToGdiplusRectF(toggleRc),
+                    settings.snapEnabled,
+                    hoverToggle,
+                    pressToggle,
+                    dpiScale);
+            }
+
+            // Row 6: Snap element regions (indented; disabled while row 5 is off)
+            {
+                const RECT toggleRc = GetToggleRectForRow(5);
+                const bool disabled = !settings.snapEnabled;
+                const bool hoverToggle = !disabled && (hoveredControl == HitControl::SnapRegionsToggle);
+                const bool pressToggle = !disabled && (pressedControl == HitControl::SnapRegionsToggle) && hoverToggle;
+
+                DrawRowCard(
+                    g,
+                    memDC.get(),
+                    5,
+                    L"領域単位で吸着",
+                    static_cast<float>(toggleRc.left),
+                    hoverToggle,
+                    18,
+                    disabled);
+
+                DrawToggleSwitch(
+                    g,
+                    theme::ToGdiplusRectF(toggleRc),
+                    settings.snapRegions,
+                    hoverToggle,
+                    pressToggle,
+                    dpiScale,
+                    disabled);
+            }
+
+            // Row 7: Snap small elements (indented further; disabled while a parent is off)
+            {
+                const RECT toggleRc = GetToggleRectForRow(6);
+                const bool disabled = !settings.snapEnabled || !settings.snapRegions;
+                const bool hoverToggle = !disabled && (hoveredControl == HitControl::SmallElementsToggle);
+                const bool pressToggle = !disabled && (pressedControl == HitControl::SmallElementsToggle) && hoverToggle;
+
+                DrawRowCard(
+                    g,
+                    memDC.get(),
+                    6,
+                    L"部品単位で吸着",
+                    static_cast<float>(toggleRc.left),
+                    hoverToggle,
+                    36,
+                    disabled);
 
                 DrawToggleSwitch(
                     g,
@@ -1020,7 +1127,8 @@ struct SettingsWindow::Impl {
                     settings.snapSmallElements,
                     hoverToggle,
                     pressToggle,
-                    dpiScale);
+                    dpiScale,
+                    disabled);
             }
 
             DrawHotkeyCard(g, memDC.get());

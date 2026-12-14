@@ -2139,6 +2139,32 @@ void TestSettingsWindowLiveE2E(HINSTANCE hInst, const std::filesystem::path& scr
     ASSERT_EQ(changedCount, 3);
     ASSERT_TRUE(lastSettings.launchAtStartup);
 
+    // Nested snap toggles (rows 4/5/6): the regions toggle is inert while the master
+    // snap toggle is off, and the small-elements toggle is inert while regions is off.
+    const int row4Cy = padTop + 4 * (cardH + cardGap) + cardH / 2;
+    const int row5Cy = padTop + 5 * (cardH + cardGap) + cardH / 2;
+    const int row6Cy = padTop + 6 * (cardH + cardGap) + cardH / 2;
+    ASSERT_TRUE(lastSettings.snapEnabled && lastSettings.snapRegions && lastSettings.snapSmallElements);
+    clickAt(toggleX, row4Cy);
+    ASSERT_EQ(changedCount, 4);
+    ASSERT_TRUE(!lastSettings.snapEnabled);
+    clickAt(toggleX, row5Cy);
+    ASSERT_EQ(changedCount, 4);
+    clickAt(toggleX, row4Cy);
+    ASSERT_EQ(changedCount, 5);
+    ASSERT_TRUE(lastSettings.snapEnabled);
+    clickAt(toggleX, row5Cy);
+    ASSERT_EQ(changedCount, 6);
+    ASSERT_TRUE(!lastSettings.snapRegions);
+    clickAt(toggleX, row6Cy);
+    ASSERT_EQ(changedCount, 6);
+    clickAt(toggleX, row5Cy);
+    ASSERT_EQ(changedCount, 7);
+    ASSERT_TRUE(lastSettings.snapRegions);
+    clickAt(toggleX, row6Cy);
+    ASSERT_EQ(changedCount, 8);
+    ASSERT_TRUE(!lastSettings.snapSmallElements);
+
     settingsWnd.CloseAndRelease();
     PumpMessages(20);
     ASSERT_TRUE(closedFired);
