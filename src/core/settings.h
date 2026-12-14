@@ -15,6 +15,7 @@ namespace pellic {
 struct AppSettings {
     bool captureElevatedApps = false;  // Run elevated so PrintScreen WH_KEYBOARD_LL works over admin windows (UIPI)
     uint32_t galleryAutoHideMs = 7000; // 0 = disabled (stay open until closed), otherwise e.g. 5000 / 7000 / 10000
+    bool galleryAutoShow = true;  // open the gallery automatically after a capture/recording (default on)
     bool launchAtStartup = false;
     ImageFormat imageFormat = ImageFormat::Jpeg;  // new captures: JPEG 92, or lossless PNG
     bool snapEnabled = true;  // master snap toggle: off = no window/element highlight at all, drag-select only

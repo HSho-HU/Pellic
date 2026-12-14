@@ -1314,6 +1314,7 @@ void TestSettingsPersistence() {
     const pellic::AppSettings defaults = pellic::LoadSettings();
     ASSERT_TRUE(!defaults.captureElevatedApps);
     ASSERT_EQ(defaults.galleryAutoHideMs, 7000u);
+    ASSERT_TRUE(defaults.galleryAutoShow);  // default on: current behaviour
     ASSERT_TRUE(!defaults.launchAtStartup);
     ASSERT_TRUE(defaults.snapEnabled);  // defaults on: current behaviour
     ASSERT_TRUE(defaults.snapRegions);
@@ -1335,13 +1336,20 @@ void TestSettingsPersistence() {
     pellic::AppSettings second;
     second.captureElevatedApps = false;
     second.galleryAutoHideMs = 10000u;
+    second.galleryAutoShow = false;
     second.launchAtStartup = false;
     ASSERT_TRUE(pellic::SaveSettings(second));
 
     const pellic::AppSettings loadedSecond = pellic::LoadSettings();
     ASSERT_TRUE(!loadedSecond.captureElevatedApps);
     ASSERT_EQ(loadedSecond.galleryAutoHideMs, 10000u);
+    ASSERT_TRUE(!loadedSecond.galleryAutoShow);
     ASSERT_TRUE(!loadedSecond.launchAtStartup);
+
+    // Re-enabling the gallery auto-show round-trips back to on.
+    second.galleryAutoShow = true;
+    ASSERT_TRUE(pellic::SaveSettings(second));
+    ASSERT_TRUE(pellic::LoadSettings().galleryAutoShow);
 
     // Snap settings round-trip: all three toggles off plus a persisted sticky size, then cleared.
     pellic::AppSettings third;
@@ -1391,7 +1399,12 @@ void TestSettingsPersistence() {
     };
     writeIni("");
     { const pellic::AppSettings got = pellic::LoadSettings();
-      ASSERT_TRUE(got.snapEnabled && got.snapRegions && got.snapSmallElements && !got.stickySnapTarget.active); }
+      ASSERT_TRUE(got.snapEnabled && got.snapRegions && got.snapSmallElements && !got.stickySnapTarget.active);
+      ASSERT_TRUE(got.galleryAutoShow); }
+    writeIni("gallery_auto_show=0\r\n");
+    ASSERT_TRUE(!pellic::LoadSettings().galleryAutoShow);
+    writeIni("gallery_auto_show=banana\r\n");
+    ASSERT_TRUE(pellic::LoadSettings().galleryAutoShow);  // garbage keeps the default (on)
     writeIni("snap_enabled=banana\r\nsnap_regions=banana\r\nsnap_small_elements=banana\r\nsnap_sticky_active=banana\r\nsnap_sticky_width=12x3\r\nsnap_sticky_height=-5\r\n");
     { const pellic::AppSettings got = pellic::LoadSettings();
       ASSERT_TRUE(got.snapEnabled && got.snapRegions && got.snapSmallElements && !got.stickySnapTarget.active); }

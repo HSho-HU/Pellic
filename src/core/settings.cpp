@@ -509,6 +509,10 @@ AppSettings LoadSettings() {
             if (const auto parsed = ParseUint32Value(val)) {
                 settings.galleryAutoHideMs = *parsed;
             }
+        } else if (key == "gallery_auto_show") {
+            if (const auto parsed = ParseBoolValue(val)) {
+                settings.galleryAutoShow = *parsed;
+            }
         } else if (key == "launch_at_startup") {
             if (const auto parsed = ParseBoolValue(val)) {
                 settings.launchAtStartup = *parsed;
@@ -598,6 +602,8 @@ bool SaveSettings(const AppSettings& settings) {
     payload += "gallery_auto_hide_ms=";
     payload += std::to_string(settings.galleryAutoHideMs);
     payload += "\r\n";
+    payload += "gallery_auto_show=";
+    payload += settings.galleryAutoShow ? "1\r\n" : "0\r\n";
     payload += "launch_at_startup=";
     payload += settings.launchAtStartup ? "1\r\n" : "0\r\n";
     payload += "image_format=";
