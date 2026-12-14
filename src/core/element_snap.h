@@ -136,7 +136,7 @@ inline bool IsSnapElementKind(ElementKind kind) noexcept {
 
 // One kept chain level: its rectangle, its kind, and whether it may be picked by the
 // default rule (the window, or a large region element). Controls and small regions
-// carry mayBeDefault == false and are reached by the wheel / sticky size only.
+// carry mayBeDefault == false and are reached by the wheel / sticky target only.
 struct ElementLevel {
     RECT rect{};
     ElementKind kind = ElementKind::Unknown;

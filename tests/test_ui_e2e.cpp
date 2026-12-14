@@ -773,14 +773,20 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     ASSERT_TRUE(waitHover(onPane, paneRect, 6000));
     wheel(onPane, 1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
+    // Wheeling onto the Window level sticks by kind, not by this window's size.
+    ASSERT_TRUE(overlay.StickySnapTarget().active);
+    ASSERT_TRUE(overlay.StickySnapTarget().kind == pellic::StickyTargetKind::Window);
     wheel(onPane, 1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), monRect));
+    ASSERT_TRUE(overlay.StickySnapTarget().kind == pellic::StickyTargetKind::Size);
     wheel(onPane, 3);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), monRect));
     wheel(onPane, -1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), winRect));
+    ASSERT_TRUE(overlay.StickySnapTarget().kind == pellic::StickyTargetKind::Window);
     wheel(onPane, -1);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
+    ASSERT_TRUE(!overlay.StickySnapTarget().active);  // landed back on the default (pane)
     wheel(onPane, -3);
     ASSERT_TRUE(NearRect(overlay.HoverRect(), paneRect));
 
@@ -873,6 +879,100 @@ void TestElementSnapE2E(HINSTANCE hInst) {
     PumpMessages(30);
     ASSERT_TRUE(finishedOff && !resultOff.accepted);
     ASSERT_TRUE(!overlayOff.IsActive());
+
+    // Sticky window target loaded as persisted (snap_sticky_window=1, no size): the
+    // whole window stays highlighted over the pane/button/small pane at every point --
+    // the pane the default (and a same-sized size target) would snap to never wins --
+    // including the synchronous snapshot move. Wheel up to the display makes it a
+    // size target again; wheel down back to the window restores the window target.
+    {
+        pellic::CaptureOverlay overlayWin;
+        overlayWin.SetStickySnapTarget(pellic::StickySizeTarget{true, 0, 0, pellic::StickyTargetKind::Window});
+        ASSERT_TRUE(overlayWin.StickySnapTarget().active);
+        ASSERT_TRUE(overlayWin.StickySnapTarget().kind == pellic::StickyTargetKind::Window);
+        bool finishedWinT = false;
+        pellic::CaptureResult resultWinT{};
+        ASSERT_TRUE(overlayWin.Start(hInst, nullptr, desktop, virtualRect, windows, [&](pellic::CaptureResult r) {
+            finishedWinT = true;
+            resultWinT = r;
+        }));
+        HWND ovWin = overlayWin.Handle();
+        ASSERT_TRUE(ovWin != nullptr);
+        HWND coverWin = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"cover",
+                                          WS_POPUP | WS_VISIBLE, winRect.left, winRect.top,
+                                          winRect.right - winRect.left, winRect.bottom - winRect.top,
+                                          nullptr, nullptr, hInst, nullptr);
+        ASSERT_TRUE(coverWin != nullptr);
+        ::SetWindowPos(coverWin, HWND_TOPMOST, winRect.left, winRect.top,
+                       winRect.right - winRect.left, winRect.bottom - winRect.top, SWP_SHOWWINDOW);
+        PumpMessages(50);
+        auto moveToWin = [&](POINT pt) {
+            ::SendMessageW(ovWin, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x - virtualRect.left, pt.y - virtualRect.top));
+            PumpMessages(40);
+        };
+        auto waitHoverWin = [&](POINT pt, const RECT& want, int timeoutMs) {
+            const ULONGLONG end = ::GetTickCount64() + timeoutMs;
+            while (::GetTickCount64() < end) {
+                moveToWin(pt);
+                if (NearRect(overlayWin.HoverRect(), want)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        ASSERT_TRUE(waitHoverWin(onPaneButton, winRect, 6000));
+        PumpMessages(300);  // let the probe answer settle; the window must stay
+        moveToWin(onPaneButton);
+        ASSERT_TRUE(NearRect(overlayWin.HoverRect(), winRect));
+        ASSERT_TRUE(waitHoverWin(onPane, winRect, 6000));
+        // Snapshot move: no pumping between the move and the check, so this is the
+        // synchronous local resolution (snapshot chain or sticky on the known chain).
+        ::SendMessageW(ovWin, WM_MOUSEMOVE, 0, MAKELPARAM(onSmallPane.x - virtualRect.left, onSmallPane.y - virtualRect.top));
+        ASSERT_TRUE(NearRect(overlayWin.HoverRect(), winRect));
+        PumpMessages(300);
+        moveToWin(onSmallPane);
+        ASSERT_TRUE(NearRect(overlayWin.HoverRect(), winRect));
+        // Wait for the first probe answer to land (cold helper, seconds): only then
+        // does the chain reach below the window, so wheel-down from the window can
+        // reach the pane (on the window-only chain it is clamped at the window --
+        // the default there -- and clears the target, exactly as specified).
+        auto wheelWin = [&](POINT pt, int notches) {
+            const short delta = static_cast<short>(notches > 0 ? WHEEL_DELTA : -WHEEL_DELTA);
+            for (int i = 0; i < (notches > 0 ? notches : -notches); ++i) {
+                ::SendMessageW(ovWin, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(delta)), MAKELPARAM(pt.x, pt.y));
+            }
+        };
+        moveToWin(onSmallPane);
+        wheelWin(onSmallPane, -1);  // clears the window target (window/pane is the default)
+        bool reachedPaneWin = false;
+        for (int i = 0; i < 160 && !reachedPaneWin; ++i) {
+            moveToWin(onSmallPane);
+            // The pane default shows only once a probe answer (or the snapshot it
+            // carried) has replaced the window-only chain.
+            reachedPaneWin = NearRect(overlayWin.HoverRect(), paneRect);
+            if (!reachedPaneWin) {
+                PumpMessages(50);
+            }
+        }
+        ASSERT_TRUE(reachedPaneWin);
+        // Full chain in hand, default at this point is the pane: wheel up onto the
+        // window sets a window target, up to the display a size target, down back
+        // onto the window a window target again.
+        wheelWin(onSmallPane, 1);
+        ASSERT_TRUE(NearRect(overlayWin.HoverRect(), winRect));
+        ASSERT_TRUE(overlayWin.StickySnapTarget().kind == pellic::StickyTargetKind::Window);
+        wheelWin(onSmallPane, 1);
+        ASSERT_TRUE(NearRect(overlayWin.HoverRect(), monRect));
+        ASSERT_TRUE(overlayWin.StickySnapTarget().kind == pellic::StickyTargetKind::Size);
+        wheelWin(onSmallPane, -1);
+        ASSERT_TRUE(NearRect(overlayWin.HoverRect(), winRect));
+        ASSERT_TRUE(overlayWin.StickySnapTarget().kind == pellic::StickyTargetKind::Window);
+        ::DestroyWindow(coverWin);
+        overlayWin.Cancel();
+        PumpMessages(30);
+        ASSERT_TRUE(finishedWinT && !resultWinT.accepted);
+        ASSERT_TRUE(!overlayWin.IsActive());
+    }
 
     // Click while still hidden (deferred reveal): SendMessage only (no pumping, so no
     // probe answer can be applied yet) -- the overlay window is not visible and the
