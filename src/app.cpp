@@ -968,13 +968,21 @@ void PellicApp::OnCaptureFinished(CaptureResult result) {
     FinishScreenshot(cropped);
 }
 
+// After a capture/recording finishes: open the gallery when auto-show is on. When it is off,
+// an already-open gallery is still refreshed in place (Show on a visible window only refreshes
+// it and restarts its auto-hide timer; it does not steal focus), but a closed gallery stays
+// closed until the user opens it manually — the saved file is then listed from disk.
+bool PellicApp::ShouldShowGalleryAfterCapture() const noexcept {
+    return settings_.galleryAutoShow || gallery_.IsVisible();
+}
+
 void PellicApp::FinishScreenshot(ImageBuffer& image) {
     const std::wstring savedPath = GenerateNewCapturePath(L"", settings_.imageFormat);
     const bool saved = !savedPath.empty() && image.SaveAs(savedPath, settings_.imageFormat);
     image.CopyToClipboard(hwnd_);
     image.Reset();
 
-    if (saved) {
+    if (saved && ShouldShowGalleryAfterCapture()) {
         gallery_.Show(hInst_, hwnd_, MakeGalleryCallbacks(), true, savedPath);
     } else {
         MaybeTrimIdleMemory();
@@ -1137,7 +1145,7 @@ void PellicApp::OnRecordSessionExited(DWORD pid, DWORD exitCode) {
     if (shuttingDown_) {
         return;
     }
-    if (exitCode == 0) {
+    if (exitCode == 0 && ShouldShowGalleryAfterCapture()) {
         gallery_.Show(hInst_, hwnd_, MakeGalleryCallbacks(), true, savedPath);
     } else {
         MaybeTrimIdleMemory();
@@ -1199,8 +1207,12 @@ LRESULT PellicApp::HandleTestCapture(WPARAM wParam, LPARAM lParam) {
     cropped.CopyToClipboard(hwnd_);
     cropped.Reset();
 
-    const bool startAutoHideTimer = (wParam != 0);
-    gallery_.Show(hInst_, hwnd_, MakeGalleryCallbacks(), startAutoHideTimer, savedPath);
+    if (ShouldShowGalleryAfterCapture()) {
+        const bool startAutoHideTimer = (wParam != 0);
+        gallery_.Show(hInst_, hwnd_, MakeGalleryCallbacks(), startAutoHideTimer, savedPath);
+    } else {
+        MaybeTrimIdleMemory();
+    }
     return 1;
 }
 

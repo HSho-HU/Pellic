@@ -87,6 +87,7 @@ private:
     void OnCaptureFinished(CaptureResult result);
     void ApplySnapSettingsToOverlay();
     void PersistStickySnapTargetIfChanged();
+    bool ShouldShowGalleryAfterCapture() const noexcept;
     void FinishScreenshot(ImageBuffer& image);
     bool IsBusyCapturing() const noexcept;
 
