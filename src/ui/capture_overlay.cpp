@@ -1876,8 +1876,10 @@ void CaptureOverlay::UpdateHoverAt(POINT screenPt) {
                 // sticky target is active (the new window's window-level flash would jump
                 // again); BeginHighlightHold never extends an already-running hold. The
                 // initial wait needs no hold: while awaiting the first reveal the window
-                // itself is hidden, so nothing is painted at all.
-                if (revealed_ && windowChanged && (prevInner || stickyTarget_.active)) {
+                // itself is hidden, so nothing is painted at all. A window sticky target needs
+                // no hold: the window level it selects is already final in the local chain.
+                const bool stickySize = stickyTarget_.active && stickyTarget_.kind != StickyTargetKind::Window;
+                if (revealed_ && windowChanged && (prevInner || stickySize)) {
                     BeginHighlightHold(kWindowTransitionHoldMs);
                 }
                 RefreshHoverFromChain();
