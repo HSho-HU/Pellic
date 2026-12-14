@@ -1,5 +1,7 @@
 # Pellic
 
+**English** | [日本語](README.ja.md)
+
 A lightweight screenshot and screen-recording tool for Windows: press `PrintScreen`, drag, and the capture is saved, copied and waiting in a small gallery you can drag from. `Alt`+`PrintScreen` records the screen to MP4 or GIF. It sits in the tray using under 10 MB of RAM.
 
 <p align="center">
@@ -138,14 +140,3 @@ The UI test (`pellic_ui_tests`) renders each window with `PrintWindow` from gene
 
 MIT. See [LICENSE](LICENSE).
 
----
-
-## 日本語
-
-Pellic は Windows 向けの軽量なスクリーンショットツールです。`PrintScreen` で画面を静止して範囲選択すると、既定では JPG として（設定で「ロスレス (PNG) で保存」をオンにすると PNG として）`Pictures\Pellic` に保存され、クリップボードにもコピーされます。右下に出るギャラリーから他のアプリへドラッグ&ドロップでき、切り抜き・矩形・楕円・モザイクの簡易編集もできます。トレイ常駐時のメモリは 10 MB 未満、GPU やランタイムへの依存はありません。インターネットには一切接続せず（更新確認・利用状況やクラッシュの送信なし）、撮影した画像と設定は PC の中だけに保存されます。
-
-- ダウンロード: [Releases](../../releases) からインストーラー（管理者権限不要）またはポータブル版 zip を入手します。
-- ポータブル版: `Pellic.exe` と同じフォルダに拡張子なしの `portable` ファイルがあると、設定とサムネイルキャッシュを同じ場所の `data` フォルダに保存します。キャプチャは常に `Pictures\Pellic` です。
-- 録画: `Alt`+`PrintScreen` で範囲を選び、操作バーから解像度・fps・エンコーダー・形式（MP4 / GIF）・音声を選んで録画します。保存先は `Videos\Pellic` です。`Ctrl`+`PrintScreen` / `Ctrl`+`Shift`+`PrintScreen` はアクティブなディスプレイ / すべてのディスプレイを即時キャプチャします。ショートカットは設定画面で変更できます。
-- Microsoft Store 版（MSIX）: 同じソースからビルドします。スタートアップは Windows のスタートアップタスクを使い、ポータブル版の仕組みと旧名称からの移行は無効です。プライバシーについては [PRIVACY.md](PRIVACY.md) を参照してください。
-- ビルド方法・ショートカット・データの保存先は上の英語セクションを参照してください。

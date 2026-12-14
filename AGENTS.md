@@ -5,6 +5,7 @@
 - **Target**: Lightweight, modern Windows screenshot tool with a fast capture → gallery → quick-edit workflow.
 - **Tech Stack**: Native C++20, Win32 API, GDI+ (on-demand), DWM, OLE Drag & Drop, MSVC x64 (VS 2022 BuildTools), CMake + Ninja.
 - **Key Non-Functional Constraint**: Average idle resident RAM usage must stay **under 10 MB** (both Private Working Set and Working Set). Never load Direct3D/GPU driver UMDs or retain large bitmaps / UI windows while idle in the tray.
+- **README**: `README.md` (English, default) and `README.ja.md` (full Japanese) are switched by the links at their top; update both together.
 - **UI Policy**: Clean, dark modern Windows 11 styling. Avoid unnecessary secondary labels, taglines, or permanent explanatory text; let layout, spacing, clear icons, and concise action labels communicate.
 
 - **Element snapping** (`src/core/element_probe.*`, `element_snap.*`): UI Automation runs only in the short-lived `Pellic.exe --element-probe` helper started by the capture overlay; the tray must never create `CUIAutomation` itself (UIAutomationCore.dll does not unload and costs ~14 MB). `tests/bench_memory.ps1` audits it.
