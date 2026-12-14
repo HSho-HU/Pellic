@@ -32,7 +32,7 @@ The interface text is currently in Japanese.
 
 Get the latest build from the [Releases](../../releases) page:
 
-- **`Pellic-Setup-<version>.exe`**: per-user installer (no administrator rights). Adds a Start Menu shortcut and can optionally start Pellic with Windows.
+- **`Pellic-Setup-<version>.exe`**: per-user installer (no administrator rights). Adds a Start Menu shortcut, can optionally start Pellic with Windows, and by default turns off Snipping Tool's Print Screen shortcut so the key reaches Pellic (uninstalling puts it back; Windows may need a sign-out to apply it).
 - **`Pellic-Portable-<version>.zip`**: unzip anywhere and run `Pellic.exe`. Settings stay next to the executable (see [Portable mode](#portable-mode)).
 
 A Microsoft Store (MSIX) build is built from the same sources (see [Microsoft Store build](#microsoft-store-build)). Requires 64-bit Windows 10 (2004) or 11.

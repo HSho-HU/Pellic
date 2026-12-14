@@ -1,4 +1,4 @@
-; Pellic installer (Inno Setup 6). Build with:
+﻿; Pellic installer (Inno Setup 6). Build with:
 ;   ISCC.exe /DAppVersion=0.1.0.7 installer\pellic.iss
 ; Optional: /DExePath=<Pellic.exe> /DLicensePath=<LICENSE> /DOutputDir=<dir>
 #ifndef AppVersion
@@ -43,8 +43,15 @@ CloseApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 
+[CustomMessages]
+english.SnipKeyGroup=Print Screen key:
+english.SnipKeyTask=Turn off Snipping Tool's Print Screen shortcut so the key opens Pellic (Strongly Recommended)
+japanese.SnipKeyGroup=PrtScr キー:
+japanese.SnipKeyTask=Snipping Tool の PrtScr ショートカットを無効にして、PrtScr キーで Pellic を使う (強く推奨)
+
 [Tasks]
 Name: "autostart"; Description: "Start Pellic when Windows starts"; GroupDescription: "Startup:"; Flags: unchecked
+Name: "disablesnipkey"; Description: "{cm:SnipKeyTask}"; GroupDescription: "{cm:SnipKeyGroup}"
 
 [Files]
 Source: "{#ExePath}"; DestDir: "{app}"; Flags: ignoreversion
@@ -66,6 +73,10 @@ Filename: "{app}\Pellic.exe"; Description: "Launch Pellic"; Flags: nowait postin
 [Code]
 const
   WM_CLOSE = $0010;
+  SnipKey = 'Control Panel\Keyboard';
+  SnipValue = 'PrintScreenKeyForSnippingEnabled';
+  PellicInstallerKey = 'Software\Pellic\Installer';
+  SnipPrevValue = 'PrevPrintScreenKeyForSnipping';
 
 function FindWindowByClass(ClassName: String; WindowName: LongInt): HWND;
   external 'FindWindowW@user32.dll stdcall';
@@ -141,10 +152,50 @@ begin
   SaveStringsToFile(SettingsPath, Lines, False);
 end;
 
+{ Windows' "Use the Print Screen key to open screen capture" (per user). The previous state is
+  remembered so the uninstaller can put it back; a reinstall over an already disabled key keeps
+  the first record. Windows may apply it only after signing out. }
+procedure DisableSnippingPrintScreen;
+var
+  Prev: Cardinal;
+begin
+  if RegQueryDWordValue(HKCU, SnipKey, SnipValue, Prev) then
+  begin
+    if Prev = 0 then
+      Exit;
+    RegWriteStringValue(HKCU, PellicInstallerKey, SnipPrevValue, IntToStr(Prev));
+  end
+  else
+    RegWriteStringValue(HKCU, PellicInstallerKey, SnipPrevValue, 'missing');
+  RegWriteDWordValue(HKCU, SnipKey, SnipValue, 0);
+end;
+
+{ Undo DisableSnippingPrintScreen, unless the setting was changed again since. }
+procedure RestoreSnippingPrintScreen;
+var
+  Prev: String;
+  Cur: Cardinal;
+begin
+  if not RegQueryStringValue(HKCU, PellicInstallerKey, SnipPrevValue, Prev) then
+    Exit;
+  if RegQueryDWordValue(HKCU, SnipKey, SnipValue, Cur) and (Cur = 0) then
+  begin
+    if Prev = 'missing' then
+      RegDeleteValue(HKCU, SnipKey, SnipValue)
+    else
+      RegWriteDWordValue(HKCU, SnipKey, SnipValue, StrToIntDef(Prev, 1));
+  end;
+  RegDeleteValue(HKCU, PellicInstallerKey, SnipPrevValue);
+  RegDeleteKeyIfEmpty(HKCU, PellicInstallerKey);
+  RegDeleteKeyIfEmpty(HKCU, 'Software\Pellic');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('autostart') then
     SetLaunchAtStartupSetting;
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('disablesnipkey') then
+    DisableSnippingPrintScreen;
 end;
 
 { The app's own settings window can also create the Run value, so remove it on uninstall whenever
@@ -159,5 +210,6 @@ begin
     if RegQueryStringValue(HKCU, RunKey, '{#RunValueName}', Value) and
        (Pos(Lowercase(ExpandConstant('{app}')), Lowercase(Value)) > 0) then
       RegDeleteValue(HKCU, RunKey, '{#RunValueName}');
+    RestoreSnippingPrintScreen;
   end;
 end;
