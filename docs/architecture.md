@@ -202,6 +202,11 @@ When Pellic is idle in the system tray:
   - `bool IsOpen() const;`
   - `HWND Handle() const;`
 
+### `src/ui/settings_window.h` (+ `src/ui/settings_layout.h`)
+- Custom-drawn dark window; settings are grouped into four cards (general: capture-elevated / gallery auto-hide / launch-at-startup, saving: lossless PNG, snapping: the three nested toggles indented, hotkeys: one row per action) with 46 DIP rows separated by thin dividers (hotkey rows 34 DIP). Content height is 606 DIP at 100%.
+- Pure layout/scroll math lives in `settings_layout.h` (card/row tops, content height, `MaxScrollPx`/`ClampScrollPx`, scrollbar thumb size/top and its inverse, `FitWindowExtentPx`); `tests/test_core.cpp` `TestSettingsLayout` covers it.
+- The window opens at content height, capped to its monitor's work area minus a 12 DIP margin (`FitWindowExtentPx`), and is resizable (minimum client 340x280 DIP). When the content is taller than the client, a thin overlay scrollbar (draggable, in the right margin) plus mouse wheel (60 DIP per notch, sub-notch deltas accumulated, which is also the touchpad path) and keyboard (`PageUp`/`PageDown`/`Home`/`End`/`Up`/`Down`, inert while a hotkey capture is recording) scroll it. Rendering draws content translated by `-scrollPx`; hit testing adds the offset back, so controls work at any scroll position. `WM_DPICHANGED` rescales the offset and re-fits the window to the new monitor's work area. Closing releases fonts, back buffer and the GDI+ scope as before (idle-RAM rule unchanged).
+
 ## 5. IPC / Automation Hooks (for Headless/Automated Verification)
 
 The coordinator window registers a unique window class `Pellic_Coordinator_Wnd` and handles custom `WM_APP` messages:
